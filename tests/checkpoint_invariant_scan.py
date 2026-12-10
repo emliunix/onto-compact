@@ -273,6 +273,11 @@ def parse_onto(text: str) -> list[tuple[str, str]]:
             episode_status = None
             parts.append(("structural", line))
             continue
+        if line.startswith("## Extra Notes"):
+            section = "extranotes"
+            episode_status = None
+            parts.append(("structural", line))
+            continue
         if line.startswith("### ep") and section == "episodes":
             episode_status = (
                 "open" if "(open;" in line else "closed" if "(closed;" in line else None
@@ -299,6 +304,8 @@ def parse_onto(text: str) -> list[tuple[str, str]]:
             parts.append(("cross-episode-deps", line))
         elif section == "nextsteps":
             parts.append(("next-steps", line))
+        elif section == "extranotes":
+            parts.append(("extra-notes", line))
         else:
             parts.append(("structural", line))
     return parts

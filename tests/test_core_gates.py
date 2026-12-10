@@ -33,6 +33,7 @@ def test_checkpoint_contract_gates() -> None:
     """P-core-01, P-core-02: round-trip fidelity and total parsing."""
     _vitest("tests/checkpoint.test.ts")
     _vitest("tests/m2-lifecycle.test.ts")
+    _vitest("tests/step2-fidelity.test.ts")
 
 
 def test_m2_lifecycle_gates() -> None:

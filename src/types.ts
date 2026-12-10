@@ -313,6 +313,11 @@ export interface Stage1BClassification {
   isHardConstraintPin: boolean;
   isBorderline: boolean;
   /**
+   * Opt-in `jevProbes.technicalAnchor` probability. Present ONLY when that probe is enabled.
+   * It never feeds `isInstinctBearing` or `isHardConstraintPin`.
+   */
+  technicalAnchorProb?: number;
+  /**
    * WS-C0: answers from registered category predicates, keyed by predicate id. Absent unless a
    * category lane flag put at least one predicate on the wire, so a resident scan's
    * classification shape is unchanged.
@@ -500,6 +505,35 @@ export interface SupersededInstinctAudit {
 
 export type PinnedConstraintScope = "global" | "episode";
 
+/** Open-world residual fact that fits neither an episode stub nor an instinct. */
+export interface ExtraNoteRecord {
+  id: string;
+  topic: string;
+  content: string;
+  anchorSeq?: number;
+  lastConfirmedTurn: number;
+}
+
+/** Metadata-only extra-note row. Prose stays in the Markdown body. */
+export interface SlimExtraNoteMeta {
+  id: string;
+  anchorSeq?: number;
+  lastConfirmedTurn: number;
+}
+
+/**
+ * Opt-in JEV probes. Every flag defaults off so a resident compaction's wire, prompts, and
+ * checkpoint bytes stay unchanged.
+ */
+export interface JevProbeFlags {
+  /** Post-Pass-2 JEV verification of episodes proposed as closed. */
+  closureVerification?: boolean;
+  /** Stage 1B verify predicate flagging cards carrying verified technical constants/ABIs/formulas. */
+  technicalAnchor?: boolean;
+  /** Replace generative T4 pass2-consolidate with 1 JEV batch (same_rule + is_session_learned + mutated premise_matches_rule). */
+  instinctConsolidation?: boolean;
+}
+
 export interface CheckpointManifest {
   schemaVersion: 1 | 2;
   episodes: EpisodeRecord[];
@@ -522,6 +556,11 @@ export interface CheckpointManifest {
    * the checkpoint text carries prose only. Absent at default policy.
    */
   categoryOntology?: CategoryOntology;
+  /**
+   * Opt-in residual notes (`policy.extraNotes`). Omitted when empty so a default manifest is
+   * byte-identical.
+   */
+  extraNotes?: ExtraNoteRecord[];
 }
 
 export interface SlimEpisodeMeta {
@@ -578,6 +617,8 @@ export interface SlimCheckpointManifest {
    * pre-WS-C1 artifact parses unchanged.
    */
   categoryOntology?: CategoryOntology;
+  /** Metadata for `## Extra Notes`. Omitted when there are no notes. */
+  extraNotes?: SlimExtraNoteMeta[];
 }
 
 /**
@@ -814,6 +855,17 @@ export interface CacheLifecyclePolicy {
    * Omitted tiers default to `provider`/`model` (T2) or `coldSummarizer` (T3/T4).
    */
   categoryModels?: CategoryModelPolicy;
+  /**
+   * Opt-in open-world `## Extra Notes` residual section. Default false: prompts, manifests, and
+   * rendered checkpoints stay byte-identical.
+   */
+  extraNotes?: boolean;
+  /**
+   * Token cap for `extraNotes`. Default `min(1080, floor(maxCheckpointTokens * 0.18))` when unset.
+   */
+  maxExtraNotesTokens?: number;
+  /** Opt-in JEV probes. Every sub-flag defaults off. */
+  jevProbes?: JevProbeFlags;
 }
 
 export interface CompactionPlan {

@@ -627,12 +627,24 @@ const LINT_STOPWORDS = new Set([
 
 const DISTINCTIVE_TOKEN_RE = /^[\w.+-]*(?:[/:@]|\.(?:[a-z]{2,}|_)|(?:\d+\.)+\d)[\w.+-]*$/i;
 
-function lintTokens(text: string): string[] {
+export function lintTokens(text: string): string[] {
   const seen = new Set<string>();
   for (const m of text.toLowerCase().matchAll(/[a-z0-9][a-z0-9_./:@-]{2,}/g)) {
     const tok = m[0];
     if (tok.length < 4 || LINT_STOPWORDS.has(tok)) continue;
     seen.add(tok);
+  }
+  // Non-ASCII letter words (>= 2) plus CJK 2-char bigrams. Pure CJK `why` clauses used to
+  // yield no tokens and skip evidence coverage vacuously.
+  for (const m of text.matchAll(/\p{Script=Han}{2,}/gu)) {
+    const word = m[0];
+    seen.add(word);
+    for (let i = 0; i + 1 < word.length; i++) seen.add(word.slice(i, i + 2));
+  }
+  for (const m of text.matchAll(/\p{L}{2,}/gu)) {
+    const word = m[0];
+    if (/^\p{Script=Han}+$/u.test(word)) continue;
+    if (/[^\u0000-\u007F]/.test(word)) seen.add(word.toLowerCase());
   }
   return [...seen];
 }

@@ -34,6 +34,9 @@ The hook's `AbortSignal` is forwarded into every `GenerateOptions.signal`. The o
 | `jev.apiKeyEnv` | string | `'TYPESAFE_API_KEY'` | Name of the env var; the value is never logged. |
 | `authorConcurrency` | integer ≥ 1 | `1` | Maximum concurrent cold authoring requests forwarded to `OntoCompactOrchestrator`, preventing rate-limit bursts on strict providers while allowing higher concurrency by explicit config. |
 | `categories` | the five `CategorySectionFlags` booleans | each `false` | The lane flags flow into `policy.categorySections`; an all-false object becomes `undefined` so the orchestrator sees default policy. |
+| `extraNotes` | boolean | `false` | Opt-in `## Extra Notes`. Off leaves prompts and checkpoints unchanged. |
+| `maxExtraNotesTokens` | optional integer ≥ 1 | unset → `min(1080, floor(maxCheckpointTokens * 0.18))` | Cap for that section. Omitted keys stay off the inherited policy block. |
+| `jevProbes` | optional `{ closureVerification, technicalAnchor, instinctConsolidation }` booleans | each `false` when set; omitted means no probes | Any `true` flows into `policy.jevProbes`. All-false or omitted stays off the orchestrator policy. |
 | `maxContentTokens` | integer ≥ 1 | `6000` | `policy.maxCheckpointTokens`; the content-only cap. |
 | `diagnosticsDir` | string | `''` → `$DSH_HOME/onto-compact/diagnostics` | Where the receipt JSONL is appended. |
 | *(inherited)* `thresholdRatio`, `headroomTokens`, `retainRatio`, `retainTokens`, `summarizationProvider`, `summarizationModel`, `maxTokens`, `compactionRetries`, `maxOverflowRetries`, `modelPolicies`, `auto` | as the base declares | as the base resolves | Read only by the base's `resolveConfig` / `resolveTargetPolicy`; the subclass never interprets them. |

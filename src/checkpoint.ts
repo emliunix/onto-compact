@@ -42,6 +42,8 @@ import type {
   EpisodeRecord,
   EpisodeStatus,
   EpisodeTransition,
+  ExtraNoteRecord,
+  SlimExtraNoteMeta,
   InstinctEvictionReason,
   InstinctMergeStats,
   InstinctRecord,
@@ -201,12 +203,19 @@ function parseSeqRangesString(raw: string): SeqRange[] {
   return ranges;
 }
 
+interface ParsedExtraNoteBody {
+  topic: string;
+  content: string;
+  anchorSeq?: number;
+}
+
 interface ParsedMarkdownSections {
   instinctsById: Map<string, Partial<InstinctRecord>>;
   pinsById: Map<string, string>;
   episodesById: Map<string, { title: string; status: EpisodeStatus; summary: string; anchors: string[]; seqRanges: SeqRange[] }>;
   crossEpisodeDependencies: string[];
   activeNextSteps: string[];
+  extraNotesById: Map<string, ParsedExtraNoteBody>;
   categorySections: CheckpointCategorySections;
 }
 
@@ -278,6 +287,7 @@ function parseMarkdownBody(
   >();
   const crossEpisodeDependencies: string[] = [];
   const activeNextSteps: string[] = [];
+  const extraNotesById = new Map<string, ParsedExtraNoteBody>();
   const categorySections: CheckpointCategorySections = {};
   // WS-C0: a lane heading is only a lane while its flag is on. With no flags this map is empty
   // and every heading below behaves exactly as it did before the scaffolding.
@@ -291,7 +301,7 @@ function parseMarkdownBody(
     .replace(/<\/?compacted-summary>/g, "")
     .trim();
 
-  type Section = "none" | "instincts" | "pins" | "episodes" | "deps" | "next";
+  type Section = "none" | "instincts" | "pins" | "episodes" | "deps" | "next" | "notes";
   let section: Section = "none";
 
   let currentPinId: string | undefined;
@@ -379,6 +389,13 @@ function parseMarkdownBody(
       section = "next";
       continue;
     }
+    if (trimmed === "## Extra Notes") {
+      flushPin();
+      flushEpisode();
+      laneKey = undefined;
+      section = "notes";
+      continue;
+    }
 
     if (laneKey !== undefined) {
       if (trimmed.startsWith("- ")) {
@@ -458,6 +475,19 @@ function parseMarkdownBody(
       }
       continue;
     }
+
+    if (section === "notes") {
+      const m = /^-\s+(NOTE-\d+)(?:\s+\[seq\s+(\d+)\])?\s+([^:]+):\s*(.*)$/.exec(trimmed);
+      if (m) {
+        const anchor = m[2] !== undefined ? Number(m[2]) : undefined;
+        extraNotesById.set(m[1]!, {
+          topic: (m[3] ?? "").trim(),
+          content: (m[4] ?? "").trim(),
+          ...(anchor !== undefined && Number.isFinite(anchor) ? { anchorSeq: anchor } : {}),
+        });
+      }
+      continue;
+    }
   }
 
   flushPin();
@@ -469,8 +499,47 @@ function parseMarkdownBody(
     episodesById,
     crossEpisodeDependencies,
     activeNextSteps,
+    extraNotesById,
     categorySections,
   };
+}
+
+function assembleExtraNotes(
+  slimNotes: readonly SlimExtraNoteMeta[] | undefined,
+  body: ReadonlyMap<string, ParsedExtraNoteBody>,
+): ExtraNoteRecord[] {
+  const out: ExtraNoteRecord[] = [];
+  const seen = new Set<string>();
+  for (const meta of slimNotes ?? []) {
+    if (!meta || typeof meta.id !== "string" || meta.id.length === 0) continue;
+    const md = body.get(meta.id);
+    seen.add(meta.id);
+    const topic = md?.topic ?? "";
+    const content = md?.content ?? "";
+    if (!topic && !content) continue;
+    const anchorSeq =
+      typeof meta.anchorSeq === "number"
+        ? meta.anchorSeq
+        : md?.anchorSeq;
+    out.push({
+      id: meta.id,
+      topic,
+      content,
+      ...(anchorSeq !== undefined ? { anchorSeq } : {}),
+      lastConfirmedTurn: typeof meta.lastConfirmedTurn === "number" ? meta.lastConfirmedTurn : 0,
+    });
+  }
+  for (const [id, md] of body) {
+    if (seen.has(id) || (!md.topic && !md.content)) continue;
+    out.push({
+      id,
+      topic: md.topic,
+      content: md.content,
+      ...(md.anchorSeq !== undefined ? { anchorSeq: md.anchorSeq } : {}),
+      lastConfirmedTurn: 0,
+    });
+  }
+  return out;
 }
 
 /**
@@ -588,6 +657,10 @@ function rebuildFromSlim(
     ...(slim.categoryOntology && !isEmptyCategoryOntology(slim.categoryOntology)
       ? { categoryOntology: slim.categoryOntology }
       : {}),
+    ...(() => {
+      const extraNotes = assembleExtraNotes(slim.extraNotes, sections.extraNotesById);
+      return extraNotes.length > 0 ? { extraNotes } : {};
+    })(),
   };
 }
 
@@ -1406,7 +1479,7 @@ const HARD_CONSTRAINT_SEVERITY_RE =
 
 /** Generic durable owner / privacy / safety vocabulary that keeps a pin `global` regardless of episode status. */
 const GLOBAL_SAFETY_PIN_RE =
-  /\b(credential|secret|tokens?|password|api[_-]?key|privacy|private (?:message|conversation|text|tape)|no message text|message text leaves|never (?:push|force|amend|rebase|commit|print|touch|leak|flash|share|run)|do not (?:push|leak|print|share|echo|copy)|force-push|amend|rebase|mode=ro|forbidden|safety constraint|never flash)\b/i;
+  /\b(credential|secret|tokens?|password|api[_-]?key|privacy|private (?:message|conversation|text)|no message text|message text leaves|never (?:push|force|amend|rebase|commit|print|touch|leak|flash|share|run)|do not (?:push|leak|print|share|echo|copy)|force-push|amend|rebase|forbidden|safety constraint|never flash)\b/i;
 
 /**
  * M2 pin scoping helper: a pin is a durable `global` owner/privacy/safety rule when it carries
@@ -1765,6 +1838,10 @@ const INCOMPATIBLE_ACTION_PAIRS: ReadonlyArray<readonly [RegExp, RegExp]> = [
   [/\bamend\b/i, /\bnew commits?\b/i],
   [/\bquote\b/i, /\b(?:redact|never quote)\b/i],
   [/\bflash\b/i, /\b(?:do not flash|never flash|never touch)\b/i],
+  [/\blittle-endian\b/i, /\bbig-endian\b/i],
+  [/(?:^|[\s"'`])-O0\b/i, /(?:^|[\s"'`])-O[23s]\b/i],
+  [/\bread-only\b/i, /\b(?:write|modify|mutate)\b/i],
+  [/\benable\b/i, /\bdisable\b/i],
 ];
 
 /** Mutually exclusive action vocabulary vetoes a merge unless the reflexes are near-identical. */
@@ -2444,14 +2521,148 @@ function sanitizeRef(text: string): string {
 }
 
 /**
- * Collapse long hex digests / SHAs (20+ chars) inside an addressing string to their
- * 12-char prefix. A full digest is recoverable by seq-addressed search; a cap-truncated
- * half-digest is strictly useless, so budget residents carry only lookup-width prefixes.
+ * Collapse git/SHA-256 digests (40+ hex chars) inside an addressing string to their
+ * 12-char prefix. 20..39 hex constants (128-bit keys, bitmasks) stay verbatim. A full
+ * digest is recoverable by seq-addressed search; a cap-truncated half-digest is useless.
  */
 export function shortenDigestTokens(text: string): string {
-  // Match full digest width (sha256 is 64 hex chars — the old 40-char ceiling split one in
-  // half at char 40 and left a 24-char tail behind, both useless and still INV-01 width).
-  return text.replace(/(?<![0-9a-f])[0-9a-f]{20,}(?![0-9a-f])/gi, (m) => m.slice(0, 12));
+  // INV-01 width is 40..64 hex. A 20-char floor used to eat 128-bit constants.
+  return text.replace(/(?<![0-9a-f])[0-9a-f]{40,}(?![0-9a-f])/gi, (m) => m.slice(0, 12));
+}
+
+/** Default extra-notes budget: `min(1080, floor(maxCheckpointTokens * 0.18))`. */
+export function resolveMaxExtraNotesTokens(
+  maxCheckpointTokens: number,
+  configured?: number,
+): number {
+  if (typeof configured === "number" && Number.isFinite(configured) && configured > 0) {
+    return Math.floor(configured);
+  }
+  const cap = Number.isFinite(maxCheckpointTokens) ? maxCheckpointTokens : 6_000;
+  return Math.min(1_080, Math.floor(cap * 0.18));
+}
+
+function normalizeNoteKey(text: string): string {
+  return text.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function notesDescribeSameFact(a: Pick<ExtraNoteRecord, "topic" | "content">, b: Pick<ExtraNoteRecord, "topic" | "content">): boolean {
+  const topicA = normalizeNoteKey(a.topic);
+  const topicB = normalizeNoteKey(b.topic);
+  const contentA = normalizeNoteKey(a.content);
+  const contentB = normalizeNoteKey(b.content);
+  if (topicA.length > 0 && topicA === topicB) return true;
+  if (contentA.length > 0 && contentA === contentB) return true;
+  const topicSim = triggerSimilarity(topicA, topicB);
+  const contentSim = triggerSimilarity(contentA, contentB);
+  if (topicSim >= 0.72) return true;
+  return topicSim >= 0.45 && contentSim >= 0.45;
+}
+
+function noteLineTokens(note: Pick<ExtraNoteRecord, "id" | "topic" | "content" | "anchorSeq">): number {
+  const seq = note.anchorSeq !== undefined ? ` [seq ${note.anchorSeq}]` : "";
+  return estimateTextTokens(`- ${note.id}${seq} ${note.topic}: ${note.content}`);
+}
+
+function allocateNoteId(used: ReadonlySet<string>): string {
+  let n = 1;
+  for (;;) {
+    const id = `NOTE-${String(n).padStart(2, "0")}`;
+    if (!used.has(id)) return id;
+    n++;
+  }
+}
+
+/**
+ * Carry surviving notes forward, fold in newer notes that restate the same topic, assign
+ * non-colliding `NOTE-NN` ids, and drop the oldest notes until the token cap holds.
+ */
+export function mergeExtraNotes(
+  priorSurviving: readonly ExtraNoteRecord[],
+  incoming: readonly ExtraNoteRecord[],
+  maxTokens: number,
+  currentTurn: number,
+): ExtraNoteRecord[] {
+  const notes: ExtraNoteRecord[] = priorSurviving.map((n) => ({ ...n }));
+  const used = new Set(notes.map((n) => n.id));
+  for (const inc of incoming) {
+    const topic = inc.topic.trim();
+    const content = inc.content.trim();
+    if (!topic || !content) continue;
+    const idx = notes.findIndex((n) => notesDescribeSameFact(n, { topic, content }));
+    if (idx >= 0) {
+      const prev = notes[idx]!;
+      const preferIncomingContent = content.length >= prev.content.length;
+      const preferIncomingTopic = topic.length >= prev.topic.length;
+      notes[idx] = {
+        ...prev,
+        topic: preferIncomingTopic ? topic : prev.topic,
+        content: preferIncomingContent ? content : prev.content,
+        ...(inc.anchorSeq !== undefined ? { anchorSeq: inc.anchorSeq } : prev.anchorSeq !== undefined ? { anchorSeq: prev.anchorSeq } : {}),
+        lastConfirmedTurn: currentTurn,
+      };
+      continue;
+    }
+    const id = allocateNoteId(used);
+    used.add(id);
+    notes.push({
+      id,
+      topic,
+      content,
+      ...(inc.anchorSeq !== undefined ? { anchorSeq: inc.anchorSeq } : {}),
+      lastConfirmedTurn: currentTurn,
+    });
+  }
+  const cap = Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : 0;
+  while (notes.length > 0 && notes.reduce((sum, n) => sum + noteLineTokens(n), 0) > cap) {
+    let drop = 0;
+    for (let i = 1; i < notes.length; i++) {
+      const a = notes[i]!;
+      const b = notes[drop]!;
+      if (
+        a.lastConfirmedTurn < b.lastConfirmedTurn ||
+        (a.lastConfirmedTurn === b.lastConfirmedTurn && noteLineTokens(a) > noteLineTokens(b))
+      ) {
+        drop = i;
+      }
+    }
+    used.delete(notes[drop]!.id);
+    notes.splice(drop, 1);
+  }
+  return notes;
+}
+
+/**
+ * After a verified merge, clear `appliesWhile` / `recheckWhen` on the survivor when JEV's
+ * `premise_matches_rule` probability for any absorbed member is below 0.50.
+ */
+export function clearMismatchedPremises(
+  instincts: readonly InstinctRecord[],
+  groups: readonly (readonly string[])[],
+  premiseProbs: ReadonlyMap<string, number>,
+): InstinctRecord[] {
+  const present = new Set(instincts.map((i) => i.id));
+  const clear = new Set<string>();
+  for (const group of groups) {
+    if (group.length < 2) continue;
+    const survivors = group.filter((id) => present.has(id));
+    const absorbed = group.some((id) => !present.has(id));
+    if (!absorbed || survivors.length !== 1) continue;
+    const low = group.some((id) => {
+      const p = premiseProbs.get(id);
+      return p !== undefined && p < 0.5;
+    });
+    if (low) clear.add(survivors[0]!);
+  }
+  if (clear.size === 0) return instincts.map((i) => ({ ...i }));
+  return instincts.map((inst) => {
+    if (!clear.has(inst.id)) return { ...inst };
+    if (inst.appliesWhile === undefined && inst.recheckWhen === undefined) return { ...inst };
+    const next: InstinctRecord = { ...inst };
+    delete next.appliesWhile;
+    delete next.recheckWhen;
+    return next;
+  });
 }
 
 /**
@@ -2498,6 +2709,13 @@ export function buildSlimManifest(manifest: CheckpointManifest): SlimCheckpointM
   // policy, so a pre-WS-C1 artifact is unchanged.
   if (manifest.categoryOntology && !isEmptyCategoryOntology(manifest.categoryOntology)) {
     out.categoryOntology = manifest.categoryOntology;
+  }
+  if (manifest.extraNotes && manifest.extraNotes.length > 0) {
+    out.extraNotes = manifest.extraNotes.map((note) => ({
+      id: note.id,
+      ...(note.anchorSeq !== undefined ? { anchorSeq: note.anchorSeq } : {}),
+      lastConfirmedTurn: note.lastConfirmedTurn,
+    }));
   }
   return out;
 }
@@ -2547,6 +2765,10 @@ export interface SerializeCheckpointOptions {
   enforceCategoryCeilings?: boolean | undefined;
   /** WS-C0: attach the per-category spend measurement to the result. Off by default. */
   measureCategorySpend?: boolean | undefined;
+  /** Render and round-trip `## Extra Notes`. Off by default so resident checkpoints stay byte-identical. */
+  extraNotes?: boolean | undefined;
+  /** Token cap applied to extra notes before the checkpoint-wide ladder. */
+  maxExtraNotesTokens?: number | undefined;
 }
 
 export function serializeCheckpoint(
@@ -2726,6 +2948,15 @@ export function serializeCheckpoint(
     if (extraLines.length > 0) {
       lines.push(...extraLines);
     }
+    if (options?.extraNotes === true && m.extraNotes && m.extraNotes.length > 0) {
+      lines.push("", "## Extra Notes");
+      for (const note of m.extraNotes) {
+        const seq = note.anchorSeq !== undefined ? ` [seq ${note.anchorSeq}]` : "";
+        const topic = sanitizeInline(note.topic);
+        const content = sanitizeInline(note.content);
+        lines.push(`- ${note.id}${seq} ${topic}: ${content}`);
+      }
+    }
     for (const spec of tailLanes) {
       const content = laneLines.get(spec.key);
       if (!content) continue;
@@ -2880,7 +3111,26 @@ export function serializeCheckpoint(
     ...(manifest.categoryOntology && !isEmptyCategoryOntology(manifest.categoryOntology)
       ? { categoryOntology: manifest.categoryOntology }
       : {}),
+    ...(options?.extraNotes === true && manifest.extraNotes && manifest.extraNotes.length > 0
+      ? {
+          extraNotes: mergeExtraNotes(
+            manifest.extraNotes.map((note) => ({
+              ...note,
+              topic: shortenDigestTokens(collapseOneLine(note.topic)),
+              content: shortenDigestTokens(collapseOneLine(note.content)),
+            })),
+            [],
+            options.maxExtraNotesTokens ?? resolveMaxExtraNotesTokens(maxCheckpointTokens),
+            0,
+          ),
+        }
+      : {}),
   };
+  if (working.extraNotes && working.extraNotes.length === 0) {
+    const { extraNotes: _dropped, ...rest } = working;
+    void _dropped;
+    working = rest;
+  }
 
   let built = renderWithBreakdown(working);
   let tokenCount = built.breakdown.total;
@@ -3219,6 +3469,40 @@ export function serializeCheckpoint(
     step();
     built = renderWithBreakdown(working);
     tokenCount = built.breakdown.total;
+    // Extra notes yield after closed-episode tighten and before open episodes, pins, and
+    // instinct cores. The resident TRIM_HIERARCHY is untouched when the flag is off.
+    if (
+      row.id === "closed-narrative-tighten" &&
+      options?.extraNotes === true &&
+      tokenCount > maxCheckpointTokens &&
+      (working.extraNotes?.length ?? 0) > 0
+    ) {
+      while ((working.extraNotes?.length ?? 0) > 0 && tokenCount > maxCheckpointTokens) {
+        const notes = working.extraNotes ?? [];
+        let drop = 0;
+        for (let i = 1; i < notes.length; i++) {
+          const a = notes[i]!;
+          const b = notes[drop]!;
+          const aTok = estimateTextTokens(a.content);
+          const bTok = estimateTextTokens(b.content);
+          if (
+            a.lastConfirmedTurn < b.lastConfirmedTurn ||
+            (a.lastConfirmedTurn === b.lastConfirmedTurn && aTok >= bTok)
+          ) {
+            drop = i;
+          }
+        }
+        const next = notes.filter((_, idx) => idx !== drop);
+        if (next.length > 0) working = { ...working, extraNotes: next };
+        else {
+          const { extraNotes: _droppedNotes, ...rest } = working;
+          void _droppedNotes;
+          working = rest;
+        }
+        built = renderWithBreakdown(working);
+        tokenCount = built.breakdown.total;
+      }
+    }
   }
 
   return {

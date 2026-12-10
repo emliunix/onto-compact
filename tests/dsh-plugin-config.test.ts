@@ -35,6 +35,9 @@ describe("P-dsh-07 config extends the base schema", () => {
     expect(resolved.plugin.jev.mode).toBe("heuristic");
     expect(resolved.plugin.jev.apiKeyEnv).toBe("TYPESAFE_API_KEY");
     expect(resolved.plugin.maxContentTokens).toBe(6000);
+    expect(resolved.plugin.extraNotes).toBe(false);
+    expect(resolved.plugin.jevProbes).toBeUndefined();
+    expect(resolved.plugin.maxExtraNotesTokens).toBeUndefined();
     expect(resolved.plugin.categories).toEqual({
       intent: false,
       deadEnd: false,
@@ -52,6 +55,9 @@ describe("P-dsh-07 config extends the base schema", () => {
     expect(policy).not.toHaveProperty("models");
     expect(policy).not.toHaveProperty("authorConcurrency");
     expect(policy).not.toHaveProperty("jev");
+    expect(policy).not.toHaveProperty("extraNotes");
+    expect(policy).not.toHaveProperty("jevProbes");
+    expect(policy).not.toHaveProperty("maxExtraNotesTokens");
 
     const ctx = new Context();
     const engine = new OntoCompactEngine(ctx, {
@@ -66,6 +72,25 @@ describe("P-dsh-07 config extends the base schema", () => {
     expect(engine.pluginConfig.models).toBeUndefined();
     expect(engine.pluginConfig.authorConcurrency).toBe(1);
     expect(engine.pluginConfig.maxContentTokens).toBe(6000);
+  });
+
+  it("accepts extraNotes and jevProbes opt-ins without leaking them into inherited policy", () => {
+    const resolved = resolvePluginConfig({
+      extraNotes: true,
+      maxExtraNotesTokens: 400,
+      jevProbes: { closureVerification: true, technicalAnchor: false, instinctConsolidation: true },
+    });
+    expect(resolved.plugin.extraNotes).toBe(true);
+    expect(resolved.plugin.maxExtraNotesTokens).toBe(400);
+    expect(resolved.plugin.jevProbes).toEqual({
+      closureVerification: true,
+      technicalAnchor: false,
+      instinctConsolidation: true,
+    });
+    const policy = inheritedPolicyConfig(resolved.whole);
+    expect(policy).not.toHaveProperty("extraNotes");
+    expect(policy).not.toHaveProperty("jevProbes");
+    expect(() => resolvePluginConfig({ maxExtraNotesTokens: 0 })).toThrow(/maxExtraNotesTokens|min/);
   });
 
   it("accepts explicit category opt-in models.reasoning and custom authorConcurrency", () => {

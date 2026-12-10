@@ -66,6 +66,7 @@ export const RESERVED_QUESTION_ID_PREFIXES: readonly string[] = [
   "s1b_trap",
   "s1b_trade",
   "s1b_collab",
+  "s1b_tech",
 ] as const;
 
 const ID_RE = /^[a-z][a-z0-9_]*$/;

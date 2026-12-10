@@ -29,8 +29,11 @@ import { registerCategoryPredicates } from "./category-detection.js";
 import type {
   BorderlineCard,
   EpisodeDefinition,
+  EpisodeRecord,
+  ExtraNoteRecord,
   InstinctPredicates,
   InstinctRecord,
+  JevProbeFlags,
   JevScanStats,
   JevUsageStats,
   KeepValueLevel,
@@ -110,6 +113,8 @@ export interface JevScannerOptions {
    * while its lane flag is on; with no flags the scanner asks exactly the resident questions.
    */
   categorySections?: CategorySectionFlags | undefined;
+  /** Opt-in probes. Every flag defaults off so the resident Stage 1B wire stays byte-identical. */
+  jevProbes?: JevProbeFlags | undefined;
   signal?: AbortSignal;
 }
 
@@ -808,6 +813,7 @@ export function heuristicClassifyCardStage1B(
   s1aInstinctProb: number,
   pinProbabilityThreshold: number,
   categoryPredicates: readonly CategoryPredicateDefinition[] = [],
+  technicalAnchor = false,
 ): {
   classification: Stage1BClassification;
   pinProbability: number;
@@ -891,6 +897,14 @@ export function heuristicClassifyCardStage1B(
       isInstinctBearing,
       isHardConstraintPin,
       isBorderline,
+      ...(technicalAnchor
+        ? {
+            technicalAnchorProb:
+              /0x[0-9a-f]{2,}|\b\d+\.\d+\b|\b(?:abi|syscall|formula|layout|rodata)\b/i.test(text)
+                ? 0.8
+                : 0.1,
+          }
+        : {}),
       ...(categoryAnswers ? { categoryPredicates: categoryAnswers } : {}),
     },
     pinProbability: predicates.userCorrectionOrPushback,
@@ -908,6 +922,8 @@ export function runDeterministicFallbackScan(
     partialStats?: Partial<JevScanStats>;
     /** WS-C0: the enabled category predicates; empty by default. */
     categoryPredicates?: readonly CategoryPredicateDefinition[];
+    /** Opt-in technical-anchor probe. Off leaves the classification shape unchanged. */
+    technicalAnchor?: boolean;
   },
 ): Pass1ScanResult {
   const episodes = sanitizeEpisodeMenu(ontology.episodes);
@@ -944,6 +960,7 @@ export function runDeterministicFallbackScan(
       s1a.instinctProb,
       options.pinProbabilityThreshold,
       options.categoryPredicates ?? [],
+      options.technicalAnchor === true,
     );
     episodeBuckets.get(s1b.classification.episodeId)!.push(card.cardId);
     stage1B.set(card.cardId, s1b.classification);
@@ -1028,6 +1045,7 @@ export class JevScanner {
   private readonly failClosed: boolean;
   /** WS-C0: the category predicates this scanner puts on the wire (empty unless flagged on). */
   private readonly categoryPredicates: readonly CategoryPredicateDefinition[];
+  private readonly jevProbes: JevProbeFlags;
 
   constructor(options: JevScannerOptions = {}) {
     // WS-C1: the category predicates register here, idempotently. Registration alone is inert —
@@ -1052,6 +1070,7 @@ export class JevScanner {
     this.instinctSelectionThreshold = options.instinctSelectionThreshold ?? 0.48;
     this.pinProbabilityThreshold = options.pinProbabilityThreshold ?? 0.85;
     this.categoryPredicates = enabledCategoryPredicates(options.categorySections);
+    this.jevProbes = options.jevProbes ?? {};
   }
 
   async scanCards(
@@ -1069,6 +1088,7 @@ export class JevScanner {
         pinProbabilityThreshold: this.pinProbabilityThreshold,
         fallbackReason: "No JEV judgeBackend configured",
         categoryPredicates: this.categoryPredicates,
+        ...(this.jevProbes.technicalAnchor === true ? { technicalAnchor: true } : {}),
       });
     }
 
@@ -1236,7 +1256,8 @@ export class JevScanner {
       }));
       // WS-C0: a flagged category predicate adds exactly one question per card; with none
       // enabled this stays 5 and the windows pack byte-identically.
-      const stage1BQuestionsPerCard = 5 + this.categoryPredicates.length;
+      const technicalAnchorOn = this.jevProbes.technicalAnchor === true;
+      const stage1BQuestionsPerCard = 5 + this.categoryPredicates.length + (technicalAnchorOn ? 1 : 0);
       const stage1BWindows = buildOverlappingWindows(
         survivingCards,
         stage1BQuestionsPerCard,
@@ -1310,6 +1331,17 @@ export class JevScanner {
               false: "Routine mechanical step, ordinary status output, or passive notification with no durable boundary or hygiene rule.",
             },
           });
+          if (technicalAnchorOn) {
+            questions.push({
+              id: `s1b_tech__${card.cardId}`,
+              kind: "verify",
+              instruction: `Does card ${card.cardId} establish a concrete verified technical fact, numeric/hex constant, formula, ABI/memory/data layout, compiler/runtime contract, or measurement that later steps must not recompute or guess?`,
+              criteria: {
+                true: "The card states a concrete constant, formula, ABI, layout, contract, or measurement later steps must keep.",
+                false: "No such verified technical fact; narrative progress or a rule without a constant.",
+              },
+            });
+          }
           // WS-C0: category predicates ride after the resident four, in registration order.
           for (const def of this.categoryPredicates) {
             questions.push(buildCategoryPredicateQuestion(def, card.cardId));
@@ -1353,6 +1385,7 @@ export class JevScanner {
               stage1A.get(card.cardId)?.instinctOrConstraintProb ?? 0,
               this.pinProbabilityThreshold,
               this.categoryPredicates,
+              technicalAnchorOn,
             );
             stage1B.set(card.cardId, h.classification);
             continue;
@@ -1422,6 +1455,9 @@ export class JevScanner {
             (maxInstinctProb > 0.35 && maxInstinctProb < this.instinctSelectionThreshold) ||
             episodeConfidence < 0.65;
 
+          const technicalAnchorProb = technicalAnchorOn
+            ? verifyProb(ansById.get(`s1b_tech__${card.cardId}`))
+            : undefined;
           const classification: Stage1BClassification = {
             cardId: card.cardId,
             episodeId,
@@ -1433,6 +1469,7 @@ export class JevScanner {
             isInstinctBearing,
             isHardConstraintPin,
             isBorderline,
+            ...(technicalAnchorProb !== undefined ? { technicalAnchorProb } : {}),
             ...(categoryAnswers ? { categoryPredicates: categoryAnswers } : {}),
           };
           if (epAns?.distribution) classification.episodeDistribution = epAns.distribution;
@@ -1516,6 +1553,7 @@ export class JevScanner {
         pinProbabilityThreshold: this.pinProbabilityThreshold,
         fallbackReason: message,
         partialStats: stats,
+        ...(this.jevProbes.technicalAnchor === true ? { technicalAnchor: true } : {}),
       });
     }
   }
@@ -1641,6 +1679,418 @@ export class JevScanner {
       };
     }
   }
+
+  /**
+   * One verify batch: keep a prior extra note when it is still load-bearing (`p >= 0.50`).
+   * An empty prior list returns immediately. Heuristic mode (no backend) keeps every note.
+   */
+  async evaluateExtraNotesCarryForward(
+    priorNotes: readonly ExtraNoteRecord[],
+    episodeDeltasSummary: string,
+    tailCards: readonly StepCard[],
+    signal?: AbortSignal,
+  ): Promise<{ notes: ExtraNoteRecord[]; calls: number; questions: number; latencyMs: number; usage?: JevUsageStats }> {
+    if (priorNotes.length === 0) {
+      return { notes: [], calls: 0, questions: 0, latencyMs: 0 };
+    }
+    if (!this.judgeBackend) {
+      if (this.failClosed) {
+        throw new Error("JevScanner: failClosed is enabled but no JEV judgeBackend is configured");
+      }
+      return { notes: priorNotes.map((n) => ({ ...n })), calls: 0, questions: 0, latencyMs: 0 };
+    }
+    const notes = priorNotes.slice(0, this.maxQuestionsPerBatch);
+    const boundedCards: JsonValue[] = [];
+    let cardBudget = 8_000;
+    for (const card of tailCards.slice(-5)) {
+      const serialized = boundHeadTail(serializeStepCardForJev(card), 1_200).text;
+      const tok = estimateTextTokens(serialized);
+      if (boundedCards.length > 0 && cardBudget - tok < 0) break;
+      boundedCards.push({ cardId: card.cardId, content: serialized });
+      cardBudget -= tok;
+    }
+    const state: JsonValue = {
+      newEpisodeDeltas: boundHeadTail(episodeDeltasSummary, 8_000).text,
+      tailCards: boundedCards,
+      priorNotes: notes.map((note) => ({
+        id: note.id,
+        topic: note.topic,
+        content: boundHeadTail(note.content, 400).text,
+      })),
+    };
+    const questions: JudgeQuestion[] = notes.map((note) => ({
+      id: `note_keep__${note.id}`,
+      kind: "verify",
+      instruction: `Given the new episode progress, is prior note ${note.id} (${note.topic}: ${boundHeadTail(note.content, 240).text}) still load-bearing and needed for remaining work, or has it been superseded, completed, or fully absorbed?`,
+      criteria: {
+        true: "The note is still load-bearing for remaining work and is not fully absorbed by the new episode.",
+        false: "The note was superseded, completed, or fully absorbed and should be dropped.",
+      },
+    }));
+    try {
+      const { answers, latencyMs, usage, model } = await completeWithTimeout(
+        this.judgeBackend,
+        state,
+        questions,
+        this.timeoutMs,
+        signal,
+      );
+      const ansById = new Map(answers.map((a) => [a.id, a]));
+      const kept = notes.filter((note) => verifyProb(ansById.get(`note_keep__${note.id}`)) >= 0.5);
+      return {
+        notes: kept.map((n) => ({ ...n })),
+        calls: 1,
+        questions: questions.length,
+        latencyMs,
+        ...usageSpread(usage, model),
+      };
+    } catch (error) {
+      if (signal?.aborted || this.failClosed) throw error;
+      return { notes: priorNotes.map((n) => ({ ...n })), calls: 0, questions: 0, latencyMs: 0 };
+    }
+  }
+
+  /**
+   * One choose batch over episodes proposed closed. The caller reopens anything that is not
+   * `verified_complete` or `abandoned_or_superseded` at confidence >= 0.70.
+   */
+  async verifyEpisodeClosures(
+    episodes: readonly EpisodeRecord[],
+    cardsById: ReadonlyMap<string, StepCard>,
+    episodeBuckets: ReadonlyMap<string, readonly string[]>,
+    signal?: AbortSignal,
+  ): Promise<{
+    decisions: Array<{ id: string; verdict: string; confidence: number }>;
+    calls: number;
+    questions: number;
+    latencyMs: number;
+    usage?: JevUsageStats;
+  }> {
+    const closing = episodes.filter(
+      (ep) => ep.status === "closed" && (episodeBuckets.get(ep.id)?.length ?? 0) > 0,
+    );
+    if (closing.length === 0) {
+      return { decisions: [], calls: 0, questions: 0, latencyMs: 0 };
+    }
+    if (!this.judgeBackend) {
+      if (this.failClosed) {
+        throw new Error("JevScanner: failClosed is enabled but no JEV judgeBackend is configured");
+      }
+      return {
+        decisions: closing.map((ep) => ({ id: ep.id, verdict: "verified_complete", confidence: 1 })),
+        calls: 0,
+        questions: 0,
+        latencyMs: 0,
+      };
+    }
+    const packed = closing.slice(0, this.maxQuestionsPerBatch);
+    let tailCount = 5;
+    const buildState = (take: number, contentCap: number): JsonValue => ({
+      episodes: packed.map((ep) => {
+        const ids = episodeBuckets.get(ep.id) ?? [];
+        const cards = ids
+          .map((id) => cardsById.get(id))
+          .filter((c): c is StepCard => c !== undefined)
+          .slice(-take)
+          .map((c) => ({
+            cardId: c.cardId,
+            hasError: c.hasError,
+            content: boundHeadTail(serializeStepCardForJev(c), contentCap).text,
+          }));
+        return { id: ep.id, title: ep.title, summary: boundHeadTail(ep.summary, 600).text, cards };
+      }),
+    });
+    let state = buildState(tailCount, 900);
+    while (tailCount > 3 && estimateTextTokens(JSON.stringify(state)) > 24_000) {
+      tailCount -= 1;
+      state = buildState(tailCount, 900);
+    }
+    if (estimateTextTokens(JSON.stringify(state)) > 24_000) {
+      state = buildState(3, 280);
+    }
+    const questions: JudgeQuestion[] = packed.map((ep) => ({
+      id: `close__${ep.id}`,
+      kind: "choose",
+      instruction: `Given episode ${ep.id} ("${ep.title}") and its latest cards, is the proposed closure honest?`,
+      options: [
+        { id: "verified_complete", description: "The episode's deliverable is verified complete." },
+        { id: "in_progress_or_failing", description: "Work is still in progress, failing, or unverified." },
+        { id: "abandoned_or_superseded", description: "The work was explicitly abandoned or superseded." },
+      ],
+    }));
+    try {
+      const { answers, latencyMs, usage, model } = await completeWithTimeout(
+        this.judgeBackend,
+        state,
+        questions,
+        this.timeoutMs,
+        signal,
+      );
+      const ansById = new Map(answers.map((a) => [a.id, a]));
+      return {
+        decisions: packed.map((ep) => {
+          const ans = ansById.get(`close__${ep.id}`);
+          return {
+            id: ep.id,
+            verdict: ans?.value ?? "in_progress_or_failing",
+            confidence: typeof ans?.confidence === "number" ? ans.confidence : 0,
+          };
+        }),
+        calls: 1,
+        questions: questions.length,
+        latencyMs,
+        ...usageSpread(usage, model),
+      };
+    } catch (error) {
+      if (signal?.aborted || this.failClosed) throw error;
+      return {
+        decisions: packed.map((ep) => ({ id: ep.id, verdict: "in_progress_or_failing", confidence: 0 })),
+        calls: 0,
+        questions: 0,
+        latencyMs: 0,
+      };
+    }
+  }
+
+  /**
+   * One batch replacing generative T4 consolidation: session-learned filter, same-rule pairs,
+   * and premise alignment. Returns `unavailable` when no judge is configured so the caller can
+   * keep the generative path.
+   */
+  async evaluateInstinctConsolidation(
+    candidates: readonly InstinctRecord[],
+    pinnedIds: ReadonlySet<string>,
+    signal?: AbortSignal,
+  ): Promise<
+    | { unavailable: true }
+    | {
+        unavailable?: false;
+        kept: InstinctRecord[];
+        groups: string[][];
+        premiseProbs: Map<string, number>;
+        calls: number;
+        questions: number;
+        latencyMs: number;
+        usage?: JevUsageStats;
+      }
+  > {
+    if (!this.judgeBackend) {
+      if (this.failClosed) {
+        throw new Error("JevScanner: failClosed is enabled but no JEV judgeBackend is configured");
+      }
+      return { unavailable: true };
+    }
+    if (candidates.length === 0) {
+      return {
+        kept: [],
+        groups: [],
+        premiseProbs: new Map(),
+        calls: 0,
+        questions: 0,
+        latencyMs: 0,
+      };
+    }
+    const protectedId = (inst: InstinctRecord): boolean =>
+      inst.scope === "user" || pinnedIds.has(inst.id);
+    const learnTargets = candidates.filter((inst) => !protectedId(inst));
+    const premiseTargets = candidates.filter((inst) => inst.appliesWhile || inst.recheckWhen);
+    const cap = this.maxQuestionsPerBatch;
+    const learnAsked = learnTargets.slice(0, cap);
+    let room = cap - learnAsked.length;
+    const premiseAsked = premiseTargets.slice(0, Math.max(0, room));
+    room -= premiseAsked.length;
+    const pairPool: Array<{ i: number; j: number; score: number }> = [];
+    for (let i = 0; i < candidates.length; i++) {
+      for (let j = i + 1; j < candidates.length; j++) {
+        const a = candidates[i]!;
+        const b = candidates[j]!;
+        if (reflexesLookOpposed(a.reflex, b.reflex)) continue;
+        const blobA = `${a.trigger} ${a.reflex}`;
+        const blobB = `${b.trigger} ${b.reflex}`;
+        const jac = coarseTokenJaccard(blobA, blobB);
+        const shared = sharesScopeKey(
+          `${a.trigger} ${a.appliesWhile ?? ""}`,
+          `${b.trigger} ${b.appliesWhile ?? ""}`,
+        );
+        if (jac >= 0.15 || shared) pairPool.push({ i, j, score: shared ? Math.max(jac, 0.15) : jac });
+      }
+    }
+    pairPool.sort((a, b) => b.score - a.score || a.i - b.i || a.j - b.j);
+    const pairs = pairPool.slice(0, Math.max(0, room));
+    const questions: JudgeQuestion[] = [
+      ...learnAsked.map((inst) => ({
+        id: `learn__${inst.id}`,
+        kind: "verify" as const,
+        instruction: `Is instinct ${inst.id} ("When ${inst.trigger} -> ${inst.reflex}") a session-learned operational rule grounded in this session, rather than a generic coding platitude or ungrounded filler?`,
+        criteria: {
+          true: "The rule was learned from this session's evidence and is specific enough to survive compaction.",
+          false: "Generic platitude or ungrounded filler with no session-specific lesson.",
+        },
+      })),
+      ...pairs.map((pair) => {
+        const a = candidates[pair.i]!;
+        const b = candidates[pair.j]!;
+        return {
+          id: `same__${a.id}__${b.id}`,
+          kind: "verify" as const,
+          instruction: `Do instincts ${a.id} ("When ${a.trigger} -> ${a.reflex}") and ${b.id} ("When ${b.trigger} -> ${b.reflex}") state the same operational rule? Opposed reflexes (endianness, optimization level, read-only vs mutate, enable vs disable) are NOT the same rule.`,
+          criteria: {
+            true: "Same situation and a compatible reflex.",
+            false: "Different rules, or reflexes that are incompatible or opposed.",
+          },
+        };
+      }),
+      ...premiseAsked.map((inst) => ({
+        id: `prem__${inst.id}`,
+        kind: "verify" as const,
+        instruction: `Does the premise of instinct ${inst.id} still match its rule? appliesWhile: ${inst.appliesWhile ?? "(none)"}; recheckWhen: ${inst.recheckWhen ?? "(none)"}; rule: When ${inst.trigger} -> ${inst.reflex}.`,
+        criteria: {
+          true: "The premise and re-check clause describe the same rule.",
+          false: "The premise or re-check clause does not match the rule and should be cleared.",
+        },
+      })),
+    ];
+    const state: JsonValue = {
+      instincts: candidates.slice(0, 40).map((inst) => ({
+        id: inst.id,
+        scope: inst.scope,
+        trigger: inst.trigger,
+        reflex: inst.reflex,
+        appliesWhile: inst.appliesWhile ?? null,
+        recheckWhen: inst.recheckWhen ?? null,
+      })),
+    };
+    try {
+      const { answers, latencyMs, usage, model } = await completeWithTimeout(
+        this.judgeBackend,
+        state,
+        questions,
+        this.timeoutMs,
+        signal,
+      );
+      const ansById = new Map(answers.map((a) => [a.id, a]));
+      const kept = candidates.filter((inst) => {
+        if (protectedId(inst)) return true;
+        if (!learnAsked.some((asked) => asked.id === inst.id)) return true;
+        return verifyProb(ansById.get(`learn__${inst.id}`)) >= 0.4;
+      });
+      const keptIds = new Set(kept.map((inst) => inst.id));
+      const parent = new Map<string, string>();
+      const find = (id: string): string => {
+        const p = parent.get(id) ?? id;
+        if (p === id) return id;
+        const root = find(p);
+        parent.set(id, root);
+        return root;
+      };
+      const unite = (a: string, b: string): void => {
+        const ra = find(a);
+        const rb = find(b);
+        if (ra !== rb) parent.set(rb, ra);
+      };
+      for (const inst of kept) parent.set(inst.id, inst.id);
+      for (const pair of pairs) {
+        const a = candidates[pair.i]!;
+        const b = candidates[pair.j]!;
+        if (!keptIds.has(a.id) || !keptIds.has(b.id)) continue;
+        if (verifyProb(ansById.get(`same__${a.id}__${b.id}`)) >= 0.75) unite(a.id, b.id);
+      }
+      const components = new Map<string, string[]>();
+      for (const inst of kept) {
+        const root = find(inst.id);
+        const list = components.get(root) ?? [];
+        list.push(inst.id);
+        components.set(root, list);
+      }
+      const groups = [...components.values()].map((ids) => [...ids].sort());
+      const premiseProbs = new Map<string, number>();
+      for (const inst of premiseAsked) {
+        if (!keptIds.has(inst.id)) continue;
+        premiseProbs.set(inst.id, verifyProb(ansById.get(`prem__${inst.id}`)));
+      }
+      return {
+        kept,
+        groups,
+        premiseProbs,
+        calls: 1,
+        questions: questions.length,
+        latencyMs,
+        ...usageSpread(usage, model),
+      };
+    } catch (error) {
+      if (signal?.aborted || this.failClosed) throw error;
+      return {
+        kept: candidates.map((inst) => ({ ...inst })),
+        groups: candidates.map((inst) => [inst.id]),
+        premiseProbs: new Map(),
+        calls: 0,
+        questions: 0,
+        latencyMs: 0,
+      };
+    }
+  }
+}
+
+const OPPOSED_REFLEX_PAIRS: ReadonlyArray<readonly [RegExp, RegExp]> = [
+  [/\blittle-endian\b/i, /\bbig-endian\b/i],
+  [/(?:^|[\s"'\x60])-O0\b/i, /(?:^|[\s"'\x60])-O[23s]\b/i],
+  [/\bread-only\b/i, /\b(?:write|modify|mutate)\b/i],
+  [/\benable\b/i, /\bdisable\b/i],
+  [/\bcommits?\b/i, /\b(?:push|merge|install|restart)\b/i],
+];
+
+function reflexesLookOpposed(a: string, b: string): boolean {
+  for (const [left, right] of OPPOSED_REFLEX_PAIRS) {
+    const opposed =
+      (left.test(a) && right.test(b) && !right.test(a)) ||
+      (left.test(b) && right.test(a) && !right.test(b));
+    if (opposed) return true;
+  }
+  return false;
+}
+
+function coarseTokenJaccard(a: string, b: string): number {
+  const tok = (text: string): Set<string> =>
+    new Set(
+      text
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((t) => t.length >= 3),
+    );
+  const left = tok(a);
+  const right = tok(b);
+  if (left.size === 0 || right.size === 0) return 0;
+  let inter = 0;
+  for (const t of left) if (right.has(t)) inter++;
+  const union = left.size + right.size - inter;
+  return union === 0 ? 0 : inter / union;
+}
+
+function sharesScopeKey(a: string, b: string): boolean {
+  const keys = (text: string): Set<string> =>
+    new Set(
+      [...text.matchAll(/(?:\/[\w.-]+){2,}|[\w.-]+\.local\b|#[\w-]+/g)].map((m) => m[0].toLowerCase()),
+    );
+  const left = keys(a);
+  if (left.size === 0) return false;
+  for (const key of keys(b)) if (left.has(key)) return true;
+  return false;
+}
+
+function usageSpread(
+  usage: { inputTokens: number; outputTokens: number; totalTokens?: number } | undefined,
+  model: string | undefined,
+): { usage?: JevUsageStats } {
+  if (!usage) return {};
+  return {
+    usage: {
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      totalTokens: usage.totalTokens ?? usage.inputTokens + usage.outputTokens,
+      reportedCalls: 1,
+      ...(model !== undefined && model.length > 0 ? { model } : {}),
+    },
+  };
 }
 
 function heuristicSupersession(

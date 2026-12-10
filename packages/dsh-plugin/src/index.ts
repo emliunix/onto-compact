@@ -36,6 +36,7 @@ import type {
   CategoryModelPolicy,
   CategorySectionFlags,
   CheckpointManifestArtifact,
+  JevProbeFlags,
   DshEvent,
   LlmTaskCategory,
   ModelRoute,
@@ -109,6 +110,12 @@ const categoriesSchema: z<Partial<CategorySectionFlags>, CategorySectionFlags> =
   lexicon: z.boolean().default(false),
 });
 
+const jevProbesSchema: z<Partial<JevProbeFlags>, JevProbeFlags> = z.object({
+  closureVerification: z.boolean().default(false),
+  technicalAnchor: z.boolean().default(false),
+  instinctConsolidation: z.boolean().default(false),
+});
+
 /** The plugin's own keys, composed onto the base's policy schema. */
 export const ONTO_COMPACT_CONFIG_KEYS: {
   readonly models: z<CategoryModelPolicy | undefined, CategoryModelPolicy | undefined>;
@@ -118,6 +125,9 @@ export const ONTO_COMPACT_CONFIG_KEYS: {
   >;
   readonly authorConcurrency: z<number | undefined, number>;
   readonly categories: z<Partial<CategorySectionFlags>, CategorySectionFlags>;
+  readonly extraNotes: z<boolean | undefined, boolean>;
+  readonly maxExtraNotesTokens: z<number | undefined, number | undefined>;
+  readonly jevProbes: z<Partial<JevProbeFlags> | undefined, JevProbeFlags | undefined>;
   readonly maxContentTokens: z<number | undefined, number>;
   readonly diagnosticsDir: z<string | undefined, string>;
 } = {
@@ -125,6 +135,15 @@ export const ONTO_COMPACT_CONFIG_KEYS: {
   jev: jevSchema,
   authorConcurrency: z.number().step(1).min(1).default(1),
   categories: categoriesSchema,
+  extraNotes: z.boolean().default(false),
+  maxExtraNotesTokens: z.union([z.number().step(1).min(1), z.const(undefined)]) as unknown as z<
+    number | undefined,
+    number | undefined
+  >,
+  jevProbes: z.union([jevProbesSchema, z.const(undefined)]) as unknown as z<
+    Partial<JevProbeFlags> | undefined,
+    JevProbeFlags | undefined
+  >,
   maxContentTokens: z.number().step(1).min(1).default(6000),
   diagnosticsDir: z.string().default(""),
 };
@@ -167,6 +186,9 @@ export type OntoCompactWholeConfig = BasicCompactionConfig & {
   jev: { mode: "typesafe" | "heuristic"; apiKeyEnv: string };
   authorConcurrency: number;
   categories: CategorySectionFlags;
+  extraNotes: boolean;
+  maxExtraNotesTokens?: number | undefined;
+  jevProbes?: JevProbeFlags | undefined;
   maxContentTokens: number;
   diagnosticsDir: string;
 };
@@ -176,6 +198,9 @@ export interface OntoCompactConfig {
   jev: { mode: "typesafe" | "heuristic"; apiKeyEnv: string };
   authorConcurrency: number;
   categories: CategorySectionFlags;
+  extraNotes: boolean;
+  maxExtraNotesTokens?: number | undefined;
+  jevProbes?: JevProbeFlags | undefined;
   maxContentTokens: number;
   diagnosticsDir: string;
 }
@@ -186,6 +211,9 @@ export interface OntoCompactResolvedConfig {
   readonly jev: { readonly mode: "typesafe" | "heuristic"; readonly apiKeyEnv: string };
   readonly authorConcurrency: number;
   readonly categories: CategorySectionFlags;
+  readonly extraNotes: boolean;
+  readonly maxExtraNotesTokens?: number | undefined;
+  readonly jevProbes?: JevProbeFlags | undefined;
   readonly maxContentTokens: number;
   readonly diagnosticsDir: string;
 }
@@ -226,7 +254,7 @@ export function resolvePluginConfig(
       throw new Error(`onto-compact-dsh: unknown config key "${key}"`);
     }
   }
-  const { models, jev, authorConcurrency, categories, maxContentTokens, diagnosticsDir } = whole;
+  const { models, jev, authorConcurrency, categories, extraNotes, maxExtraNotesTokens, jevProbes, maxContentTokens, diagnosticsDir } = whole;
   if (!Number.isInteger(authorConcurrency) || authorConcurrency < 1) {
     throw new Error(`onto-compact-dsh: authorConcurrency must be a positive integer (got ${authorConcurrency})`);
   }
@@ -238,6 +266,9 @@ export function resolvePluginConfig(
       jev: { mode: jev.mode, apiKeyEnv: jev.apiKeyEnv },
       authorConcurrency,
       categories: { ...categories },
+      extraNotes: extraNotes === true,
+      ...(typeof maxExtraNotesTokens === "number" ? { maxExtraNotesTokens } : {}),
+      ...(jevProbes !== undefined ? { jevProbes: { ...jevProbes } } : {}),
       maxContentTokens,
       diagnosticsDir,
     },
@@ -365,6 +396,16 @@ export class OntoCompactEngine extends BasicCompactionEngine {
       maxCheckpointTokens: this.pluginConfig.maxContentTokens,
       ...(hasAnyFlag(this.pluginConfig.categories)
         ? { categorySections: { ...this.pluginConfig.categories } }
+        : {}),
+      ...(this.pluginConfig.extraNotes ? { extraNotes: true } : {}),
+      ...(this.pluginConfig.maxExtraNotesTokens !== undefined
+        ? { maxExtraNotesTokens: this.pluginConfig.maxExtraNotesTokens }
+        : {}),
+      ...(this.pluginConfig.jevProbes &&
+      (this.pluginConfig.jevProbes.closureVerification ||
+        this.pluginConfig.jevProbes.technicalAnchor ||
+        this.pluginConfig.jevProbes.instinctConsolidation)
+        ? { jevProbes: { ...this.pluginConfig.jevProbes } }
         : {}),
     };
     const orchestrator = new OntoCompactOrchestrator({
