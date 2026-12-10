@@ -149,3 +149,81 @@ def test_scorecard_control_hybrid_and_void_429(tmp_path: Path) -> None:
     assert "| `path-tracing` | Arm 2 | **PASS**" in md
     assert "3× / 900 in / 60 out" in md
     assert "**VOID**" in md
+
+
+def test_scorecard_aggregates_lead_and_subagent_sessions(tmp_path: Path) -> None:
+    sc = _load_scorecard()
+    trial_dir = tmp_path / "multi"
+    trial_dir.mkdir()
+    (trial_dir / "result.json").write_text(
+        json.dumps({"verifier_result": {"rewards": {"reward": 1.0}}}),
+        encoding="utf-8",
+    )
+    # Alphabetically first: depth=1 subagent (reproduces the single-file misattribution bug)
+    _write_jsonl(
+        trial_dir / "dsh-home" / "sessions" / "--app--" / "2f140a3e" / "session.v4.jsonl",
+        [
+            {"type": "session", "version": 4, "id": "2f140a3e", "delegationDepth": 1},
+            {"type": "turn/start", "time": 5_000, "data": {"turn": 1}},
+            {
+                "type": "assistant/message",
+                "time": 6_000,
+                "data": {
+                    "message": {"source": {"provider": "magpie-lan", "model": "zcode/GLM-5.3-Flash"}},
+                    "usage": {"inputTokens": 200, "cacheReadTokens": 1_000, "outputTokens": 50},
+                },
+            },
+            {"type": "compaction/start", "time": 7_000, "data": {"compactionId": "c-sub"}},
+            {"type": "compaction/end", "time": 9_000, "data": {"compactionId": "c-sub"}},
+            {"type": "turn/end", "time": 15_000, "data": {"turn": 1}},
+        ],
+    )
+    # Alphabetically later: depth=0 lead session
+    _write_jsonl(
+        trial_dir / "dsh-home" / "sessions" / "--app--" / "f38c886c" / "session.v4.jsonl",
+        [
+            {"type": "session", "version": 4, "id": "f38c886c", "delegationDepth": 0},
+            {"type": "turn/start", "time": 1_000, "data": {"turn": 1}},
+            {
+                "type": "assistant/message",
+                "time": 2_000,
+                "data": {
+                    "message": {"source": {"provider": "magpie-lan", "model": "zcode/GLM-5.3-Flash"}},
+                    "usage": {"inputTokens": 400, "cacheReadTokens": 2_000, "outputTokens": 100},
+                },
+            },
+            {
+                "type": "assistant/message",
+                "time": 3_000,
+                "data": {
+                    "message": {"source": {"provider": "magpie-lan", "model": "zcode/GLM-5.3-Flash"}},
+                    "usage": {"inputTokens": 300, "cacheReadTokens": 3_000, "outputTokens": 80},
+                },
+            },
+            {"type": "compaction/start", "time": 4_000, "data": {"compactionId": "c-lead"}},
+            {"type": "compaction/end", "time": 7_500, "data": {"compactionId": "c-lead"}},
+            {"type": "turn/end", "time": 21_000, "data": {"turn": 1}},
+        ],
+    )
+
+    m = sc.analyze_trial("path-tracing", "arm1-default", trial_dir)
+    assert m.status == "PASS"
+    assert m.session_count == 2
+    assert m.subagent_count == 1
+    assert m.steps == 3
+    assert m.lead_steps == 2
+    assert m.subagent_steps == 1
+    assert m.compactions_ok == 2
+    assert m.compactions_err == 0
+    # Wall-clock active_sec comes from the depth=0 lead session (20.0s), not overlapping subagent sum.
+    assert m.active_sec == 20.0
+    assert m.compaction_sec == 5.5
+    assert len(m.consumer_models) == 1
+    assert m.consumer_models[0].input_tokens == 900
+    assert m.consumer_models[0].cache_read_tokens == 6_000
+    assert m.consumer_models[0].output_tokens == 230
+    assert m.consumer_models[0].calls == 3
+
+    md = sc.render_markdown([m])
+    assert "3 *(2+1; 2s)*" in md
+    assert "| 2/0 |" in md

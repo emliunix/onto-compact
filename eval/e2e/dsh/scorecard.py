@@ -43,6 +43,10 @@ class TrialMetrics:
     reward: float | None = None
     void_reason: str | None = None
     steps: int = 0
+    lead_steps: int = 0
+    subagent_steps: int = 0
+    session_count: int = 0
+    subagent_count: int = 0
     active_sec: float = 0.0
     compaction_sec: float = 0.0
     compactions_ok: int = 0
@@ -74,6 +78,24 @@ def _find_first(root: Path, names: tuple[str, ...]) -> Path | None:
         if matches:
             return matches[0]
     return None
+
+
+def _find_all_sessions(root: Path) -> list[Path]:
+    """Return every DSH v4 session journal in a trial (lead + delegated subagents).
+
+    When both `.jsonl.zstd` and `.jsonl` exist in the same directory, keep only the
+    `.jsonl.zstd` file so no session is counted twice.
+    """
+    for name in ("session.v4.jsonl.zstd", "session.v4.jsonl"):
+        direct = root / name
+        if direct.is_file():
+            return [direct]
+    by_parent: dict[Path, Path] = {}
+    for name in ("session.v4.jsonl.zstd", "session.v4.jsonl"):
+        for match in sorted(root.rglob(name)):
+            if match.is_file() and match.parent not in by_parent:
+                by_parent[match.parent] = match
+    return [by_parent[parent] for parent in sorted(by_parent)]
 
 
 def _add_model_usage(
@@ -130,7 +152,7 @@ def analyze_trial(task: str, arm: str, trial_dir: Path) -> TrialMetrics:
     reward, exc_msg = _extract_reward(result_path)
     metrics.reward = reward
 
-    session_path = _find_first(trial_dir, ("session.v4.jsonl.zstd", "session.v4.jsonl"))
+    session_paths = _find_all_sessions(trial_dir)
     receipts_path = _find_first(trial_dir, ("onto-compact-receipts.jsonl",))
 
     consumer_bucket: dict[tuple[str, str], ModelTokenTotals] = {}
@@ -145,70 +167,63 @@ def analyze_trial(task: str, arm: str, trial_dir: Path) -> TrialMetrics:
     if receipts_path is not None:
         receipts = _read_jsonl(receipts_path)
 
-    if session_path is not None:
-        events = _read_jsonl(session_path)
-        turn_times: dict[int, list[int | None]] = {}
-        comp_starts: dict[str, int] = {}
-        comp_ms = 0
-        last_time: int | None = None
+    if session_paths:
+        lead_active_ms = 0
+        fallback_active_ms = 0
+        has_lead_session = False
+        total_comp_ms = 0
 
-        for ev in events:
-            tm = ev.get("time")
-            if isinstance(tm, int):
-                last_time = tm
-            ev_type = ev.get("type")
-            data = ev.get("data") or {}
+        for session_path in session_paths:
+            events = _read_jsonl(session_path)
+            if not events:
+                continue
+            metrics.session_count += 1
+            header = events[0] if events[0].get("type") == "session" else {}
+            depth = int(header.get("delegationDepth") or 0)
+            is_subagent = depth > 0
+            if is_subagent:
+                metrics.subagent_count += 1
+            else:
+                has_lead_session = True
 
-            if ev_type == "turn/start":
-                turn_no = data.get("turn")
-                if isinstance(turn_no, int):
-                    turn_times[turn_no] = [tm if isinstance(tm, int) else None, None]
-            elif ev_type == "turn/end":
-                turn_no = data.get("turn")
-                if isinstance(turn_no, int) and turn_no in turn_times:
-                    turn_times[turn_no][1] = tm if isinstance(tm, int) else None
-            elif ev_type == "assistant/message":
-                metrics.steps += 1
-                msg = data.get("message") or {}
-                src = msg.get("source") or {}
-                provider = str(src.get("provider") or "unknown")
-                model = str(src.get("model") or "unknown")
-                usage = data.get("usage") or {}
-                if not usage:
-                    for block in data.get("stream") or []:
-                        if isinstance(block, dict) and isinstance(block.get("usage"), dict):
-                            usage = block["usage"]
-                if usage:
-                    _add_model_usage(
-                        consumer_bucket,
-                        provider,
-                        model,
-                        input_tokens=int(usage.get("inputTokens") or 0),
-                        cache_read_tokens=int(usage.get("cacheReadTokens") or 0),
-                        cache_write_tokens=int(usage.get("cacheWriteTokens") or 0),
-                        output_tokens=int(usage.get("outputTokens") or 0),
-                        total_tokens=(
-                            int(usage["totalTokens"])
-                            if usage.get("totalTokens") is not None
-                            else None
-                        ),
-                        calls=1,
-                    )
-            elif ev_type == "compaction/start":
-                cid = str(data.get("compactionId") or "")
-                if cid and isinstance(tm, int):
-                    comp_starts[cid] = tm
-            elif ev_type == "compaction/summary":
-                # Only attribute compaction/summary tokens from the session log when plugin
-                # receipts are absent (control arm). When plugin receipts exist, receipts carry
-                # the exact per-model breakdown (T3 + T4 + T1).
-                if not receipts:
+            turn_times: dict[int, list[int | None]] = {}
+            comp_starts: dict[str, int] = {}
+            session_comp_ms = 0
+            last_time: int | None = None
+
+            for ev in events:
+                tm = ev.get("time")
+                if isinstance(tm, int):
+                    last_time = tm
+                ev_type = ev.get("type")
+                data = ev.get("data") or {}
+
+                if ev_type == "turn/start":
+                    turn_no = data.get("turn")
+                    if isinstance(turn_no, int):
+                        turn_times[turn_no] = [tm if isinstance(tm, int) else None, None]
+                elif ev_type == "turn/end":
+                    turn_no = data.get("turn")
+                    if isinstance(turn_no, int) and turn_no in turn_times:
+                        turn_times[turn_no][1] = tm if isinstance(tm, int) else None
+                elif ev_type == "assistant/message":
+                    metrics.steps += 1
+                    if is_subagent:
+                        metrics.subagent_steps += 1
+                    else:
+                        metrics.lead_steps += 1
+                    msg = data.get("message") or {}
+                    src = msg.get("source") or {}
+                    provider = str(src.get("provider") or "unknown")
+                    model = str(src.get("model") or "unknown")
                     usage = data.get("usage") or {}
-                    provider = str(data.get("provider") or "unknown")
-                    model = str(data.get("model") or "unknown")
+                    if not usage:
+                        for block in data.get("stream") or []:
+                            if isinstance(block, dict) and isinstance(block.get("usage"), dict):
+                                usage = block["usage"]
                     if usage:
                         _add_model_usage(
-                            compaction_bucket,
+                            consumer_bucket,
                             provider,
                             model,
                             input_tokens=int(usage.get("inputTokens") or 0),
@@ -222,29 +237,62 @@ def analyze_trial(task: str, arm: str, trial_dir: Path) -> TrialMetrics:
                             ),
                             calls=1,
                         )
-            elif ev_type == "compaction/end":
-                cid = str(data.get("compactionId") or "")
-                err = data.get("error")
-                if err:
-                    metrics.compactions_err += 1
-                    err_str = str(err)
-                    if "429" in err_str or "1302" in err_str or "rate_limit" in err_str.lower():
-                        saw_429 = True
-                        metrics.void_reason = "HTTP 429 during compaction"
-                else:
-                    metrics.compactions_ok += 1
-                    if cid in comp_starts and isinstance(tm, int) and tm >= comp_starts[cid]:
-                        comp_ms += tm - comp_starts[cid]
+                elif ev_type == "compaction/start":
+                    cid = str(data.get("compactionId") or "")
+                    if cid and isinstance(tm, int):
+                        comp_starts[cid] = tm
+                elif ev_type == "compaction/summary":
+                    # Only attribute compaction/summary tokens from the session log when plugin
+                    # receipts are absent (control arm). When plugin receipts exist, receipts carry
+                    # the exact per-model breakdown (T3 + T4 + T1).
+                    if not receipts:
+                        usage = data.get("usage") or {}
+                        provider = str(data.get("provider") or "unknown")
+                        model = str(data.get("model") or "unknown")
+                        if usage:
+                            _add_model_usage(
+                                compaction_bucket,
+                                provider,
+                                model,
+                                input_tokens=int(usage.get("inputTokens") or 0),
+                                cache_read_tokens=int(usage.get("cacheReadTokens") or 0),
+                                cache_write_tokens=int(usage.get("cacheWriteTokens") or 0),
+                                output_tokens=int(usage.get("outputTokens") or 0),
+                                total_tokens=(
+                                    int(usage["totalTokens"])
+                                    if usage.get("totalTokens") is not None
+                                    else None
+                                ),
+                                calls=1,
+                            )
+                elif ev_type == "compaction/end":
+                    cid = str(data.get("compactionId") or "")
+                    err = data.get("error")
+                    if err:
+                        metrics.compactions_err += 1
+                        err_str = str(err)
+                        if "429" in err_str or "1302" in err_str or "rate_limit" in err_str.lower():
+                            saw_429 = True
+                            metrics.void_reason = "HTTP 429 during compaction"
+                    else:
+                        metrics.compactions_ok += 1
+                        if cid in comp_starts and isinstance(tm, int) and tm >= comp_starts[cid]:
+                            session_comp_ms += tm - comp_starts[cid]
 
-        active_ms = 0
-        for _, (start_t, end_t) in sorted(turn_times.items()):
-            if start_t is None:
-                continue
-            stop_t = end_t if end_t is not None else last_time
-            if stop_t is not None and stop_t >= start_t:
-                active_ms += stop_t - start_t
-        metrics.active_sec = round(active_ms / 1000.0, 1)
-        metrics.compaction_sec = round(comp_ms / 1000.0, 1)
+            session_active_ms = 0
+            for _, (start_t, end_t) in sorted(turn_times.items()):
+                if start_t is None:
+                    continue
+                stop_t = end_t if end_t is not None else last_time
+                if stop_t is not None and stop_t >= start_t:
+                    session_active_ms += stop_t - start_t
+            if not is_subagent:
+                lead_active_ms += session_active_ms
+            fallback_active_ms = max(fallback_active_ms, session_active_ms)
+            total_comp_ms += session_comp_ms
+
+        metrics.active_sec = round((lead_active_ms if has_lead_session else fallback_active_ms) / 1000.0, 1)
+        metrics.compaction_sec = round(total_comp_ms / 1000.0, 1)
 
     if receipts:
         receipt_comp_ms = 0
@@ -348,6 +396,11 @@ def render_markdown(rows: list[TrialMetrics]) -> str:
             jev_cell = f"{r.jev_calls}× / {r.jev_input_tokens:,} in / {r.jev_output_tokens:,} out"
         else:
             jev_cell = f"{r.jev_calls}× / *(unreported)*"
+        steps_cell = (
+            f"{r.steps:,} *({r.lead_steps:,}+{r.subagent_steps:,}; {r.session_count}s)*"
+            if r.subagent_count > 0
+            else f"{r.steps:,}"
+        )
         lines.append(
             "| "
             + " | ".join(
@@ -355,7 +408,7 @@ def render_markdown(rows: list[TrialMetrics]) -> str:
                     f"`{r.task}`",
                     r.arm,
                     status,
-                    f"{r.steps:,}",
+                    steps_cell,
                     f"{r.active_sec:.1f}s *({r.compaction_sec:.1f}s)*",
                     f"{r.compactions_ok}/{r.compactions_err}",
                     _fmt_models(r.consumer_models),
