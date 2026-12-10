@@ -19,6 +19,8 @@ documents:
     artifact_kind: docs
     modules: [doc-verify/modules/docs.yaml]
     required_sections: []
+  - pattern: docs/models-use.md
+    exclude: true
   - pattern: docs/modules/*/properties.md
     artifact_kind: module-properties
     modules: [doc-verify/modules/module-properties.yaml]

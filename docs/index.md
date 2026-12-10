@@ -11,7 +11,7 @@ One hop from question to owning file.
 | What does package X export? | `docs/modules/<pkg>/contract.md` |
 | What properties does X claim? | `docs/modules/<pkg>/properties.md` + `verification.md` |
 | How is compaction quality verified? | `docs/eval-tiers.md` |
-| Which models play which roles? | `docs/models-use.md` |
+| Which models play which roles? | `design/14-task-taxonomy-and-model-policy.md` (local env overrides in gitignored docs/models-use.md) |
 | How do module docs move with code? | project-skeleton skill § Module docs: design → module docs → code |
 | Why does something exist? | `design/NN-*.md` |
 | What is in flight? | `goals/NN-*.md` |

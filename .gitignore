@@ -4,6 +4,8 @@
 *.pem
 *.key
 .env.doc-verify
+docs/models-use.md
+docs/models-use.yaml
 .doc-verify-cache/
 __pycache__/
 .pytest_cache/
