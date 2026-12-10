@@ -75,3 +75,10 @@ def test_category_routing_and_cost_ledger_gates() -> None:
     """P-dsh-10: session-model default, T4-only opt-in routing, authorConcurrency bound,
     and schemaVersion: 2 PluginReceipt per-category/per-model usage including T1 JEV."""
     _vitest("tests/dsh-plugin-engine.test.ts")
+
+
+def test_fail_loud_observability_gates() -> None:
+    """P-dsh-11: startup onto-compact-config.json (no secrets), PluginReceipt policyFlags and
+    probeActivity emission, workingFacts config plumbing, and working-facts invariant isolation."""
+    _vitest("tests/dsh-plugin-config.test.ts")
+    _vitest("tests/dsh-plugin-engine.test.ts")

@@ -22,18 +22,22 @@ import {
   deduplicateBullets,
   extractDistinctiveLiterals,
   filterStaleCrossEpisodeDependencies,
+  lintWorkingFactsProvenance,
   mergeAndEnforceInstinctCap,
   mergeEpisodes,
   mergeExtraNotes,
+  mergeWorkingFacts,
   orderAnchorsByDistinctiveness,
   parseCheckpoint,
+  rankPinsBySalience,
   resolveMaxExtraNotesTokens,
+  resolveMaxWorkingFactsTokens,
   scopePinnedConstraints,
   serializeCheckpoint,
   type SerializeCheckpointOptions,
 } from "./checkpoint.js";
 import { appendDiagnosticReceiptJsonl, buildDiagnosticReceipt } from "./diagnostics.js";
-import { JevScanner, sanitizeEpisodeMenu } from "./jev-scanner.js";
+import { JevScanner, hasSubstantiveTechnicalPayload, sanitizeEpisodeMenu } from "./jev-scanner.js";
 import { enabledCategorySections, type CheckpointCategorySections } from "./category-budget.js";
 import {
   assembleCategoryOntology,
@@ -66,10 +70,12 @@ import {
   CONSTRAINT_CUE_RE,
   extractCardConstraintHints,
   formatTurnOutline,
+  serializeStepCardForJev,
 } from "./projector.js";
 import { boundHeadTail, boundHeadTailWithRules, estimateTextTokens, trimAtBoundary } from "./tokens.js";
 import { AUTHORING_MAX_OUTPUT_TOKENS, TRUNCATION_RISK_RATIO } from "./types.js";
 import type {
+  ArchivedWorkingFact,
   BorderlineCard,
   CacheLifecyclePolicy,
   CheckpointManifest,
@@ -103,10 +109,14 @@ import type {
   PinnedConstraint,
   PriorEpisodeUpdate,
   ProjectedSpan,
+  ReDerivationTier,
   SeqRange,
   StepCard,
   SupersededInstinctAudit,
   SupersessionDecision,
+  WorkingFactEpistemicStatus,
+  WorkingFactKind,
+  WorkingFactRecord,
 } from "./types.js";
 
 export const DEFAULT_POLICY: CacheLifecyclePolicy = {
@@ -654,6 +664,7 @@ function formatCardsForPass2(
   cards: readonly StepCard[],
   maxTotalTokens = 44_000,
   mode: "episode" | "instinct" = "episode",
+  technicalAnchorCardIds?: ReadonlySet<string>,
 ): string {
   if (cards.length === 0) return "(no cards)";
   const instinctMode = mode === "instinct";
@@ -669,8 +680,9 @@ function formatCardsForPass2(
       : boundHeadTail(text, budget, seq).text;
 
   for (const card of cards) {
+    const isTech = technicalAnchorCardIds?.has(card.cardId) === true;
     const parts: string[] = [
-      `### ${card.cardId} (turn=${card.turn}, step=${card.step}, seq=${card.seqRange.start}..${card.seqRange.end}${card.hasError ? ", ERROR" : ""})`,
+      `### ${card.cardId} (turn=${card.turn}, step=${card.step}, seq=${card.seqRange.start}..${card.seqRange.end}${card.hasError ? ", ERROR" : ""}${isTech ? ", TECH-ANCHOR" : ""})`,
     ];
     for (const u of card.userExcerpts) {
       const b = ruleBound(u.fullText, Math.min(instinctMode ? 1_200 : 800, perCardBudget), u.seq);
@@ -679,20 +691,21 @@ function formatCardsForPass2(
     if (card.assistantText.length > 0) {
       const b = ruleBound(
         card.assistantText,
-        Math.min(instinctMode ? 900 : 600, perCardBudget),
+        Math.min(instinctMode ? 900 : isTech ? 1_000 : 750, perCardBudget),
         card.seqRange.start,
       );
       parts.push(`ASSISTANT: ${b}`);
     }
     // Direct (non-PTC) tool calls carry `write`/`edit` content and command lines whose full
-    // arguments hold rules and mechanisms the 240-char preview hides.
+    // arguments hold rules and mechanisms the 240-char preview hides (design/16 P0-2: scale
+    // dynamically with perCardBudget rather than clamping at 500 tokens).
+    const argCap = Math.min(
+      instinctMode ? 900 : Math.max(800, Math.floor(perCardBudget * (isTech ? 0.5 : 0.4))),
+      perCardBudget,
+    );
     for (const tc of card.toolCalls) {
       if (tc.rawArguments.length <= tc.argsPreview.length + 24) continue;
-      const b = ruleBound(
-        tc.rawArguments,
-        Math.min(instinctMode ? 900 : 500, perCardBudget),
-        tc.seq,
-      );
+      const b = ruleBound(tc.rawArguments, argCap, tc.seq);
       parts.push(`CALL[seq=${tc.seq} ${tc.name}]: args=${b}`);
     }
     if (card.ptcDispatches.length > 0) {
@@ -712,14 +725,21 @@ function formatCardsForPass2(
         );
       }
     }
-    for (const o of card.toolOutputs.slice(0, instinctMode ? 6 : 4)) {
+    // design/16 P0-2: dynamic non-error tool-output budget scaled with perCardBudget and
+    // boosted for technicalAnchor cards so disassembly/.rodata/source dumps are never starved.
+    const maxOutputs = instinctMode || isTech ? 6 : 4;
+    const nonErrorOutCap = instinctMode
+      ? Math.min(900, perCardBudget)
+      : isTech
+        ? Math.min(Math.max(1_200, Math.floor(perCardBudget * 0.65)), 2_400, perCardBudget)
+        : Math.min(Math.max(450, Math.floor(perCardBudget * 0.45)), perCardBudget);
+    for (const o of card.toolOutputs.slice(0, maxOutputs)) {
       // Avoid duplicating large PTC outputs already rendered above unless it's an error or non-PTC call
       if (card.ptcDispatches.length > 0 && !o.isError) continue;
-      const b = ruleBound(
-        o.fullText,
-        Math.min(o.isError ? 300 : instinctMode ? 900 : 180, perCardBudget),
-        o.seq,
-      );
+      const outBudget = o.isError
+        ? Math.min(Math.max(300, Math.floor(perCardBudget * 0.35)), perCardBudget)
+        : nonErrorOutCap;
+      const b = ruleBound(o.fullText, outBudget, o.seq);
       parts.push(
         `TOOL_OUT[seq=${o.seq} ${o.toolName ?? "tool"}${o.isError ? " ERR" : ""}]: ${b}`,
       );
@@ -830,10 +850,12 @@ function parseEpisodeSummaryResponse(
   crossEpisodeDependencies: string[];
   activeNextSteps: string[];
   extraNotes: ExtraNoteRecord[];
+  workingFacts: WorkingFactRecord[];
 } {
   const parsed = extractJsonObject(rawText);
   const maxTurn = bucketCards.reduce((m, c) => Math.max(m, c.turn), 0);
   const seqRanges = computeSeqRanges(bucketCards);
+  const defaultSeq = bucketCards[bucketCards.length - 1]?.seqRange.start ?? 0;
   const regexAnchors = extractRegexAnchorsFromCards(bucketCards);
 
   if (!parsed) {
@@ -850,6 +872,7 @@ function parseEpisodeSummaryResponse(
       crossEpisodeDependencies: [],
       activeNextSteps: [],
       extraNotes: [],
+      workingFacts: [],
     };
   }
 
@@ -903,7 +926,80 @@ function parseEpisodeSummaryResponse(
     crossEpisodeDependencies,
     activeNextSteps,
     extraNotes: parseExtraNoteItems(parsed["extraNotes"], maxTurn),
+    workingFacts: parseWorkingFactItems(parsed["workingFacts"], def.id, defaultSeq, maxTurn),
   };
+}
+
+function parseWorkingFactItems(
+  raw: unknown,
+  defaultEpisodeId: string | undefined,
+  defaultSeq: number,
+  turn: number,
+): WorkingFactRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const validKinds = new Set<WorkingFactKind>(["value", "pointer"]);
+  const validStatuses = new Set<WorkingFactEpistemicStatus>([
+    "verified",
+    "measured",
+    "derived",
+    "falsified",
+    "hypothesis",
+  ]);
+  const validTiers = new Set<ReDerivationTier>(["high", "medium", "low"]);
+  const out: WorkingFactRecord[] = [];
+  for (const item of raw.slice(0, 8)) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const subject = String(rec["subject"] ?? "").replace(/\s+/g, " ").trim();
+    const claim = String(rec["claim"] ?? "").replace(/\s+/g, " ").trim();
+    if (!subject || !claim) continue;
+    const rawKind = String(rec["kind"] ?? "value").toLowerCase() as WorkingFactKind;
+    const kind: WorkingFactKind = validKinds.has(rawKind) ? rawKind : "value";
+    const location =
+      typeof rec["location"] === "string" && rec["location"].trim().length > 0
+        ? rec["location"].replace(/\s+/g, " ").trim()
+        : undefined;
+    const rawStatus = String(rec["epistemicStatus"] ?? "derived").toLowerCase() as WorkingFactEpistemicStatus;
+    const epistemicStatus: WorkingFactEpistemicStatus = validStatuses.has(rawStatus)
+      ? rawStatus
+      : "derived";
+    const verifyHandle =
+      typeof rec["verifyHandle"] === "string" && rec["verifyHandle"].trim().length > 0
+        ? rec["verifyHandle"].replace(/\s+/g, " ").trim()
+        : undefined;
+    const sourceSeq =
+      typeof rec["sourceSeq"] === "number" && Number.isFinite(rec["sourceSeq"])
+        ? rec["sourceSeq"]
+        : typeof rec["anchorSeq"] === "number" && Number.isFinite(rec["anchorSeq"])
+          ? rec["anchorSeq"]
+          : defaultSeq;
+    const producedByEpisode =
+      typeof rec["producedByEpisode"] === "string" && rec["producedByEpisode"].trim().length > 0
+        ? rec["producedByEpisode"].trim()
+        : defaultEpisodeId;
+    const activeForEpisodes = Array.isArray(rec["activeForEpisodes"])
+      ? rec["activeForEpisodes"].map((e) => String(e).trim()).filter(Boolean)
+      : producedByEpisode
+        ? [producedByEpisode]
+        : undefined;
+    const rawTier = String(rec["reDerivationTier"] ?? "").toLowerCase() as ReDerivationTier;
+    const reDerivationTier = validTiers.has(rawTier) ? rawTier : undefined;
+    out.push({
+      id: "FACT-00",
+      subject,
+      kind: kind === "pointer" && !location ? "value" : kind,
+      claim,
+      ...(location !== undefined ? { location } : {}),
+      epistemicStatus,
+      ...(verifyHandle !== undefined ? { verifyHandle } : {}),
+      sourceSeq,
+      ...(producedByEpisode !== undefined ? { producedByEpisode } : {}),
+      ...(activeForEpisodes && activeForEpisodes.length > 0 ? { activeForEpisodes } : {}),
+      ...(reDerivationTier !== undefined ? { reDerivationTier } : {}),
+      lastConfirmedTurn: turn,
+    });
+  }
+  return out;
 }
 
 function parseExtraNoteItems(raw: unknown, turn: number): ExtraNoteRecord[] {
@@ -1141,6 +1237,7 @@ interface ParsedHotPass2Response {
   crossEpisodeDependencies: string[];
   activeNextSteps: string[];
   extraNotes: ExtraNoteRecord[];
+  workingFacts: WorkingFactRecord[];
   blockedPinMutations: number;
   parsedOk: boolean;
   nextStepsDroppedClosed: number;
@@ -1164,6 +1261,7 @@ function parseHotPass2Response(
       crossEpisodeDependencies: [],
       activeNextSteps: [],
       extraNotes: [],
+      workingFacts: [],
       blockedPinMutations: 0,
       parsedOk: false,
       nextStepsDroppedClosed: 0,
@@ -1242,6 +1340,12 @@ function parseHotPass2Response(
     crossEpisodeDependencies,
     activeNextSteps: next.steps,
     extraNotes: parseExtraNoteItems(parsed["extraNotes"], currentTurn),
+    workingFacts: parseWorkingFactItems(
+      parsed["workingFacts"],
+      episodes.find((e) => e.status === "open")?.id ?? episodes[0]?.id,
+      0,
+      currentTurn,
+    ),
     blockedPinMutations,
     parsedOk: episodes.length > 0 || instincts.length > 0,
     nextStepsDroppedClosed: next.droppedClosed,
@@ -1380,6 +1484,7 @@ function buildHotPass2SpotlightPrompt(
   span: ProjectedSpan,
   maxInstincts: number,
   extraNotes = false,
+  workingFacts = false,
 ): string {
   const episodeLines = ontology.episodes.map((ep) => {
     const bucketIds = scan.episodeBuckets.get(ep.id) ?? [];
@@ -1508,7 +1613,12 @@ function buildHotPass2SpotlightPrompt(
           "6. EXTRA NOTES (optional, max 4): ONLY record concrete, load-bearing dynamic residual knowledge NOT already captured in episode summaries or behavioral instincts (decoded `.rodata` floats/hex tables, cryptanalysis parity equations and recovered round keys, memory maps, tensor shapes, exact formulas, active hypotheses). Omit `extraNotes` or return [] when none. Never repeat rules or narrative recaps. Prioritize any [verified-fact] card.",
         ]
       : []),
-    `Respond ONLY with compact valid JSON: {"episodes":[{"id":"...","title":"...","status":"open|closed","summary":"...","anchors":["..."]}],"instincts":[{"id":"INST-01","category":"...","scope":"user|repo/env|session","trigger":"When ...","reflex":"Do / Never ...","why":"Because ...","anchorSeq":1234,"appliesWhile":"...","recheckWhen":"...","exactRefs":["..."]}],"crossEpisodeDependencies":["..."],${NEXT_STEP_SCHEMA_HINT}${extraNotes ? ',"extraNotes":[{"topic":"...","content":"...","anchorSeq":42}]' : ""}}`,
+    ...(workingFacts
+      ? [
+          "WORKING FACTS (optional, max 8 — Track 3 declarative facts & experience pointers): record concrete, verified technical specs, constants, formulas, empirical falsifications, hypotheses, environment facts (with `verifyHandle`), or durable artifact pointers (`kind: \"pointer\"` with `location`) so later steps never re-derive them. Every numeric/hex literal or path must appear verbatim at `sourceSeq`.",
+        ]
+      : []),
+    `Respond ONLY with compact valid JSON: {"episodes":[{"id":"...","title":"...","status":"open|closed","summary":"...","anchors":["..."]}],"instincts":[{"id":"INST-01","category":"...","scope":"user|repo/env|session","trigger":"When ...","reflex":"Do / Never ...","why":"Because ...","anchorSeq":1234,"appliesWhile":"...","recheckWhen":"...","exactRefs":["..."]}],"crossEpisodeDependencies":["..."],${NEXT_STEP_SCHEMA_HINT}${extraNotes ? ',"extraNotes":[{"topic":"...","content":"...","anchorSeq":42}]' : ""}${workingFacts ? ',"workingFacts":[{"subject":"...","kind":"value|pointer","claim":"...","location":"optional path/seq","epistemicStatus":"verified|measured|derived|falsified|hypothesis","verifyHandle":"optional cmd","sourceSeq":42,"producedByEpisode":"ep-1","activeForEpisodes":["ep-1"],"reDerivationTier":"high|medium|low"}]' : ""}}`,
   ].join("\n");
 }
 
@@ -1579,6 +1689,7 @@ export class OntoCompactOrchestrator {
   private serializeOptions(extra: {
     homePrefix?: string | undefined;
     uuidIndex?: UuidEvidenceIndex | undefined;
+    onWorkingFactsTrim?: (stats: { demotedToPointer: number; trimmed: number }) => void;
   }): SerializeCheckpointOptions {
     return {
       ...extra,
@@ -1592,6 +1703,15 @@ export class OntoCompactOrchestrator {
             maxExtraNotesTokens: resolveMaxExtraNotesTokens(
               this.policy.maxCheckpointTokens,
               this.policy.maxExtraNotesTokens,
+            ),
+          }
+        : {}),
+      ...(this.policy.workingFacts === true
+        ? {
+            workingFacts: true as const,
+            maxWorkingFactsTokens: resolveMaxWorkingFactsTokens(
+              this.policy.maxCheckpointTokens,
+              this.policy.maxWorkingFactsTokens,
             ),
           }
         : {}),
@@ -1932,11 +2052,12 @@ export class OntoCompactOrchestrator {
     // =========================================================================
     const scan = await this.jevScanner.scanCards(span.cards, ontology, signal);
 
-    // Combine prior + newly pinned constraints (IMMUTABLE across Pass 2 and Pass 3)
-    const immutablePins = mergePinnedConstraints(
+    // Combine prior + newly pinned constraints without premature raw-probability eviction
+    // (design/16 Rule J1: `scopePinnedConstraints` + `rankPinsBySalience` enforce `maxTotalPinTokens`
+    // AFTER episode statuses finalize so closed/expired C1 pins never evict live C2 constraints).
+    const immutablePins = deduplicatePinsBySeq(
       priorManifest.pinnedConstraints,
       scan.pinnedConstraints,
-      this.policy.maxTotalPinTokens,
     );
 
     // =========================================================================
@@ -1981,6 +2102,14 @@ export class OntoCompactOrchestrator {
     let recoveryCalls = 0;
     let recoveryInstinctsAdded = 0;
     const authoredExtraNotes: ExtraNoteRecord[] = [];
+    const authoredWorkingFacts: WorkingFactRecord[] = [];
+    let closureVerificationCalls = 0;
+    let closuresReopened = 0;
+    let instinctConsolidationCalls = 0;
+    let extraNotesPruneCalls = 0;
+    let workingFactsDemotedToPointer = 0;
+    let workingFactsRetired = 0;
+    let workingFactsLintDropped = 0;
     let instinctPremiseProbs = new Map<string, number>();
     const noteJev = (res: {
       calls: number;
@@ -2011,21 +2140,56 @@ export class OntoCompactOrchestrator {
           .map((id) => cardsById.get(id))
           .filter((c): c is StepCard => c !== undefined);
 
-        const cardsPayload = formatCardsForPass2(bucketCards, 44_000, "episode");
-        const factIds = bucketCards
-          .filter((c) => (scan.stage1B.get(c.cardId)?.technicalAnchorProb ?? 0) >= 0.7)
-          .map((c) => c.cardId);
+        const techAnchorIds = new Set(
+          bucketCards
+            .filter(
+              (c) =>
+                (scan.stage1B.get(c.cardId)?.technicalAnchorProb ?? 0) >= 0.45 ||
+                (this.policy.jevProbes?.technicalAnchor === true && hasSubstantiveTechnicalPayload(c)),
+            )
+            .map((c) => c.cardId),
+        );
+        const cardsPayload = formatCardsForPass2(bucketCards, 44_000, "episode", techAnchorIds);
+        const factIds = [...techAnchorIds];
         const otherOpen = openEpisodeTitles.filter((t) => !t.startsWith(`${epDef.id} `));
         const closedAndSmall = epDef.status === "closed" && isSmallClosedEpisode(computeSeqRanges(bucketCards));
+        // design/16 P0-1: preserve prior verified open-episode summary incrementally instead of
+        // overwriting from scratch on C2+, and give active single/dual episodes headroom above 170 words
+        // (while keeping single-ownership separation when Track 3 `workingFacts` carries detailed specs).
+        const priorEp = priorManifest.episodes.find(
+          (p) =>
+            p.id === epDef.id ||
+            p.title.trim().toLowerCase() === epDef.title.trim().toLowerCase(),
+        );
+        const priorOpenSummary =
+          epDef.status !== "closed" &&
+          priorEp &&
+          priorEp.summary.trim().length > 0 &&
+          !priorEp.summary.includes("[Closed stub")
+            ? priorEp.summary.trim()
+            : undefined;
+        const openWordCap =
+          this.policy.workingFacts === true
+            ? 160
+            : activeEpisodesToSummarize.length <= 2
+              ? 380
+              : 220;
         const lengthDirective =
           epDef.status === "closed"
             ? closedAndSmall
               ? "EPISODE LENGTH: this episode is CLOSED and SMALL — it is the checkpoint's only resident of the decision it records, so keep the summary up to 4 short lines preserving the operative decision, its concrete scope, verified technical constants/specs if any, and its reason; do not collapse it to a bare topic pointer. Retain verified file/function/artifact/constant anchors in `anchors` when they locate reusable findings."
               : "EPISODE LENGTH: this episode is CLOSED — write the summary as ONE single line (dense and factual) naming the operative decision or outcome plus key verified technical facts (decoded numeric constants such as `.rodata` floats or magic numbers, memory addresses, formulas, ABI/syscall numbers, compiler flags, or exact file/function specs) and its key token; it is a concise reference pointer into history, never narrative prose. Retain verified file/function/artifact/constant anchors in `anchors` when the episode produced reusable technical findings."
-            : "EPISODE LENGTH: this episode is OPEN — keep the summary crisp (<= 170 words) with current status, verified technical facts (decoded constants, addresses, formulas, ABI/syscall specs, data layouts, build/compiler flags, exact file/function specs), unresolved errors/failing tests if any, and deliverables. ONLY record approval gates or worktree constraints when explicitly evidenced in the session — NEVER invent owner/lead approval gates, worktrees, or virtualenvs.";
+            : this.policy.workingFacts === true
+              ? `EPISODE LENGTH: this episode is OPEN — keep the summary concise (<= ${openWordCap} words) covering ONLY current status, high-level progress, unresolved blockers, and next milestone. Put detailed constant tables, decoded formulas, struct/ABI layouts, addresses, and durable artifact pointers EXCLUSIVELY in \`workingFacts\` (do NOT duplicate them in \`summary\`). ONLY record approval gates or worktree constraints when explicitly evidenced in the session.`
+              : `EPISODE LENGTH: this episode is OPEN — keep the summary crisp (<= ${openWordCap} words) with current status, verified technical facts (decoded constants, addresses, formulas, ABI/syscall specs, data layouts, build/compiler flags, exact file/function specs), unresolved errors/failing tests if any, and deliverables. ONLY record approval gates or worktree constraints when explicitly evidenced in the session — NEVER invent owner/lead approval gates, worktrees, or virtualenvs.`;
 
         const prompt = [
           `Summarize episode "${epDef.id}" (${epDef.title}) from the step cards below.`,
+          ...(priorOpenSummary
+            ? [
+                `PRIOR VERIFIED SUMMARY for "${epDef.id}" (PRESERVE concrete constants, addresses, formulas, layouts, and verified facts unless superseded by newer cards below — update incrementally instead of wiping):\n${boundHeadTail(priorOpenSummary, 900).text}`,
+              ]
+            : []),
           ...(otherOpen.length > 0
             ? [
                 `Other currently OPEN episodes in this session: ${otherOpen.join("; ")}. (Do NOT say to "start" an episode that is already open; record a cross-episode dependency ONLY if this episode actually shares a concrete file, artifact, or build dependency with one of them — never invent worktrees or virtualenvs, and never claim a closed episode is concurrently open.)`,
@@ -2035,7 +2199,7 @@ export class OntoCompactOrchestrator {
           "Preserve concrete verified technical facts — decoded numeric constants (e.g. `.rodata` floats, magic numbers, memory addresses), formulas, ABI/syscall numbers, data layouts, compiler/build flags, and exact verified file/function specs — in BOTH `open` and `closed` summaries instead of collapsing technical/reverse-engineering episodes to vague one-line stubs.",
           ...(factIds.length > 0
             ? [
-                `[verified-fact] cards (prioritize their concrete constants, ABIs, formulas, and layouts in the summary${this.policy.extraNotes === true ? " and extraNotes" : ""}): ${factIds.join(", ")}`,
+                `[verified-fact] cards (prioritize their concrete constants, ABIs, formulas, and layouts in the summary${this.policy.extraNotes === true ? " and extraNotes" : ""}${this.policy.workingFacts === true ? " and workingFacts" : ""}): ${factIds.join(", ")}`,
               ]
             : []),
           ...(this.policy.extraNotes === true
@@ -2043,10 +2207,15 @@ export class OntoCompactOrchestrator {
                 "EXTRA NOTES (optional, max 4): ONLY record concrete, load-bearing dynamic residual knowledge NOT already captured in the episode summary or in behavioral instincts (decoded `.rodata` floats/hex tables, cryptanalysis parity equations and recovered round keys, memory maps, tensor shapes, exact formulas, active hypotheses). Omit `extraNotes` or return [] when none. Never repeat rules or narrative recaps.",
               ]
             : []),
+          ...(this.policy.workingFacts === true
+            ? [
+                "WORKING FACTS (optional, max 8 — Track 3 declarative facts & experience pointers): record concrete verified specs, numeric/hex constants, formulas, empirical falsifications (`epistemicStatus: \"falsified\"`), active hypotheses, environment facts (with `verifyHandle`), or durable artifact pointers (`kind: \"pointer\"` with `location`) so later steps never recompute them. Every numeric/hex literal or path must appear verbatim at `sourceSeq`.",
+              ]
+            : []),
           "Preserve high-value technical anchors in `anchors` as KEYWORD-RETRIEVABLE ADDRESSING the reader can search from — each anchor is the exact string a reader would type into a history keyword search to land inside this episode's work (never a bare seq number, never narrative paraphrase). Prioritize the identifiers that locate the work (exact workspace/file/module paths — prefer the deepest specific path over its shallow parent when both exist — binaries/artifacts, function/symbol names, diagnostic command lines, URLs/file: URIs, and when present in the session: branch/checkout paths and issue/thread IDs) over bulk content; keep commit SHAs at 7-12 chars (never a full 40-char SHA or SHA256 digest — the full value is recoverable in history and does not belong in this budget); do not duplicate a short SHA when a longer prefix is already listed. UUIDs are NOT SHAs: never truncate a dashed UUID (thread, task, memory, or session ids like xxxxxxxx-xxxx-...) — carry it full-width or omit it; the SHA width rule applies to git digests only. Never include one-off per-message noise UUIDs, but a thread/task/session UUID recurring across multiple cards is addressing, not noise — include it full-width.",
           lengthDirective,
           "Emit `crossEpisodeDependencies` and `activeNextSteps` ONLY if this episode is still `open`; each next step names its concrete verification target (and approval target ONLY if an explicit approval gate exists in the session). ONLY record approval gates, multi-agent handles, or linked worktree dependencies when explicitly present in the session evidence — NEVER invent them.",
-          `Respond ONLY with compact valid JSON: {"title":"...","status":"open|closed","summary":"...","anchors":["exact file/path/symbol/constant/SHA/artifact/command strings..."],"crossEpisodeDependencies":["..."],${NEXT_STEP_SCHEMA_HINT}${this.policy.extraNotes === true ? ',"extraNotes":[{"topic":"...","content":"...","anchorSeq":42}]' : ""}}`,
+          `Respond ONLY with compact valid JSON: {"title":"...","status":"open|closed","summary":"...","anchors":["exact file/path/symbol/constant/SHA/artifact/command strings..."],"crossEpisodeDependencies":["..."],${NEXT_STEP_SCHEMA_HINT}${this.policy.extraNotes === true ? ',"extraNotes":[{"topic":"...","content":"...","anchorSeq":42}]' : ""}${this.policy.workingFacts === true ? ',"workingFacts":[{"subject":"...","kind":"value|pointer","claim":"...","location":"optional path/seq","epistemicStatus":"verified|measured|derived|falsified|hypothesis","verifyHandle":"optional cmd","sourceSeq":42,"producedByEpisode":"ep-1","activeForEpisodes":["ep-1"],"reDerivationTier":"high|medium|low"}]' : ""}}`,
           "",
           cardsPayload,
         ].join("\n");
@@ -2075,6 +2244,9 @@ export class OntoCompactOrchestrator {
         const parsedEp = parseEpisodeSummaryResponse(res.text, epDef, bucketCards);
         if (this.policy.extraNotes === true && parsedEp.extraNotes.length > 0) {
           authoredExtraNotes.push(...parsedEp.extraNotes);
+        }
+        if (this.policy.workingFacts === true && parsedEp.workingFacts.length > 0) {
+          authoredWorkingFacts.push(...parsedEp.workingFacts);
         }
         const scoped = parseScopedNextSteps(
           // The parser already returned plain strings; re-run the object form on the raw JSON for episode scoping.
@@ -2194,38 +2366,19 @@ export class OntoCompactOrchestrator {
         activeNextSteps = deduplicateBullets(coldNext, 8);
       }
 
-      // M2 global consolidation across Cold chunks: deterministic near-duplicate merge first,
-      // then ONE cheap-model call proposing an equivalence partition over the survivors. The
-      // partition is applied only when it is exact (every id once) AND every grouped pair has a
-      // compatible reflex; otherwise it is rejected. Optional: skipped once real Pass 2 work has
-      // already spent the fallback budget. Deterministic dedup still runs.
+      // M2 global consolidation across Cold chunks: when `jevProbes.instinctConsolidation` is
+      // enabled, consolidation runs AFTER supersession across `priorManifest.instincts + distilledInstincts`
+      // with source card witnesses (design/16 P1-3 & Rule J2). Otherwise keep the generative T4
+      // consolidation fallback inside `hotFallbackWorkBudgetMs`.
       const consolidationBudgetLeft =
         Date.now() - pass2Started < this.policy.hotFallbackWorkBudgetMs;
-      if (distilledInstincts.length > 1 && consolidationBudgetLeft) {
+      if (
+        distilledInstincts.length > 1 &&
+        consolidationBudgetLeft &&
+        this.policy.jevProbes?.instinctConsolidation !== true
+      ) {
         const preDedup = mergeAndEnforceInstinctCap([], distilledInstincts, [], Number.MAX_SAFE_INTEGER);
         const candidates = preDedup.active;
-        if (candidates.length > 1 && this.policy.jevProbes?.instinctConsolidation === true) {
-          const pinnedIds = new Set<string>();
-          for (const inst of candidates) {
-            if (
-              inst.anchorSeq !== undefined &&
-              immutablePins.some((pin) => pin.seq === inst.anchorSeq || pin.cardId === `seq:${inst.anchorSeq}`)
-            ) {
-              pinnedIds.add(inst.id);
-            }
-            const anchorCard = inst.anchorSeq !== undefined ? seqToCard(inst.anchorSeq) : undefined;
-            if (anchorCard && immutablePins.some((pin) => pin.cardId === anchorCard.cardId)) {
-              pinnedIds.add(inst.id);
-            }
-          }
-          const jev = await this.jevScanner.evaluateInstinctConsolidation(candidates, pinnedIds, signal);
-          if (!("unavailable" in jev)) {
-            noteJev(jev);
-            distilledInstincts = jev.kept;
-            consolidationGroups = jev.groups;
-            instinctPremiseProbs = jev.premiseProbs;
-          }
-        }
         if (candidates.length > 1 && consolidationGroups === undefined) {
           const compact = candidates.map((i) => ({
             id: i.id,
@@ -2296,6 +2449,7 @@ export class OntoCompactOrchestrator {
             span,
             this.policy.maxInstincts,
             this.policy.extraNotes === true,
+            this.policy.workingFacts === true,
           );
           const req = buildHotPrefixRequest(
             span,
@@ -2349,6 +2503,9 @@ export class OntoCompactOrchestrator {
             if (this.policy.extraNotes === true && parsedHot.extraNotes.length > 0) {
               authoredExtraNotes.push(...parsedHot.extraNotes);
             }
+            if (this.policy.workingFacts === true && parsedHot.workingFacts.length > 0) {
+              authoredWorkingFacts.push(...parsedHot.workingFacts);
+            }
           } else {
             // Unparseable Hot Pass 2 response -> degrade safely to Cold Pass 2
             hotPass2Executed = false;
@@ -2398,6 +2555,19 @@ export class OntoCompactOrchestrator {
     const instinctCardsForSup = scan.instinctCardIds
       .map((id) => cardsById.get(id))
       .filter((c): c is StepCard => c !== undefined);
+    const instinctCardIdSet = new Set(scan.instinctCardIds);
+    // design/16 Rule J2: also supply kept non-instinct state-change cards (edits, writes, test runs)
+    // so supersession can detect premises falsified by ordinary progress cards.
+    const stateChangeCardsForSup = scan.keptCardIds
+      .filter((id) => !instinctCardIdSet.has(id))
+      .map((id) => cardsById.get(id))
+      .filter(
+        (c): c is StepCard =>
+          c !== undefined &&
+          (c.hasError ||
+            c.toolCalls.some((t) => /^(?:edit|write|bash|shell|exec)$/i.test(t.name)) ||
+            c.ptcDispatches.some((p) => /^(?:edit|write|bash|shell|exec)$/i.test(p.name))),
+      );
 
     let supersessionDecisions: SupersessionDecision[] = [];
     if (priorManifest.instincts.length > 0) {
@@ -2408,6 +2578,7 @@ export class OntoCompactOrchestrator {
         priorManifest.instincts,
         deltasSummary,
         instinctCardsForSup,
+        stateChangeCardsForSup,
         signal,
       );
       scan.stats.supersessionCalls += supRes.calls;
@@ -2518,6 +2689,7 @@ export class OntoCompactOrchestrator {
         signal,
       );
       noteJev(closure);
+      closureVerificationCalls += closure.calls;
       for (const decision of closure.decisions) {
         const keepClosed =
           (decision.verdict === "verified_complete" || decision.verdict === "abandoned_or_superseded") &&
@@ -2526,6 +2698,7 @@ export class OntoCompactOrchestrator {
         const ep = summarizedEpisodes.find((item) => item.id === decision.id);
         if (!ep || ep.status !== "closed") continue;
         ep.status = "open";
+        closuresReopened += 1;
         const raw = rawSummaryByEpisodeId.get(ep.id);
         if (raw && raw.trim().length > 0 && !raw.includes("[Closed stub")) ep.summary = raw;
       }
@@ -2648,8 +2821,10 @@ export class OntoCompactOrchestrator {
     const episodeStatusById = (episodeId: string): EpisodeRecord["status"] | undefined =>
       mergedEpisodes.find((e) => e.id === episodeId)?.status;
 
-    // M2 pin scoping: durable owner/privacy/safety rules stay `global`; task-scoped pins render only
-    // while their episode is open and demote to manifest-only audit once it closes / expires.
+    // M2 + design/16 Rule J1 pin scoping BEFORE capacity eviction:
+    // Scope all prior + incoming pins first, rank by unified tiered salience (global active >
+    // open episode > closed/expired, chronological within tier — never raw JEV probability),
+    // and apply `maxTotalPinTokens` last so closed/expired C1 pins never evict live C2 pins.
     const cardEpisodeMap = new Map<string, string>();
     for (const [epId, ids] of scan.episodeBuckets.entries()) {
       for (const cid of ids) if (!cardEpisodeMap.has(cid)) cardEpisodeMap.set(cid, epId);
@@ -2660,9 +2835,10 @@ export class OntoCompactOrchestrator {
       episodeStatus: episodeStatusById,
       nowMs: this.now(),
     });
-    const scopedPins = scoped.pins;
+    const rankedScopedPins = rankPinsBySalience(scoped.pins, episodeStatusById, this.now());
+    const scopedPins = applyPinTokenBudget(rankedScopedPins, this.policy.maxTotalPinTokens);
     const pinScoping = scoped.stats;
-    const pinnedSeqRanges: SeqRange[] = immutablePins
+    const pinnedSeqRanges: SeqRange[] = scopedPins
       .map((p) => cardsById.get(p.cardId)?.seqRange)
       .filter((r): r is SeqRange => r !== undefined);
 
@@ -2697,9 +2873,56 @@ export class OntoCompactOrchestrator {
       ...(openSeqRanges.length > 0 ? { openSeqRanges } : {}),
       ...(closedSeqRanges.length > 0 ? { closedSeqRanges } : {}),
     };
+    // design/16 P1-3 & Rule J2: cross-compaction JEV instinct consolidation across surviving
+    // prior instincts + newly distilled instincts, supplying anchored StepCard witnesses for `learn__`.
+    let consolidationPriorInput = priorManifest.instincts;
+    if (this.policy.jevProbes?.instinctConsolidation === true) {
+      const supersededIds = new Set(
+        supersessionDecisions.filter((d) => d.verdict === "superseded").map((d) => d.instinctId),
+      );
+      const survivingPrior = priorManifest.instincts.filter((inst) => !supersededIds.has(inst.id));
+      const combinedPool = [...survivingPrior, ...distilledInstincts];
+      if (combinedPool.length > 1) {
+        const pinnedIds = new Set<string>();
+        const evidenceById = new Map<string, string>();
+        for (const inst of combinedPool) {
+          if (
+            inst.anchorSeq !== undefined &&
+            scopedPins.some((pin) => pin.seq === inst.anchorSeq || pin.cardId === `seq:${inst.anchorSeq}`)
+          ) {
+            pinnedIds.add(inst.id);
+          }
+          const anchorCard = inst.anchorSeq !== undefined ? seqToCard(inst.anchorSeq) : undefined;
+          if (anchorCard) {
+            evidenceById.set(inst.id, serializeStepCardForJev(anchorCard));
+            if (scopedPins.some((pin) => pin.cardId === anchorCard.cardId)) {
+              pinnedIds.add(inst.id);
+            }
+          }
+        }
+        const jev = await this.jevScanner.evaluateInstinctConsolidation(
+          combinedPool,
+          pinnedIds,
+          evidenceById,
+          signal,
+        );
+        if (!("unavailable" in jev)) {
+          noteJev(jev);
+          instinctConsolidationCalls += jev.calls;
+          const keptSet = new Set(jev.kept.map((i) => i.id));
+          distilledInstincts = distilledInstincts.filter((i) => keptSet.has(i.id));
+          consolidationPriorInput = priorManifest.instincts.filter(
+            (i) => supersededIds.has(i.id) || keptSet.has(i.id),
+          );
+          consolidationGroups = jev.groups;
+          instinctPremiseProbs = jev.premiseProbs;
+        }
+      }
+    }
+
     // Final instinct merge: supersession lifecycle + resurrection guard + consolidation + severity eviction.
     const mergeResult = mergeAndEnforceInstinctCap(
-      priorManifest.instincts,
+      consolidationPriorInput,
       distilledInstincts,
       supersessionDecisions,
       this.policy.maxInstincts,
@@ -3233,13 +3456,39 @@ export class OntoCompactOrchestrator {
         signal,
       );
       noteJev(carry);
+      extraNotesPruneCalls += carry.calls;
+      const confirmedIds = new Set(carry.notes.map((n) => n.id));
       const merged = mergeExtraNotes(
         carry.notes,
         authoredExtraNotes,
         resolveMaxExtraNotesTokens(this.policy.maxCheckpointTokens, this.policy.maxExtraNotesTokens),
         currentTurn,
+        { confirmedIds },
       );
       if (merged.length > 0) mergedExtraNotes = merged;
+    }
+
+    let mergedWorkingFacts: WorkingFactRecord[] | undefined;
+    let mergedArchivedWorkingFacts: ArchivedWorkingFact[] | undefined;
+    if (this.policy.workingFacts === true) {
+      const inheritedIds = new Set((priorManifest.workingFacts ?? []).map((f) => f.id));
+      const linted = lintWorkingFactsProvenance(
+        authoredWorkingFacts,
+        (seq) => seqToCard(seq),
+        inheritedIds,
+        span.cards,
+      );
+      workingFactsLintDropped = linted.dropped.length;
+      const wfMerged = mergeWorkingFacts(
+        priorManifest.workingFacts ?? [],
+        priorManifest.archivedWorkingFacts ?? [],
+        linted.kept,
+        mergedEpisodes,
+        currentTurn,
+      );
+      workingFactsRetired = wfMerged.stats.retired;
+      if (wfMerged.active.length > 0) mergedWorkingFacts = wfMerged.active;
+      if (wfMerged.archived.length > 0) mergedArchivedWorkingFacts = wfMerged.archived;
     }
 
     const finalManifest: CheckpointManifest = {
@@ -3248,6 +3497,8 @@ export class OntoCompactOrchestrator {
       instincts: mergedInstincts,
       pinnedConstraints: scopedPins,
       ...(mergedExtraNotes ? { extraNotes: mergedExtraNotes } : {}),
+      ...(mergedWorkingFacts ? { workingFacts: mergedWorkingFacts } : {}),
+      ...(mergedArchivedWorkingFacts ? { archivedWorkingFacts: mergedArchivedWorkingFacts } : {}),
       ...(crossEpisodeDependencies.length > 0 ? { crossEpisodeDependencies } : {}),
       ...(activeNextSteps.length > 0 ? { activeNextSteps } : {}),
       ...(supersededAudit.length > 0 ? { supersededInstincts: supersededAudit } : {}),
@@ -3258,8 +3509,20 @@ export class OntoCompactOrchestrator {
     const checkpoint = serializeCheckpoint(
       finalManifest,
       this.policy.maxCheckpointTokens,
-      this.serializeOptions({ homePrefix, uuidIndex }),
+      this.serializeOptions({
+        homePrefix,
+        uuidIndex,
+        onWorkingFactsTrim: (stats) => {
+          workingFactsDemotedToPointer += stats.demotedToPointer;
+        },
+      }),
     );
+    if (options.compactionId) {
+      checkpoint.manifestArtifact.manifest.compactionId = options.compactionId;
+      if (checkpoint.slimManifest) {
+        checkpoint.slimManifest.compactionId = options.compactionId;
+      }
+    }
     assertShrinkInvariant(checkpoint.tokenCount, span.shadowedRouteTokenCount);
     const commitLatencyMs = Date.now() - commitStarted;
     const totalLatencyMs = Date.now() - startedAt;
@@ -3350,6 +3613,38 @@ export class OntoCompactOrchestrator {
         ...(hotPass2Detail ? { hotPass2Detail } : {}),
       },
       ...(categoryReceipt ? { categoryAuthoring: categoryReceipt } : {}),
+      ...(() => {
+        const technicalAnchorCards = span.cards.filter(
+          (c) =>
+            (scan.stage1B.get(c.cardId)?.technicalAnchorProb ?? 0) >= 0.45 ||
+            (this.policy.jevProbes?.technicalAnchor === true &&
+              scan.stage1B.has(c.cardId) &&
+              hasSubstantiveTechnicalPayload(c)),
+        ).length;
+        const stage1ATechOverrides = scan.stats.stage1ATechOverrides ?? 0;
+        const anyStep2OrTrack3Flag =
+          this.policy.extraNotes === true ||
+          this.policy.workingFacts === true ||
+          this.policy.jevProbes?.closureVerification === true ||
+          this.policy.jevProbes?.technicalAnchor === true ||
+          this.policy.jevProbes?.instinctConsolidation === true ||
+          stage1ATechOverrides > 0;
+        if (!anyStep2OrTrack3Flag) return {};
+        return {
+          probeActivity: {
+            technicalAnchorCards,
+            stage1ATechOverrides,
+            closureVerificationCalls,
+            closuresReopened,
+            instinctConsolidationCalls,
+            extraNotesPruneCalls,
+            workingFactsAuthored: authoredWorkingFacts.length,
+            workingFactsDemotedToPointer,
+            workingFactsRetired,
+            workingFactsLintDropped,
+          },
+        };
+      })(),
     });
 
     if (this.diagnosticsJsonlPath) {
@@ -3623,10 +3918,9 @@ function formatBorderlineIndex(borderlineCards: readonly BorderlineCard[]): stri
     .join("\n");
 }
 
-function mergePinnedConstraints(
+function deduplicatePinsBySeq(
   prior: readonly PinnedConstraint[],
   incoming: readonly PinnedConstraint[],
-  maxTotalPinTokens: number,
 ): PinnedConstraint[] {
   const seenSeqs = new Set<number>();
   const combined: PinnedConstraint[] = [];
@@ -3635,10 +3929,16 @@ function mergePinnedConstraints(
     seenSeqs.add(p.seq);
     combined.push(p);
   }
-  combined.sort((a, b) => b.probability - a.probability);
+  return combined;
+}
+
+function applyPinTokenBudget(
+  rankedPins: readonly PinnedConstraint[],
+  maxTotalPinTokens: number,
+): PinnedConstraint[] {
   const kept: PinnedConstraint[] = [];
   let tokens = 0;
-  for (const p of combined) {
+  for (const p of rankedPins) {
     if (tokens + p.tokenCount > maxTotalPinTokens) continue;
     kept.push(p);
     tokens += p.tokenCount;

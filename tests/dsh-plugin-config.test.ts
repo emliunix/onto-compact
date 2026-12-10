@@ -1,7 +1,7 @@
 /**
  * P-dsh-07 — schemastery config. No model spend: validation and one cordis construct.
  */
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -38,6 +38,8 @@ describe("P-dsh-07 config extends the base schema", () => {
     expect(resolved.plugin.extraNotes).toBe(false);
     expect(resolved.plugin.jevProbes).toBeUndefined();
     expect(resolved.plugin.maxExtraNotesTokens).toBeUndefined();
+    expect(resolved.plugin.workingFacts).toBe(false);
+    expect(resolved.plugin.maxWorkingFactsTokens).toBeUndefined();
     expect(resolved.plugin.categories).toEqual({
       intent: false,
       deadEnd: false,
@@ -58,6 +60,8 @@ describe("P-dsh-07 config extends the base schema", () => {
     expect(policy).not.toHaveProperty("extraNotes");
     expect(policy).not.toHaveProperty("jevProbes");
     expect(policy).not.toHaveProperty("maxExtraNotesTokens");
+    expect(policy).not.toHaveProperty("workingFacts");
+    expect(policy).not.toHaveProperty("maxWorkingFactsTokens");
 
     const ctx = new Context();
     const engine = new OntoCompactEngine(ctx, {
@@ -124,6 +128,58 @@ describe("P-dsh-07 config extends the base schema", () => {
           diagnosticsDir: mkdtempSync(path.join(tmpdir(), "onto-compact-strict-")),
         }),
     ).toThrow(/fail-closed|heuristic fallback is disallowed/i);
+  });
+
+  it("accepts workingFacts and maxWorkingFactsTokens opt-ins and writes non-secret onto-compact-config.json on startup (P-dsh-11)", () => {
+    const resolved = resolvePluginConfig({
+      workingFacts: true,
+      maxWorkingFactsTokens: 1200,
+      extraNotes: true,
+      jevProbes: { closureVerification: true, technicalAnchor: true, instinctConsolidation: false },
+    });
+    expect(resolved.plugin.workingFacts).toBe(true);
+    expect(resolved.plugin.maxWorkingFactsTokens).toBe(1200);
+    const policy = inheritedPolicyConfig(resolved.whole);
+    expect(policy).not.toHaveProperty("workingFacts");
+    expect(policy).not.toHaveProperty("maxWorkingFactsTokens");
+    expect(() => resolvePluginConfig({ maxWorkingFactsTokens: 0 })).toThrow(/maxWorkingFactsTokens|min/);
+
+    const secretEnv = "ONTO_COMPACT_TEST_SECRET_ENV_CHECK";
+    const secretVal = "sentinel-do-not-persist-value-12345";
+    process.env[secretEnv] = secretVal;
+    try {
+      const dir = mkdtempSync(path.join(tmpdir(), "onto-compact-startup-cfg-"));
+      const ctx = new Context();
+      new OntoCompactEngine(ctx, {
+        diagnosticsDir: dir,
+        workingFacts: true,
+        maxWorkingFactsTokens: 1200,
+        extraNotes: true,
+        maxExtraNotesTokens: 500,
+        jevProbes: { closureVerification: true, technicalAnchor: true, instinctConsolidation: false },
+        jev: { mode: "heuristic", apiKeyEnv: secretEnv },
+        models: { reasoning: reasoningOverride },
+      });
+      const cfgPath = path.join(dir, "onto-compact-config.json");
+      expect(existsSync(cfgPath)).toBe(true);
+      const raw = readFileSync(cfgPath, "utf8");
+      expect(raw).not.toContain(secretVal);
+      expect(raw).not.toContain(secretEnv);
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      expect(parsed["workingFacts"]).toBe(true);
+      expect(parsed["maxWorkingFactsTokens"]).toBe(1200);
+      expect(parsed["extraNotes"]).toBe(true);
+      expect(parsed["maxExtraNotesTokens"]).toBe(500);
+      expect(parsed["jevProbes"]).toEqual({
+        closureVerification: true,
+        technicalAnchor: true,
+        instinctConsolidation: false,
+      });
+      expect(parsed["jev"]).toEqual({ mode: "heuristic" });
+      expect(parsed["models"]).toEqual({ reasoning: reasoningOverride });
+    } finally {
+      delete process.env[secretEnv];
+    }
   });
 
   it("inherits BasicCompactionEngine.inject without dropping base services", () => {

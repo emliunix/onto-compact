@@ -431,6 +431,19 @@ export function projectLiveSurface(
   return result;
 }
 
+function extractManifestCompactionId(data: unknown): string | undefined {
+  if (!data || typeof data !== "object") return undefined;
+  const rec = data as Record<string, unknown>;
+  const direct = rec["compactionId"];
+  if (typeof direct === "string" && direct.trim().length > 0) return direct.trim();
+  const manifest = rec["manifest"];
+  if (manifest && typeof manifest === "object") {
+    const nested = (manifest as Record<string, unknown>)["compactionId"];
+    if (typeof nested === "string" && nested.trim().length > 0) return nested.trim();
+  }
+  return undefined;
+}
+
 /**
  * Project a DSH session span (`startSeq..endSeq`) into balanced `(turn, step)` StepCards,
  * a deterministic cold-cache turn outline, and live surface metadata.
@@ -442,10 +455,19 @@ export function projectSessionSpan(
   const events = session.events;
   const startSeq = options.startSeq ?? (events[0]?.seq ?? 0);
   const endSeq = options.endSeq ?? (events[events.length - 1]?.seq ?? 0);
-  const liveUpToSeq = options.liveUpToSeq ?? endSeq;
-  // Live-side form: the span is exactly this set of surface events, in this order. The numeric
-  // range still bounds the log prefix the span sits on (prior checkpoints lie before it).
+  // Live-side form: the span is exactly this set of surface events, in this order. A prior
+  // checkpoint replacement or prune stub can land a HIGHER seq early on the surface so
+  // `startSeq > endSeq` (design/16 P0-4). Compute scan bounds from the full shadowed set and
+  // `liveUpToSeq` so neither shadowed events nor newer out-of-band manifests are truncated.
   const shadowedSet = options.shadowedSeqs !== undefined ? new Set(options.shadowedSeqs) : undefined;
+  const hasShadowed = options.shadowedSeqs !== undefined && options.shadowedSeqs.length > 0;
+  const minShadowedSeq = hasShadowed ? Math.min(...options.shadowedSeqs!) : startSeq;
+  const maxShadowedSeq = hasShadowed ? Math.max(...options.shadowedSeqs!) : endSeq;
+  const maxSpanSeq = hasShadowed
+    ? Math.max(startSeq, endSeq, maxShadowedSeq)
+    : Math.max(startSeq, endSeq);
+  const liveUpToSeq = options.liveUpToSeq ?? (shadowedSet !== undefined ? maxSpanSeq : endSeq);
+  const maxScanSeq = shadowedSet !== undefined ? Math.max(maxSpanSeq, liveUpToSeq) : endSeq;
 
   const maxToolOutputPreviewTokens = options.maxToolOutputPreviewTokens ?? 180;
   const maxPtcOutputPreviewTokens = options.maxPtcOutputPreviewTokens ?? 100;
@@ -483,6 +505,11 @@ export function projectSessionSpan(
   let shadowedRouteTokenCount = 0;
   let priorCheckpointText: string | undefined;
   let priorCheckpointManifest: unknown;
+  let priorCheckpointSeq: number | undefined;
+  let priorCheckpointCompactionId: string | undefined;
+  let shadowedCheckpointSeq: number | undefined;
+  const manifestRecords: Array<{ seq: number; data: unknown; compactionId?: string }> = [];
+  const summaryRecords: Array<{ seq: number; text: string; compactionId?: string }> = [];
 
   const ensureCard = (turn: number, step: number, time: number): MutableCard => {
     const key = `${turn}:${step}`;
@@ -517,17 +544,30 @@ export function projectSessionSpan(
     return card;
   };
 
-  /** Fold one pre-span event into the prior-checkpoint text / manifest. */
+  /** Fold one pre-span (or out-of-span up to `liveUpToSeq`) event into prior-checkpoint state. */
   const trackPriorCheckpoint = (event: DshEvent): void => {
     if (event.type === MANIFEST_JOURNAL_RECORD_TYPE && event.data !== undefined) {
       // Out-of-band round-trip metadata for the prior checkpoint (see `projectLiveSurface`).
+      const cid = extractManifestCompactionId(event.data);
+      manifestRecords.push({
+        seq: event.seq,
+        data: event.data,
+        ...(cid !== undefined ? { compactionId: cid } : {}),
+      });
       priorCheckpointManifest = event.data;
     } else if (event.type === "compaction/summary") {
+      const rawCid = event.data?.["compactionId"];
+      const cid = typeof rawCid === "string" && rawCid.trim().length > 0 ? rawCid.trim() : undefined;
       const blocks = event.data?.["summary"];
-      if (Array.isArray(blocks)) {
-        const text = extractContentText(blocks);
-        if (text.length > 0) priorCheckpointText = text;
-      }
+      const text = Array.isArray(blocks) ? extractContentText(blocks) : "";
+      summaryRecords.push({
+        seq: event.seq,
+        text,
+        ...(cid !== undefined ? { compactionId: cid } : {}),
+      });
+      if (text.length > 0) priorCheckpointText = text;
+      if (shadowedCheckpointSeq === undefined) priorCheckpointSeq = event.seq;
+      if (cid !== undefined) priorCheckpointCompactionId = cid;
     } else if (event.type === "user/message") {
       const msg = asMessage(event);
       if (msg) {
@@ -537,6 +577,7 @@ export function projectSessionSpan(
           txt.length > 0
         ) {
           priorCheckpointText = txt;
+          if (shadowedCheckpointSeq === undefined) priorCheckpointSeq = event.seq;
         }
       }
     }
@@ -553,27 +594,27 @@ export function projectSessionSpan(
     }
 
     // Live-side form: an event outside the shadowed set is never span content. A replacement
-    // stub carries a HIGHER seq than the node it replaced, so a plain `seq < startSeq` test
-    // would wrongly admit the originals it shadowed; membership decides, and the log prefix
-    // before the first shadowed event still supplies the prior checkpoint.
+    // stub or prior checkpoint carries a HIGHER seq than the nodes it replaced, so we scan up
+    // to `maxScanSeq = max(maxSpanSeq, liveUpToSeq)` — never breaking at `event.seq > endSeq`
+    // before visiting every shadowed member and every out-of-band manifest `<= liveUpToSeq`.
     if (shadowedSet !== undefined) {
+      if (event.seq > maxScanSeq) break;
       if (shadowedSet.has(event.seq)) {
         // In-span: fall through to the card projection below.
-      } else if (event.seq > endSeq) {
-        break;
       } else {
+        if (event.seq <= liveUpToSeq) {
+          trackPriorCheckpoint(event);
+        }
+        continue;
+      }
+    } else {
+      // Track prior checkpoint before span start.
+      if (event.seq < startSeq) {
         trackPriorCheckpoint(event);
         continue;
       }
+      if (event.seq > endSeq) break;
     }
-
-    // Track prior checkpoint before span start.
-    if (shadowedSet === undefined && event.seq < startSeq) {
-      trackPriorCheckpoint(event);
-      continue;
-    }
-
-    if (event.seq > endSeq) break;
 
     // Count surface nodes inside the shadowed span.
     if (isSurfaceOpEvent(event)) {
@@ -596,6 +637,8 @@ export function projectSessionSpan(
         // checkpoint if multiple appear in the span). Surface tokens were already counted in
         // `shadowedRouteTokenCount` above; never leak checkpoint text or seq into StepCard
         // `userExcerpts` (prevents fake rollover episodes and self-referential meta-instincts).
+        shadowedCheckpointSeq = event.seq;
+        priorCheckpointSeq = event.seq;
         if (fullText.length > 0) {
           priorCheckpointText = fullText;
         }
@@ -825,10 +868,38 @@ export function projectSessionSpan(
     applyPrunes: options.applyPrunesToLiveSurface ?? false,
   });
 
+  // Bind prior-checkpoint manifest and compaction identity (design/16 P0-4):
+  // Prefer an exact compactionId match when the prior summary carries one; otherwise use the
+  // latest `plugin:onto-compact/manifest` at or before `liveUpToSeq`.
+  if (shadowedCheckpointSeq !== undefined) {
+    const matchedSummary =
+      summaryRecords.find((s) => s.seq >= shadowedCheckpointSeq!) ??
+      summaryRecords[summaryRecords.length - 1];
+    if (matchedSummary?.compactionId !== undefined) {
+      priorCheckpointCompactionId = matchedSummary.compactionId;
+    }
+  }
+  if (priorCheckpointCompactionId !== undefined && manifestRecords.length > 0) {
+    for (let i = manifestRecords.length - 1; i >= 0; i -= 1) {
+      if (manifestRecords[i]!.compactionId === priorCheckpointCompactionId) {
+        priorCheckpointManifest = manifestRecords[i]!.data;
+        break;
+      }
+    }
+  }
+  const resolvedSpanStart =
+    shadowedSet !== undefined && hasShadowed && (startSeq > endSeq || minShadowedSeq < startSeq)
+      ? Math.min(startSeq, endSeq, minShadowedSeq)
+      : startSeq;
+  const resolvedSpanEnd =
+    shadowedSet !== undefined && hasShadowed && (startSeq > endSeq || maxShadowedSeq > endSeq)
+      ? maxSpanSeq
+      : endSeq;
+
   const projected: ProjectedSpan = {
     sessionId: session.header.id,
     delegationDepth: session.header.delegationDepth ?? 0,
-    span: { start: startSeq, end: endSeq },
+    span: { start: resolvedSpanStart, end: resolvedSpanEnd },
     cards,
     turnOutline,
     shadowedRouteTokenCount,
@@ -842,6 +913,15 @@ export function projectSessionSpan(
   const manifestSource = priorCheckpointManifest ?? live.priorCheckpointManifest;
   if (manifestSource !== undefined) {
     projected.priorCheckpointManifest = manifestSource;
+    if (priorCheckpointCompactionId === undefined) {
+      priorCheckpointCompactionId = extractManifestCompactionId(manifestSource);
+    }
+  }
+  if (priorCheckpointSeq !== undefined) {
+    projected.priorCheckpointSeq = priorCheckpointSeq;
+  }
+  if (priorCheckpointCompactionId !== undefined) {
+    projected.priorCheckpointCompactionId = priorCheckpointCompactionId;
   }
   if (live.latestRequestHeader) {
     projected.latestRequestHeader = live.latestRequestHeader;
@@ -972,6 +1052,53 @@ function extractHiddenConstraintHint(fullText: string, preview: string, maxChars
   return trimAtBoundary(pickRuleLines(lines, 2).join(" ; "), maxChars);
 }
 
+const TECH_HEX_RE = /\b0x[0-9a-f]{2,}\b/gi;
+const TECH_FLOAT_RE = /(?<![.\w])\d+\.\d+(?:e[+-]?\d+)?\b/gi;
+const TECH_STRUCT_ABI_RE =
+  /\.(?:rodata|data|text|bss)\b|\b(?:objdump|readelf|hexdump|struct|typedef|sizeof|offset|stride|abi|syscall|endian|float32|float64|double|uint\d+|int\d+|xmm\d+|ymm\d+|%r[a-z0-9]+|formula|parity|magic|crc\d*|checksum)\b/gi;
+const TECH_KEY_NUM_RE =
+  /\b[A-Za-z_][\w.-]*\s*(?:=|:)\s*-?(?:0x[0-9a-f]{2,}|\d+(?:\.\d+)?(?:\s*[x*×]\s*\d+)?)\b/gi;
+
+function scoreTechnicalFactLine(line: string): number {
+  let score = 0;
+  score += Math.min(6, 2 * (line.match(TECH_HEX_RE)?.length ?? 0));
+  score += Math.min(6, 2 * (line.match(TECH_FLOAT_RE)?.length ?? 0));
+  score += Math.min(6, 2 * (line.match(TECH_STRUCT_ABI_RE)?.length ?? 0));
+  score += Math.min(4, 2 * (line.match(TECH_KEY_NUM_RE)?.length ?? 0));
+  return score;
+}
+
+/**
+ * Extract bounded technical-fact hints from lines hidden beyond `visiblePreview`
+ * (design/16 P1-1: hex constants, floating-point constants, `.rodata`/disassembly/register/
+ * offset/struct/ABI/formula lines, or explicit `key = number` specs). Returns `undefined`
+ * whenever `fullText` does not exceed `visiblePreview` or no hidden technical-fact line exists.
+ */
+export function extractHiddenTechnicalFactHint(
+  fullText: string,
+  visiblePreview: string,
+  maxChars = 240,
+): string | undefined {
+  if (!fullText || fullText.length <= visiblePreview.length) return undefined;
+  const scored: Array<{ line: string; idx: number; score: number }> = [];
+  const rawLines = fullText.split(/\r?\n/);
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const cleaned = rawLines[idx]!.trim().replace(/^(?:[-*•│]\s*)+/, "");
+    if (cleaned.length < 6 || cleaned.length > 360) continue;
+    if (visiblePreview.includes(cleaned.slice(0, Math.min(60, cleaned.length)))) continue;
+    const score = scoreTechnicalFactLine(cleaned);
+    if (score <= 0) continue;
+    scored.push({ line: cleaned, idx, score });
+  }
+  if (scored.length === 0) return undefined;
+  const picked = scored
+    .sort((a, b) => b.score - a.score || a.idx - b.idx)
+    .slice(0, 3)
+    .sort((a, b) => a.idx - b.idx)
+    .map((x) => x.line);
+  return trimAtBoundary(picked.join(" ; "), maxChars);
+}
+
 /**
  * Extract bounded constraint / scope-premise hints from EVERY payload surface of a card
  * (user excerpts, assistant text, direct tool-call arguments, PTC arguments/outputs, and plain
@@ -1030,7 +1157,10 @@ export function serializeStepCardForJev(card: StepCard): string {
   if (card.assistantText.length > 0) {
     const bounded = boundHeadTail(card.assistantText, 160, card.seqRange.start);
     const hint = extractHiddenConstraintHint(card.assistantText, bounded.text);
-    lines.push(`ASSISTANT: ${bounded.text}${hint ? ` [rules: ${hint}]` : ""}`);
+    const factHint = extractHiddenTechnicalFactHint(card.assistantText, bounded.text);
+    lines.push(
+      `ASSISTANT: ${bounded.text}${hint ? ` [rules: ${hint}]` : ""}${factHint ? ` [facts: ${factHint}]` : ""}`,
+    );
   }
   if (card.toolCalls.length > 0) {
     const calls = card.toolCalls
@@ -1057,7 +1187,9 @@ export function serializeStepCardForJev(card: StepCard): string {
         const rawOutHint = extractHiddenConstraintHint(p.fullOutput, outBase);
         const hintParts = [rawArgHint, rawOutHint].filter((h): h is string => Boolean(h));
         const hintSuffix = hintParts.length > 0 ? ` [rules: ${hintParts.join(" / ")}]` : "";
-        return `${p.name}${p.isError ? "[ERR]" : ""}(${argBase}) -> ${outBase}${hintSuffix}`;
+        const factHint = extractHiddenTechnicalFactHint(p.fullOutput, outBase);
+        const factSuffix = factHint ? ` [facts: ${factHint}]` : "";
+        return `${p.name}${p.isError ? "[ERR]" : ""}(${argBase}) -> ${outBase}${hintSuffix}${factSuffix}`;
       })
       .join(" | ");
     const overflow =
@@ -1068,8 +1200,10 @@ export function serializeStepCardForJev(card: StepCard): string {
     const outs = card.toolOutputs
       .slice(0, 4)
       .map((o) => {
-        const hint = extractHiddenConstraintHint(o.fullText, o.preview);
-        return `${o.toolName ?? "tool"}${o.isError ? "[ERR]" : ""}(seq=${o.seq}): ${trimAtBoundary(o.preview, 260)}${hint ? ` [rules: ${hint}]` : ""}`;
+        const visible = trimAtBoundary(o.preview, 600);
+        const hint = extractHiddenConstraintHint(o.fullText, visible);
+        const factHint = extractHiddenTechnicalFactHint(o.fullText, visible);
+        return `${o.toolName ?? "tool"}${o.isError ? "[ERR]" : ""}(seq=${o.seq}): ${visible}${hint ? ` [rules: ${hint}]` : ""}${factHint ? ` [facts: ${factHint}]` : ""}`;
       })
       .join(" | ");
     lines.push(`OUT: ${outs}`);

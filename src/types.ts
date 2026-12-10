@@ -242,6 +242,10 @@ export interface ProjectedSpan {
    * plugin-absent / pre-amendment session, where the embedded-block fallback parses instead.
    */
   priorCheckpointManifest?: unknown;
+  /** Seq of the shadowed prior checkpoint summary event / user message, when present (design/16 P0-4). */
+  priorCheckpointSeq?: number;
+  /** Compaction ID associated with the prior checkpoint summary, when evidenced in the log (design/16 P0-4). */
+  priorCheckpointCompactionId?: string;
   shadowedRouteTokenCount: number;
   shadowedSeqs: number[];
   latestRequestHeader?: DshRequestHeader;
@@ -521,6 +525,73 @@ export interface SlimExtraNoteMeta {
   lastConfirmedTurn: number;
 }
 
+export type WorkingFactKind = "value" | "pointer";
+
+export type WorkingFactEpistemicStatus =
+  | "verified"
+  | "measured"
+  | "derived"
+  | "falsified"
+  | "hypothesis";
+
+export type ReDerivationTier = "high" | "medium" | "low";
+
+/**
+ * Track 3 semantic memory record (design/17): declarative technical facts, environment facts
+ * (with optional `verifyHandle`), empirical falsifications, hypotheses, and experience pointers.
+ */
+export interface WorkingFactRecord {
+  id: string;
+  /** Canonical Entity/Handle key enabling subject-keyed dedup and supersession. */
+  subject: string;
+  /** Projection form: inline `value` vs transactive-memory experience `pointer`. */
+  kind: WorkingFactKind;
+  /** Concise verified claim, constant/table/formula, or gloss of what lives at `location`. */
+  claim: string;
+  /** Dereference address (file path + range, artifact, URI, or `seq` range). Required for `pointer`. */
+  location?: string;
+  epistemicStatus: WorkingFactEpistemicStatus;
+  /** Executable probe/command to re-check mutable external state (subsumes design/10 envFacts). */
+  verifyHandle?: string;
+  /** Lossless provenance seq anchored to a StepCard or inherited from prior manifest. */
+  sourceSeq: number;
+  producedByEpisode?: string;
+  activeForEpisodes?: string[];
+  supersededBy?: string;
+  reDerivationTier?: ReDerivationTier;
+  lastConfirmedTurn: number;
+}
+
+export interface SlimWorkingFactMeta {
+  id: string;
+  subject: string;
+  kind: WorkingFactKind;
+  location?: string;
+  epistemicStatus: WorkingFactEpistemicStatus;
+  verifyHandle?: string;
+  sourceSeq: number;
+  producedByEpisode?: string;
+  activeForEpisodes?: string[];
+  supersededBy?: string;
+  reDerivationTier?: ReDerivationTier;
+  lastConfirmedTurn: number;
+}
+
+/** Out-of-band archived Working Fact (superseded or retired on consumer closure); never rendered unless reopened. */
+export interface ArchivedWorkingFact {
+  id: string;
+  subject: string;
+  claim: string;
+  location?: string;
+  epistemicStatus: WorkingFactEpistemicStatus;
+  sourceSeq: number;
+  producedByEpisode?: string;
+  activeForEpisodes?: string[];
+  state: "superseded" | "retired";
+  supersededBy?: string;
+  archivedAtTurn: number;
+}
+
 /**
  * Opt-in JEV probes. Every flag defaults off so a resident compaction's wire, prompts, and
  * checkpoint bytes stay unchanged.
@@ -561,6 +632,13 @@ export interface CheckpointManifest {
    * byte-identical.
    */
   extraNotes?: ExtraNoteRecord[];
+  /**
+   * Track 3 active Working Facts & Experience Pointers (`policy.workingFacts`, design/17).
+   * Omitted when empty so a default manifest is byte-identical.
+   */
+  workingFacts?: WorkingFactRecord[];
+  /** Out-of-band archived (superseded/retired) Working Facts for audit and reopen re-materialization. */
+  archivedWorkingFacts?: ArchivedWorkingFact[];
 }
 
 export interface SlimEpisodeMeta {
@@ -607,6 +685,8 @@ export interface SlimPinnedConstraintMeta {
  */
 export interface SlimCheckpointManifest {
   schemaVersion: 2;
+  /** Optional compaction identifier for exact prior-manifest identity binding (design/16 P0-4). */
+  compactionId?: string;
   episodes: SlimEpisodeMeta[];
   instincts: SlimInstinctMeta[];
   pinnedConstraints: SlimPinnedConstraintMeta[];
@@ -619,6 +699,10 @@ export interface SlimCheckpointManifest {
   categoryOntology?: CategoryOntology;
   /** Metadata for `## Extra Notes`. Omitted when there are no notes. */
   extraNotes?: SlimExtraNoteMeta[];
+  /** Metadata for `## Working Facts` (design/17). Omitted when empty. */
+  workingFacts?: SlimWorkingFactMeta[];
+  /** Out-of-band archived Working Facts for audit and zero-LLM reopen re-materialization. */
+  archivedWorkingFacts?: ArchivedWorkingFact[];
 }
 
 /**
@@ -866,6 +950,15 @@ export interface CacheLifecyclePolicy {
   maxExtraNotesTokens?: number;
   /** Opt-in JEV probes. Every sub-flag defaults off. */
   jevProbes?: JevProbeFlags;
+  /**
+   * Opt-in Track 3 `## Working Facts` semantic memory layer (design/17). Default false so
+   * default compactions stay byte-identical.
+   */
+  workingFacts?: boolean;
+  /**
+   * Token ceiling for Track 3 `## Working Facts`. Default `min(1800, floor(maxCheckpointTokens * 0.30))`.
+   */
+  maxWorkingFactsTokens?: number;
 }
 
 export interface CompactionPlan {
@@ -1166,6 +1259,22 @@ export interface CompactionDiagnosticReceipt {
     loopTransitions: Array<{ id: string; from: string; to: string; seq?: number }>;
     /** Intent restatements folded into the lineage this compaction. */
     intentRestatements: number;
+  };
+  /**
+   * Fail-loud policy-flag and probe/Track-3 activity telemetry (design/16 P1-4, design/17).
+   * Optional so default/legacy receipts stay compatible.
+   */
+  probeActivity?: {
+    technicalAnchorCards: number;
+    stage1ATechOverrides: number;
+    closureVerificationCalls: number;
+    closuresReopened: number;
+    instinctConsolidationCalls: number;
+    extraNotesPruneCalls: number;
+    workingFactsAuthored: number;
+    workingFactsDemotedToPointer: number;
+    workingFactsRetired: number;
+    workingFactsLintDropped: number;
   };
 }
 

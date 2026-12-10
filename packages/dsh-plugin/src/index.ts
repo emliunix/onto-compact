@@ -52,8 +52,13 @@ import {
   scanCheckpointInvariants,
   structuralInvariantsClean,
 } from "./invariants.js";
-import { appendPluginReceipt, buildPluginReceipt, resolveDiagnosticsDir } from "./receipt.js";
-import type { JevPath, PluginReceipt } from "./receipt.js";
+import {
+  appendPluginReceipt,
+  buildPluginReceipt,
+  resolveDiagnosticsDir,
+  writePluginStartupConfig,
+} from "./receipt.js";
+import type { JevPath, PluginReceipt, PluginReceiptProbeActivity } from "./receipt.js";
 
 declare module "@deepseek-ai/dsh-session" {
   interface PluginRecordMap {
@@ -127,6 +132,8 @@ export const ONTO_COMPACT_CONFIG_KEYS: {
   readonly categories: z<Partial<CategorySectionFlags>, CategorySectionFlags>;
   readonly extraNotes: z<boolean | undefined, boolean>;
   readonly maxExtraNotesTokens: z<number | undefined, number | undefined>;
+  readonly workingFacts: z<boolean | undefined, boolean>;
+  readonly maxWorkingFactsTokens: z<number | undefined, number | undefined>;
   readonly jevProbes: z<Partial<JevProbeFlags> | undefined, JevProbeFlags | undefined>;
   readonly maxContentTokens: z<number | undefined, number>;
   readonly diagnosticsDir: z<string | undefined, string>;
@@ -137,6 +144,11 @@ export const ONTO_COMPACT_CONFIG_KEYS: {
   categories: categoriesSchema,
   extraNotes: z.boolean().default(false),
   maxExtraNotesTokens: z.union([z.number().step(1).min(1), z.const(undefined)]) as unknown as z<
+    number | undefined,
+    number | undefined
+  >,
+  workingFacts: z.boolean().default(false),
+  maxWorkingFactsTokens: z.union([z.number().step(1).min(1), z.const(undefined)]) as unknown as z<
     number | undefined,
     number | undefined
   >,
@@ -188,6 +200,8 @@ export type OntoCompactWholeConfig = BasicCompactionConfig & {
   categories: CategorySectionFlags;
   extraNotes: boolean;
   maxExtraNotesTokens?: number | undefined;
+  workingFacts: boolean;
+  maxWorkingFactsTokens?: number | undefined;
   jevProbes?: JevProbeFlags | undefined;
   maxContentTokens: number;
   diagnosticsDir: string;
@@ -200,6 +214,8 @@ export interface OntoCompactConfig {
   categories: CategorySectionFlags;
   extraNotes: boolean;
   maxExtraNotesTokens?: number | undefined;
+  workingFacts: boolean;
+  maxWorkingFactsTokens?: number | undefined;
   jevProbes?: JevProbeFlags | undefined;
   maxContentTokens: number;
   diagnosticsDir: string;
@@ -213,6 +229,8 @@ export interface OntoCompactResolvedConfig {
   readonly categories: CategorySectionFlags;
   readonly extraNotes: boolean;
   readonly maxExtraNotesTokens?: number | undefined;
+  readonly workingFacts: boolean;
+  readonly maxWorkingFactsTokens?: number | undefined;
   readonly jevProbes?: JevProbeFlags | undefined;
   readonly maxContentTokens: number;
   readonly diagnosticsDir: string;
@@ -254,7 +272,19 @@ export function resolvePluginConfig(
       throw new Error(`onto-compact-dsh: unknown config key "${key}"`);
     }
   }
-  const { models, jev, authorConcurrency, categories, extraNotes, maxExtraNotesTokens, jevProbes, maxContentTokens, diagnosticsDir } = whole;
+  const {
+    models,
+    jev,
+    authorConcurrency,
+    categories,
+    extraNotes,
+    maxExtraNotesTokens,
+    workingFacts,
+    maxWorkingFactsTokens,
+    jevProbes,
+    maxContentTokens,
+    diagnosticsDir,
+  } = whole;
   if (!Number.isInteger(authorConcurrency) || authorConcurrency < 1) {
     throw new Error(`onto-compact-dsh: authorConcurrency must be a positive integer (got ${authorConcurrency})`);
   }
@@ -268,6 +298,8 @@ export function resolvePluginConfig(
       categories: { ...categories },
       extraNotes: extraNotes === true,
       ...(typeof maxExtraNotesTokens === "number" ? { maxExtraNotesTokens } : {}),
+      workingFacts: workingFacts === true,
+      ...(typeof maxWorkingFactsTokens === "number" ? { maxWorkingFactsTokens } : {}),
       ...(jevProbes !== undefined ? { jevProbes: { ...jevProbes } } : {}),
       maxContentTokens,
       diagnosticsDir,
@@ -335,6 +367,26 @@ export class OntoCompactEngine extends BasicCompactionEngine {
     }
     try {
       mkdirSync(this.diagnosticsDir, { recursive: true });
+      writePluginStartupConfig(this.diagnosticsDir, {
+        extraNotes: resolved.plugin.extraNotes,
+        ...(resolved.plugin.maxExtraNotesTokens !== undefined
+          ? { maxExtraNotesTokens: resolved.plugin.maxExtraNotesTokens }
+          : {}),
+        workingFacts: resolved.plugin.workingFacts,
+        ...(resolved.plugin.maxWorkingFactsTokens !== undefined
+          ? { maxWorkingFactsTokens: resolved.plugin.maxWorkingFactsTokens }
+          : {}),
+        jevProbes: {
+          closureVerification: resolved.plugin.jevProbes?.closureVerification === true,
+          technicalAnchor: resolved.plugin.jevProbes?.technicalAnchor === true,
+          instinctConsolidation: resolved.plugin.jevProbes?.instinctConsolidation === true,
+        },
+        categories: { ...resolved.plugin.categories },
+        jev: { mode: resolved.plugin.jev.mode },
+        authorConcurrency: resolved.plugin.authorConcurrency,
+        maxContentTokens: resolved.plugin.maxContentTokens,
+        ...(resolved.plugin.models !== undefined ? { models: resolved.plugin.models } : {}),
+      });
     } catch {
       // The directory may be unwritable at construction time (mounted later by the eval);
       // the receipt append will surface the failure per compaction instead of refusing to load.
@@ -363,7 +415,7 @@ export class OntoCompactEngine extends BasicCompactionEngine {
     const span: ProjectedSpan = projectSessionSpan(
       { header: { type: "session", version: 4, id: session.id, createdAt: 0, cwd: "", delegationDepth: session.header.delegationDepth ?? 0 }, events: events as DshEvent[] },
       {
-        startSeq: aligned.shadowedRange.start,
+        startSeq: Math.min(...aligned.shadowedSeqs),
         endSeq: Math.max(...aligned.shadowedSeqs),
         liveUpToSeq,
         shadowedSeqs: aligned.shadowedSeqs,
@@ -400,6 +452,10 @@ export class OntoCompactEngine extends BasicCompactionEngine {
       ...(this.pluginConfig.extraNotes ? { extraNotes: true } : {}),
       ...(this.pluginConfig.maxExtraNotesTokens !== undefined
         ? { maxExtraNotesTokens: this.pluginConfig.maxExtraNotesTokens }
+        : {}),
+      ...(this.pluginConfig.workingFacts ? { workingFacts: true } : {}),
+      ...(this.pluginConfig.maxWorkingFactsTokens !== undefined
+        ? { maxWorkingFactsTokens: this.pluginConfig.maxWorkingFactsTokens }
         : {}),
       ...(this.pluginConfig.jevProbes &&
       (this.pluginConfig.jevProbes.closureVerification ||
@@ -485,6 +541,9 @@ export class OntoCompactEngine extends BasicCompactionEngine {
     }
 
     const usage = transport.usage();
+    const probeActivity = (
+      result.diagnosticReceipt as { probeActivity?: PluginReceiptProbeActivity }
+    ).probeActivity;
     const receipt = buildPluginReceipt({
       compactionId: result.diagnosticReceipt.compactionId,
       sessionId: session.id,
@@ -508,6 +567,16 @@ export class OntoCompactEngine extends BasicCompactionEngine {
         truncationRiskCount: result.diagnosticReceipt.funnel.truncationRiskCount ?? 0,
       },
       categoryFlags: this.pluginConfig.categories,
+      policyFlags: {
+        extraNotes: this.pluginConfig.extraNotes,
+        workingFacts: this.pluginConfig.workingFacts,
+        jevProbes: {
+          closureVerification: this.pluginConfig.jevProbes?.closureVerification === true,
+          technicalAnchor: this.pluginConfig.jevProbes?.technicalAnchor === true,
+          instinctConsolidation: this.pluginConfig.jevProbes?.instinctConsolidation === true,
+        },
+      },
+      ...(probeActivity !== undefined ? { probeActivity } : {}),
       invariants: scan.counts,
       durationMs: Date.now() - startedAt,
     });

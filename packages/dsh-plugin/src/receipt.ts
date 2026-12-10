@@ -7,10 +7,11 @@
  * ledger (including `T1` JEV when reported), core token estimates (always flagged `estimated: true`),
  * category-flag state, and INV-01..06 scan counts. Never enters the checkpoint text.
  */
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import type {
+  CategoryModelPolicy,
   CategorySectionFlags,
   CompactionDiagnosticReceipt,
   JevUsageStats,
@@ -24,6 +25,51 @@ export const PLUGIN_RECEIPT_SCHEMA_VERSION = 2 as const;
 export type JevPath = "typesafe" | "heuristic";
 
 export type ReceiptUsageByCategory = Partial<Record<"T1" | LlmTaskCategory, ModelUsageEntry>>;
+
+export interface PluginReceiptPolicyFlags {
+  extraNotes: boolean;
+  workingFacts: boolean;
+  jevProbes: {
+    closureVerification: boolean;
+    technicalAnchor: boolean;
+    instinctConsolidation: boolean;
+  };
+}
+
+export interface PluginReceiptProbeActivity {
+  technicalAnchorCards: number;
+  stage1ATechOverrides: number;
+  closureVerificationCalls: number;
+  closuresReopened: number;
+  instinctConsolidationCalls: number;
+  extraNotesPruneCalls: number;
+  workingFactsAuthored: number;
+  workingFactsDemotedToPointer: number;
+  workingFactsRetired: number;
+  workingFactsLintDropped: number;
+}
+
+/**
+ * Non-secret startup configuration snapshot written to `<diagnosticsDir>/onto-compact-config.json`
+ * when `OntoCompactEngine` constructs (design/16 P1-4, P-dsh-11). Never includes API keys or
+ * environment variable values.
+ */
+export interface PluginStartupConfig {
+  extraNotes: boolean;
+  maxExtraNotesTokens?: number;
+  workingFacts: boolean;
+  maxWorkingFactsTokens?: number;
+  jevProbes: {
+    closureVerification: boolean;
+    technicalAnchor: boolean;
+    instinctConsolidation: boolean;
+  };
+  categories: CategorySectionFlags;
+  jev: { mode: JevPath };
+  authorConcurrency: number;
+  maxContentTokens: number;
+  models?: CategoryModelPolicy;
+}
 
 export interface PluginReceipt {
   schemaVersion: typeof PLUGIN_RECEIPT_SCHEMA_VERSION;
@@ -69,6 +115,10 @@ export interface PluginReceipt {
     truncationRiskCount: number;
   };
   categoryFlags: CategorySectionFlags;
+  /** Resolved opt-in policy flags active during this compaction (design/16 P1-4, P-dsh-11). */
+  policyFlags: PluginReceiptPolicyFlags;
+  /** Optional probe and Track 3 activity counters forwarded from the core diagnostic receipt. */
+  probeActivity?: PluginReceiptProbeActivity;
   invariants: Record<"INV-01" | "INV-02" | "INV-03" | "INV-04" | "INV-05" | "INV-06", number>;
   durationMs: number;
 }
@@ -92,6 +142,8 @@ export interface BuildPluginReceiptInput {
   usageByModel: ModelUsageEntry[];
   estimates: Omit<PluginReceipt["estimates"], "estimated">;
   categoryFlags: CategorySectionFlags;
+  policyFlags?: PluginReceiptPolicyFlags;
+  probeActivity?: PluginReceiptProbeActivity;
   invariants: PluginReceipt["invariants"];
   durationMs: number;
   now?: () => number;
@@ -164,6 +216,16 @@ export function buildPluginReceipt(input: BuildPluginReceiptInput): PluginReceip
     usageByModel,
     estimates: { estimated: true, ...input.estimates },
     categoryFlags: { ...input.categoryFlags },
+    policyFlags: {
+      extraNotes: input.policyFlags?.extraNotes === true,
+      workingFacts: input.policyFlags?.workingFacts === true,
+      jevProbes: {
+        closureVerification: input.policyFlags?.jevProbes.closureVerification === true,
+        technicalAnchor: input.policyFlags?.jevProbes.technicalAnchor === true,
+        instinctConsolidation: input.policyFlags?.jevProbes.instinctConsolidation === true,
+      },
+    },
+    ...(input.probeActivity !== undefined ? { probeActivity: { ...input.probeActivity } } : {}),
     invariants: { ...input.invariants },
     durationMs: input.durationMs,
   };
@@ -179,6 +241,56 @@ export function resolveDiagnosticsDir(diagnosticsDir: string | undefined, env: N
     throw new Error("onto-compact-dsh: diagnosticsDir is not set and DSH_HOME is not defined");
   }
   return path.join(home, "onto-compact", "diagnostics");
+}
+
+/**
+ * Write resolved non-secret plugin startup configuration to `<dir>/onto-compact-config.json`
+ * (design/16 P1-4, P-dsh-11). Explicitly picks only non-secret fields so API keys or env var
+ * values can never be written.
+ */
+export function writePluginStartupConfig(
+  dir: string,
+  config: PluginStartupConfig,
+  now: () => number = Date.now,
+): string {
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "onto-compact-config.json");
+  const modelsPayload: CategoryModelPolicy | undefined = config.models
+    ? {
+        ...(config.models.prefix
+          ? { prefix: { provider: config.models.prefix.provider, model: config.models.prefix.model } }
+          : {}),
+        ...(config.models.summary
+          ? { summary: { provider: config.models.summary.provider, model: config.models.summary.model } }
+          : {}),
+        ...(config.models.reasoning
+          ? { reasoning: { provider: config.models.reasoning.provider, model: config.models.reasoning.model } }
+          : {}),
+      }
+    : undefined;
+  const payload = {
+    recordedAt: new Date(now()).toISOString(),
+    extraNotes: config.extraNotes === true,
+    ...(config.maxExtraNotesTokens !== undefined
+      ? { maxExtraNotesTokens: config.maxExtraNotesTokens }
+      : {}),
+    workingFacts: config.workingFacts === true,
+    ...(config.maxWorkingFactsTokens !== undefined
+      ? { maxWorkingFactsTokens: config.maxWorkingFactsTokens }
+      : {}),
+    jevProbes: {
+      closureVerification: config.jevProbes.closureVerification === true,
+      technicalAnchor: config.jevProbes.technicalAnchor === true,
+      instinctConsolidation: config.jevProbes.instinctConsolidation === true,
+    },
+    categories: { ...config.categories },
+    jev: { mode: config.jev.mode },
+    authorConcurrency: config.authorConcurrency,
+    maxContentTokens: config.maxContentTokens,
+    ...(modelsPayload !== undefined ? { models: modelsPayload } : {}),
+  };
+  writeFileSync(file, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  return file;
 }
 
 /** Append one receipt as a JSON line to `<dir>/onto-compact-receipts.jsonl`, creating the directory. */

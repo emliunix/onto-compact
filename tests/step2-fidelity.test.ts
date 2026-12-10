@@ -462,7 +462,16 @@ describe("JEV probes", () => {
       },
     };
     const scanner = new JevScanner({ judgeBackend: backend, jevProbes: { instinctConsolidation: true } });
-    const jev = await scanner.evaluateInstinctConsolidation([platitude, userRule, left, right], new Set());
+    const evidenceById = new Map<string, string>([
+      ["INST-C1-01", "[T01-S01] seq=10..10 ASSISTANT: Always write clean code."],
+      ["INST-C1-03", "[T01-S03] seq=12..12 OUT: ELF header shows big-endian MIPS."],
+      ["INST-C1-04", "[T01-S04] seq=13..13 OUT: Verified big-endian byte order on binary."],
+    ]);
+    const jev = await scanner.evaluateInstinctConsolidation(
+      [platitude, userRule, left, right],
+      new Set(),
+      evidenceById,
+    );
     expect("unavailable" in jev).toBe(false);
     if ("unavailable" in jev) return;
     expect(jev.kept.map((i) => i.id)).not.toContain("INST-C1-01");

@@ -19,6 +19,7 @@ import { describe, expect, it } from "vitest";
 import { OntoCompactEngine } from "../packages/dsh-plugin/src/index.js";
 import type { HookResult } from "../packages/dsh-plugin/src/index.js";
 import {
+  parseOnto,
   scanCheckpointInvariants,
   invariantsClean,
   structuralInvariantsClean,
@@ -1013,6 +1014,96 @@ describe("P-dsh-10 category routing, authorConcurrency, and v2 cost ledger", () 
     } finally {
       delete process.env[envVar];
     }
+  });
+
+  it("emits policyFlags in PluginReceipt, startup config file, and recognizes ## Working Facts without INV-02/03/04 hits (P-dsh-11)", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "onto-compact-p-dsh-11-"));
+    const script = scriptedLlm();
+    const { engine } = harness(dir, script.llm, {
+      extraNotes: true,
+      workingFacts: true,
+      maxWorkingFactsTokens: 900,
+      jevProbes: {
+        closureVerification: true,
+        technicalAnchor: true,
+        instinctConsolidation: false,
+      },
+    });
+
+    const cfgPath = path.join(dir, "onto-compact-config.json");
+    expect(existsSync(cfgPath)).toBe(true);
+    const startupCfg = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      extraNotes: boolean;
+      workingFacts: boolean;
+      maxWorkingFactsTokens: number;
+      jevProbes: {
+        closureVerification: boolean;
+        technicalAnchor: boolean;
+        instinctConsolidation: boolean;
+      };
+    };
+    expect(startupCfg.extraNotes).toBe(true);
+    expect(startupCfg.workingFacts).toBe(true);
+    expect(startupCfg.maxWorkingFactsTokens).toBe(900);
+    expect(startupCfg.jevProbes).toEqual({
+      closureVerification: true,
+      technicalAnchor: true,
+      instinctConsolidation: false,
+    });
+
+    const session = seedSynthetic("p-dsh-11-session");
+    const nodes = session.surface.nodes;
+    await engine.compactRegion(nodes[1]!, nodes[nodes.length - 1]!, agentFor(session));
+
+    const lines = receiptLines(dir);
+    expect(lines).toHaveLength(1);
+    const receipt = JSON.parse(lines[0]!) as {
+      policyFlags: {
+        extraNotes: boolean;
+        workingFacts: boolean;
+        jevProbes: {
+          closureVerification: boolean;
+          technicalAnchor: boolean;
+          instinctConsolidation: boolean;
+        };
+      };
+    };
+    expect(receipt.policyFlags).toEqual({
+      extraNotes: true,
+      workingFacts: true,
+      jevProbes: {
+        closureVerification: true,
+        technicalAnchor: true,
+        instinctConsolidation: false,
+      },
+    });
+
+    // Invariant scanner must classify ## Working Facts lines under "working-facts" so they never
+    // trigger INV-02, INV-03, or INV-04.
+    const checkpointWithWorkingFacts = [
+      "<compacted-summary>",
+      "## Active Instincts",
+      "- When editing /opt/probe/work -> run unit tests first (Why: avoids silent drift; seq 10)",
+      "",
+      "## Working Facts",
+      "- [WF-01] (verified; seq 12) rodata.gamma: 2.20, fov=45.0, stride=64 (Why: decoded without scope or boilerplate ratio)",
+      "- [WF-02] (pointer; seq 14) binary.layout -> /app/decode_notes.txt:1-40 (verified layout table)",
+      "",
+      "## Episodes",
+      "### ep-probe — Probe task (open; seq 1..20)",
+      "Active work in /opt/probe/work.",
+      "</compacted-summary>",
+    ].join("\n");
+
+    const parsedUnits = parseOnto(checkpointWithWorkingFacts);
+    const wfLines = parsedUnits.filter(([unit]) => unit === "working-facts");
+    expect(wfLines).toHaveLength(2);
+
+    const invScan = scanCheckpointInvariants(checkpointWithWorkingFacts);
+    expect(invScan.counts["INV-02"]).toBe(0);
+    expect(invScan.counts["INV-03"]).toBe(0);
+    expect(invScan.counts["INV-04"]).toBe(0);
+    expect(invariantsClean(invScan)).toBe(true);
   });
 });
 

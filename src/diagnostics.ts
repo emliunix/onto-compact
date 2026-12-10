@@ -150,6 +150,7 @@ export interface BuildDiagnosticReceiptInput {
   instinctLifecycle?: CompactionDiagnosticReceipt["instinctLifecycle"];
   /** WS-C1: category-authoring telemetry; absent whenever no lane flag is on. */
   categoryAuthoring?: CompactionDiagnosticReceipt["categoryAuthoring"];
+  probeActivity?: CompactionDiagnosticReceipt["probeActivity"];
 }
 
 export function buildDiagnosticReceipt(
@@ -344,6 +345,7 @@ export function buildDiagnosticReceipt(
     },
     ...(input.instinctLifecycle ? { instinctLifecycle: input.instinctLifecycle } : {}),
     ...(input.categoryAuthoring ? { categoryAuthoring: input.categoryAuthoring } : {}),
+    ...(input.probeActivity ? { probeActivity: input.probeActivity } : {}),
   };
 }
 

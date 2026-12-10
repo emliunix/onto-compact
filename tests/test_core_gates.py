@@ -119,3 +119,16 @@ def test_l2_eval_gates() -> None:
     """P-core-31 (plus the L2 corpus/schema/lock contracts): the behavioral harness keeps
     output-token truncation visible as instrument evidence."""
     _vitest("--config eval/l2/vitest.config.ts")
+
+
+def test_design16_jev_conditioning_gates() -> None:
+    """P-core-53: design/16 inverted-range manifest binding, empty-instinct rejection, pin scoping
+    before eviction (Rule J1), witness-in-state JEV conditioning (Rules J2-J3), incremental Cold
+    Pass-2 summaries (P0-1), and dynamic Cold Pass-2 tool-output budgeting (P0-2)."""
+    _vitest("tests/design16-jev-conditioning.test.ts")
+
+
+def test_design17_working_facts_gates() -> None:
+    """P-core-54: design/17 Track 3 Working Facts & Experience Pointers round-trip, lifecycle,
+    provenance lint, unified salience ranking, graceful value->pointer trim, and flags-off neutrality."""
+    _vitest("tests/design17-working-facts.test.ts")

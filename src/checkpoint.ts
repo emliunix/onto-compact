@@ -35,6 +35,7 @@ import {
 import { resolveTrimHierarchy, type TrimRowId } from "./trim-hierarchy.js";
 import { isEmptyCategoryOntology } from "./category-ontology.js";
 import type {
+  ArchivedWorkingFact,
   CheckpointManifestArtifact,
   CheckpointManifest,
   CheckpointTokenBreakdown,
@@ -52,10 +53,16 @@ import type {
   PinnedConstraint,
   PinnedConstraintScope,
   PriorEpisodeUpdate,
+  ReDerivationTier,
   SeqRange,
   SlimCheckpointManifest,
+  SlimWorkingFactMeta,
+  StepCard,
   SupersededInstinctAudit,
   SupersessionDecision,
+  WorkingFactEpistemicStatus,
+  WorkingFactKind,
+  WorkingFactRecord,
 } from "./types.js";
 import { MANIFEST_JOURNAL_RECORD_TYPE } from "./types.js";
 
@@ -68,6 +75,11 @@ export const MAX_SUPERSEDED_AUDIT_ENTRIES = 12;
 export const MAX_EXACT_REFS_PER_INSTINCT = 3;
 /** Bounded number of additional evidence seqs retained per instinct. */
 export const MAX_EVIDENCE_SEQS_PER_INSTINCT = 4;
+
+/** Bounded number of archived Working Facts kept out-of-band in the slim manifest. */
+export const MAX_ARCHIVED_WORKING_FACTS = 40;
+/** Default Track 3 Working Facts budget share of `maxCheckpointTokens` (design/17). */
+export const DEFAULT_MAX_WORKING_FACTS_RATIO = 0.30;
 
 /** Lifecycle conditions are concise by contract so a 6k clamp cannot spend the budget on them. */
 export const MAX_APPLIES_WHILE_CHARS = 140;
@@ -209,6 +221,16 @@ interface ParsedExtraNoteBody {
   anchorSeq?: number;
 }
 
+interface ParsedWorkingFactBody {
+  subject: string;
+  kind: WorkingFactKind;
+  claim: string;
+  location?: string;
+  epistemicStatus: WorkingFactEpistemicStatus;
+  verifyHandle?: string;
+  sourceSeq: number;
+}
+
 interface ParsedMarkdownSections {
   instinctsById: Map<string, Partial<InstinctRecord>>;
   pinsById: Map<string, string>;
@@ -216,6 +238,7 @@ interface ParsedMarkdownSections {
   crossEpisodeDependencies: string[];
   activeNextSteps: string[];
   extraNotesById: Map<string, ParsedExtraNoteBody>;
+  workingFactsById: Map<string, ParsedWorkingFactBody>;
   categorySections: CheckpointCategorySections;
 }
 
@@ -288,6 +311,7 @@ function parseMarkdownBody(
   const crossEpisodeDependencies: string[] = [];
   const activeNextSteps: string[] = [];
   const extraNotesById = new Map<string, ParsedExtraNoteBody>();
+  const workingFactsById = new Map<string, ParsedWorkingFactBody>();
   const categorySections: CheckpointCategorySections = {};
   // WS-C0: a lane heading is only a lane while its flag is on. With no flags this map is empty
   // and every heading below behaves exactly as it did before the scaffolding.
@@ -301,7 +325,7 @@ function parseMarkdownBody(
     .replace(/<\/?compacted-summary>/g, "")
     .trim();
 
-  type Section = "none" | "instincts" | "pins" | "episodes" | "deps" | "next" | "notes";
+  type Section = "none" | "instincts" | "pins" | "episodes" | "deps" | "next" | "notes" | "working-facts";
   let section: Section = "none";
 
   let currentPinId: string | undefined;
@@ -396,6 +420,13 @@ function parseMarkdownBody(
       section = "notes";
       continue;
     }
+    if (trimmed === "## Working Facts") {
+      flushPin();
+      flushEpisode();
+      laneKey = undefined;
+      section = "working-facts";
+      continue;
+    }
 
     if (laneKey !== undefined) {
       if (trimmed.startsWith("- ")) {
@@ -407,9 +438,16 @@ function parseMarkdownBody(
 
     if (section === "instincts") {
       // Matches: - INST-01 [repo/env; seq 2542]: When <trigger> -> <reflex> (Why: <why>) (Applies while: …) (Re-check when: …) (refs: …)
+      // P0-4: reject corrupt instincts with empty trigger or reflex so stale-manifest skew never survives.
       const m = /^-\s+(?:\*\*)?([^\s*\[]+)(?:\*\*)?\s+\[[^\]]+\]:\s*(.+)$/.exec(trimmed);
       if (m) {
-        instinctsById.set(m[1]!, parseInstinctLineRest(m[2]!.trim()));
+        const parsed = parseInstinctLineRest(m[2]!.trim());
+        if (
+          (parsed.trigger?.trim().length ?? 0) > 0 &&
+          (parsed.reflex?.trim().length ?? 0) > 0
+        ) {
+          instinctsById.set(m[1]!, parsed);
+        }
       }
       continue;
     }
@@ -488,6 +526,14 @@ function parseMarkdownBody(
       }
       continue;
     }
+
+    if (section === "working-facts") {
+      const parsedFact = parseWorkingFactLine(trimmed);
+      if (parsedFact) {
+        workingFactsById.set(parsedFact.id, parsedFact.body);
+      }
+      continue;
+    }
   }
 
   flushPin();
@@ -500,8 +546,121 @@ function parseMarkdownBody(
     crossEpisodeDependencies,
     activeNextSteps,
     extraNotesById,
+    workingFactsById,
     categorySections,
   };
+}
+
+const WORKING_FACT_LINE_RE =
+  /^-\s+(FACT-\d+)\s+\[(?:(pointer)(?:\/(verified|measured|derived|falsified|hypothesis))?|(verified|measured|derived|falsified|hypothesis));\s*seq\s+(\d+)\]\s+(.+?)\s+—\s+(.+)$/;
+
+function parseWorkingFactLine(
+  trimmed: string,
+): { id: string; body: ParsedWorkingFactBody } | undefined {
+  const m = WORKING_FACT_LINE_RE.exec(trimmed);
+  if (!m) return undefined;
+  const id = m[1]!;
+  const isPointer = m[2] === "pointer";
+  const epistemicStatus = (m[3] ?? m[4] ?? "verified") as WorkingFactEpistemicStatus;
+  const sourceSeq = Number(m[5]);
+  const subject = (m[6] ?? "").trim();
+  let rest = (m[7] ?? "").trim();
+  if (!subject || !rest || !Number.isFinite(sourceSeq)) return undefined;
+
+  const verify = stripTrailingLabeled(rest, "verify");
+  if (verify.inner !== undefined) rest = verify.rest;
+
+  let claim = rest;
+  let location: string | undefined;
+  if (isPointer) {
+    const arrowIdx = rest.lastIndexOf(" -> ");
+    if (arrowIdx >= 0) {
+      claim = rest.slice(0, arrowIdx).trim();
+      const loc = rest.slice(arrowIdx + " -> ".length).trim();
+      if (loc.length > 0) location = loc;
+    }
+  }
+  if (!claim) return undefined;
+
+  return {
+    id,
+    body: {
+      subject,
+      kind: isPointer ? "pointer" : "value",
+      claim,
+      ...(location !== undefined ? { location } : {}),
+      epistemicStatus,
+      ...(verify.inner ? { verifyHandle: verify.inner } : {}),
+      sourceSeq,
+    },
+  };
+}
+
+function assembleWorkingFacts(
+  slimFacts: readonly SlimWorkingFactMeta[] | undefined,
+  body: ReadonlyMap<string, ParsedWorkingFactBody>,
+): WorkingFactRecord[] {
+  const out: WorkingFactRecord[] = [];
+  const seen = new Set<string>();
+  for (const meta of slimFacts ?? []) {
+    if (!meta || typeof meta.id !== "string" || meta.id.length === 0) continue;
+    seen.add(meta.id);
+    const md = body.get(meta.id);
+    const subject = (md?.subject ?? meta.subject ?? "").trim();
+    const claim = (md?.claim ?? "").trim();
+    if (!subject || !claim) continue;
+    const kind: WorkingFactKind =
+      meta.kind === "pointer" || md?.kind === "pointer" ? "pointer" : "value";
+    const location =
+      md?.location && md.location.length > 0
+        ? md.location
+        : typeof meta.location === "string" && meta.location.trim().length > 0
+          ? meta.location.trim()
+          : undefined;
+    const verifyHandle =
+      md?.verifyHandle && md.verifyHandle.length > 0
+        ? md.verifyHandle
+        : typeof meta.verifyHandle === "string" && meta.verifyHandle.trim().length > 0
+          ? meta.verifyHandle.trim()
+          : undefined;
+    const rec: WorkingFactRecord = {
+      id: meta.id,
+      subject,
+      kind,
+      claim,
+      ...(location !== undefined ? { location } : {}),
+      epistemicStatus: meta.epistemicStatus ?? md?.epistemicStatus ?? "verified",
+      ...(verifyHandle !== undefined ? { verifyHandle } : {}),
+      sourceSeq: typeof meta.sourceSeq === "number" ? meta.sourceSeq : (md?.sourceSeq ?? 0),
+      ...(typeof meta.producedByEpisode === "string" && meta.producedByEpisode.length > 0
+        ? { producedByEpisode: meta.producedByEpisode }
+        : {}),
+      ...(Array.isArray(meta.activeForEpisodes) && meta.activeForEpisodes.length > 0
+        ? { activeForEpisodes: meta.activeForEpisodes.filter((e) => typeof e === "string" && e.length > 0) }
+        : {}),
+      ...(typeof meta.supersededBy === "string" && meta.supersededBy.length > 0
+        ? { supersededBy: meta.supersededBy }
+        : {}),
+      ...(meta.reDerivationTier ? { reDerivationTier: meta.reDerivationTier } : {}),
+      lastConfirmedTurn: typeof meta.lastConfirmedTurn === "number" ? meta.lastConfirmedTurn : 0,
+    };
+    out.push(rec);
+  }
+  for (const [id, md] of body) {
+    if (seen.has(id) || !md.subject || !md.claim) continue;
+    out.push({
+      id,
+      subject: md.subject,
+      kind: md.kind,
+      claim: md.claim,
+      ...(md.location !== undefined ? { location: md.location } : {}),
+      epistemicStatus: md.epistemicStatus,
+      ...(md.verifyHandle !== undefined ? { verifyHandle: md.verifyHandle } : {}),
+      sourceSeq: md.sourceSeq,
+      lastConfirmedTurn: 0,
+    });
+  }
+  return out;
 }
 
 function assembleExtraNotes(
@@ -568,12 +727,17 @@ function rebuildFromSlim(
     };
   });
 
-  const instincts: InstinctRecord[] = slim.instincts.map((meta) => {
+  const instincts: InstinctRecord[] = [];
+  for (const meta of slim.instincts) {
     const md = sections.instinctsById.get(meta.id);
+    const trigger = (md?.trigger ?? "").trim();
+    const reflex = (md?.reflex ?? "").trim();
+    // P0-4: drop any instinct missing trigger or reflex (e.g. from stale manifest skew).
+    if (trigger.length === 0 || reflex.length === 0) continue;
     const rec: InstinctRecord = {
       id: meta.id,
-      trigger: md?.trigger ?? "",
-      reflex: md?.reflex ?? "",
+      trigger,
+      reflex,
       why: md?.why ?? "",
       scope: meta.scope === "user" || meta.scope === "repo/env" ? meta.scope : "session",
       lastConfirmedTurn:
@@ -595,8 +759,8 @@ function rebuildFromSlim(
         .filter((s) => typeof s === "number")
         .slice(0, MAX_EVIDENCE_SEQS_PER_INSTINCT);
     }
-    return rec;
-  });
+    instincts.push(rec);
+  }
 
   const pinnedConstraints: PinnedConstraint[] = slim.pinnedConstraints.map((meta) => {
     const pinText = sections.pinsById.get(meta.id) ?? "";
@@ -661,6 +825,17 @@ function rebuildFromSlim(
       const extraNotes = assembleExtraNotes(slim.extraNotes, sections.extraNotesById);
       return extraNotes.length > 0 ? { extraNotes } : {};
     })(),
+    ...(() => {
+      const workingFacts = assembleWorkingFacts(slim.workingFacts, sections.workingFactsById);
+      return workingFacts.length > 0 ? { workingFacts } : {};
+    })(),
+    ...(Array.isArray(slim.archivedWorkingFacts) && slim.archivedWorkingFacts.length > 0
+      ? {
+          archivedWorkingFacts: slim.archivedWorkingFacts
+            .filter((a) => a && typeof a === "object" && typeof a.id === "string")
+            .slice(0, MAX_ARCHIVED_WORKING_FACTS),
+        }
+      : {}),
   };
 }
 
@@ -1581,6 +1756,251 @@ export function isPinRendered(
 }
 
 // ---------------------------------------------------------------------------
+// Unified Tiered Salience Rankers (design/16 §2)
+// ---------------------------------------------------------------------------
+
+type EpisodeStatusLookup =
+  | ((episodeId: string) => EpisodeStatus | undefined)
+  | ReadonlyMap<string, EpisodeStatus>;
+
+function lookupEpisodeStatus(
+  episodeStatus: EpisodeStatusLookup,
+  episodeId: string,
+): EpisodeStatus | undefined {
+  return typeof episodeStatus === "function"
+    ? episodeStatus(episodeId)
+    : episodeStatus.get(episodeId);
+}
+
+/**
+ * Tier 0 pin salience ranker (design/16 §2, Rule J1):
+ *   1. active `global` pins (not expired)
+ *   2. active `episode` pins (not expired, episode open or unknown)
+ *   3. `episode` closed or expired pins
+ * Within the same tier, chronological order (`seq` asc, then input index) is preserved.
+ * Raw cross-window / cross-compaction JEV `probability` is NEVER used as a sort key.
+ */
+export function rankPinsBySalience(
+  pins: readonly PinnedConstraint[],
+  episodeStatus: EpisodeStatusLookup,
+  nowMs: number = Date.now(),
+): PinnedConstraint[] {
+  const pinTier = (pin: PinnedConstraint): number => {
+    const expired =
+      pin.expiresAt !== undefined &&
+      (parseExpiryMs(pin.expiresAt) ?? Number.POSITIVE_INFINITY) < nowMs;
+    if (expired) return 1;
+    if ((pin.scope ?? "global") === "global") return 3;
+    if (pin.episodeId && lookupEpisodeStatus(episodeStatus, pin.episodeId) === "closed") {
+      return 1;
+    }
+    return 2;
+  };
+  return pins
+    .map((pin, idx) => ({ pin, idx, tier: pinTier(pin) }))
+    .sort((a, b) => b.tier - a.tier || a.pin.seq - b.pin.seq || a.idx - b.idx)
+    .map((entry) => entry.pin);
+}
+
+export interface RankAnchorsContext {
+  openEpisodeAnchors?: ReadonlySet<string> | undefined;
+  renderedProse?: string | undefined;
+}
+
+function anchorAppearsVerbatimInProse(anchor: string, prose: string): boolean {
+  if (!anchor || !prose) return false;
+  let from = 0;
+  for (;;) {
+    const idx = prose.indexOf(anchor, from);
+    if (idx < 0) return false;
+    const before = idx > 0 ? prose[idx - 1]! : "";
+    const after = idx + anchor.length < prose.length ? prose[idx + anchor.length]! : "";
+    const beforeBoundary = !before || !/[\w./-]/.test(before);
+    const afterBoundary = !after || !/[\w./-]/.test(after);
+    if (beforeBoundary && afterBoundary) return true;
+    from = idx + 1;
+  }
+}
+
+/**
+ * Tiered anchor salience ranker (design/16 §2):
+ *   - Tier 1: open-episode centrality (`anchor` in `openEpisodeAnchors`)
+ *   - Tier 2: sole-carrier uniqueness (not already verbatim in `renderedProse`)
+ *   - Tier 3: deeper path ahead of shallow parent (`orderAnchorsByDistinctiveness`)
+ */
+export function rankAnchorsBySalience(
+  anchors: readonly string[],
+  context: RankAnchorsContext = {},
+): string[] {
+  if (anchors.length <= 1) return [...anchors];
+  const norm = (a: string): string => a.trim().toLowerCase().replace(/\/+$/, "");
+  const openRaw = context.openEpisodeAnchors;
+  const openNorm = openRaw ? new Set([...openRaw].map(norm)) : undefined;
+  const prose = context.renderedProse;
+
+  const distinctiveOrder = orderAnchorsByDistinctiveness(anchors);
+  return distinctiveOrder
+    .map((anchor, baseIdx) => {
+      const inOpen =
+        openRaw !== undefined && (openRaw.has(anchor) || (openNorm?.has(norm(anchor)) ?? false))
+          ? 1
+          : 0;
+      const isSoleCarrier =
+        prose !== undefined && prose.length > 0
+          ? anchorAppearsVerbatimInProse(anchor, prose)
+            ? 0
+            : 1
+          : 0;
+      return { anchor, baseIdx, inOpen, isSoleCarrier };
+    })
+    .sort(
+      (a, b) =>
+        b.inOpen - a.inOpen ||
+        b.isSoleCarrier - a.isSoleCarrier ||
+        a.baseIdx - b.baseIdx,
+    )
+    .map((entry) => entry.anchor);
+}
+
+function normalizeFactSubjectKey(subject: string): string {
+  return collapseOneLine(subject).toLowerCase();
+}
+
+function episodeReferencesSubject(ep: EpisodeRecord, subject: string): boolean {
+  const sub = normalizeFactSubjectKey(subject);
+  if (!sub) return false;
+  if (ep.summary.toLowerCase().includes(sub) || ep.title.toLowerCase().includes(sub)) {
+    return true;
+  }
+  const colonIdx = sub.indexOf(":");
+  const baseEntity =
+    colonIdx > 0 && (sub.startsWith("/") || sub.startsWith("~"))
+      ? sub.slice(0, colonIdx)
+      : "";
+  for (const anchor of ep.anchors) {
+    const al = collapseOneLine(anchor).toLowerCase();
+    if (!al) continue;
+    if (al === sub || al.includes(sub)) return true;
+    if (baseEntity.length >= 5 && al === baseEntity) return true;
+  }
+  return false;
+}
+
+const TECHNICAL_HEX_RE = /\b0x[0-9a-f]{3,}\b/gi;
+const TECHNICAL_FLOAT_RE = /\b\d+\.\d{2,}\b/g;
+const WORKSPACE_PATH_RE = /\/(?:app|workspace|home|Users|tmp|opt|srv|var|etc)\/[\w./-]+/g;
+
+function extractTechnicalLiterals(text: string): string[] {
+  const literals = new Set<string>();
+  for (const m of text.matchAll(TECHNICAL_HEX_RE)) {
+    literals.add(m[0]);
+  }
+  for (const m of text.matchAll(TECHNICAL_FLOAT_RE)) {
+    literals.add(m[0]);
+  }
+  for (const m of text.matchAll(WORKSPACE_PATH_RE)) {
+    const cleaned = m[0].replace(/[.,;]+$/, "");
+    if (cleaned.length > 0) literals.add(cleaned);
+  }
+  return [...literals];
+}
+
+const REDERIVATION_TIER_SCORE: Record<ReDerivationTier, number> = {
+  high: 3,
+  medium: 2,
+  low: 1,
+};
+
+const EPISTEMIC_STATUS_SCORE: Record<WorkingFactEpistemicStatus, number> = {
+  verified: 5,
+  measured: 4,
+  derived: 3,
+  falsified: 2,
+  hypothesis: 1,
+};
+
+function factHasUniqueTokenNotInProse(fact: WorkingFactRecord, renderedProse: string): boolean {
+  const proseLower = renderedProse.toLowerCase();
+  const literals = extractTechnicalLiterals(fact.claim);
+  if (literals.length > 0) {
+    return literals.some((lit) =>
+      /^0x/i.test(lit) ? !proseLower.includes(lit.toLowerCase()) : !renderedProse.includes(lit),
+    );
+  }
+  const tokens = normalizedRuleTokens(fact.claim);
+  if (tokens.size === 0) return !proseLower.includes(collapseOneLine(fact.claim).toLowerCase());
+  for (const tok of tokens) {
+    if (!proseLower.includes(tok)) return true;
+  }
+  return false;
+}
+
+/**
+ * Unified tiered salience ranker for Track 3 Working Facts (design/16 §2, design/17):
+ *   - Tier 0: liveness (linked to >= 1 open episode or open episode references `subject` > closed-only; superseded lowest)
+ *   - Tier 1: open-episode centrality (count of open episodes referencing `subject` or linked via `activeForEpisodes` / `producedByEpisode`)
+ *   - Tier 2: sole-carrier uniqueness (distinctive tokens not already verbatim in `renderedProse`)
+ *   - Tier 3: `reDerivationTier` (`high` > `medium` > `low`), then ephemeral `value` (no `location`) > backed `value` > `pointer`
+ *   - Tier 4: `epistemicStatus` (`verified` > `measured` > `derived` > `falsified` > `hypothesis`) and `lastConfirmedTurn` recency
+ */
+export function rankWorkingFactsBySalience(
+  facts: readonly WorkingFactRecord[],
+  episodes: readonly EpisodeRecord[],
+  renderedProse?: string,
+): WorkingFactRecord[] {
+  if (facts.length <= 1) return [...facts];
+  const openEpisodes = episodes.filter((e) => e.status === "open");
+  const hasProse = typeof renderedProse === "string" && renderedProse.length > 0;
+
+  const scored = facts.map((fact, idx) => {
+    let openCentrality = 0;
+    for (const ep of openEpisodes) {
+      const linked =
+        (fact.activeForEpisodes?.includes(ep.id) ?? false) ||
+        fact.producedByEpisode === ep.id ||
+        episodeReferencesSubject(ep, fact.subject);
+      if (linked) openCentrality++;
+    }
+    const tier0 = fact.supersededBy ? -1 : openCentrality > 0 ? 1 : 0;
+    const tier1 = openCentrality;
+    const tier2 = hasProse && factHasUniqueTokenNotInProse(fact, renderedProse) ? 1 : 0;
+    const tier3ReDeriv = REDERIVATION_TIER_SCORE[fact.reDerivationTier ?? "medium"];
+    const tier3Kind =
+      fact.kind === "pointer"
+        ? 1
+        : fact.location && fact.location.trim().length > 0
+          ? 2
+          : 3;
+    const tier4Epistemic = EPISTEMIC_STATUS_SCORE[fact.epistemicStatus] ?? 1;
+    const tier4Recency = fact.lastConfirmedTurn;
+    return {
+      fact,
+      idx,
+      tier0,
+      tier1,
+      tier2,
+      tier3ReDeriv,
+      tier3Kind,
+      tier4Epistemic,
+      tier4Recency,
+    };
+  });
+
+  scored.sort(
+    (a, b) =>
+      b.tier0 - a.tier0 ||
+      b.tier1 - a.tier1 ||
+      b.tier2 - a.tier2 ||
+      b.tier3ReDeriv - a.tier3ReDeriv ||
+      b.tier3Kind - a.tier3Kind ||
+      b.tier4Epistemic - a.tier4Epistemic ||
+      b.tier4Recency - a.tier4Recency ||
+      a.idx - b.idx,
+  );
+  return scored.map((entry) => entry.fact);
+}
+
+// ---------------------------------------------------------------------------
 // Instinct lifecycle: consolidation, applicability, severity, capacity
 // ---------------------------------------------------------------------------
 
@@ -2113,6 +2533,8 @@ export function mergeAndEnforceInstinctCap(
     .map((s) => ({ ...s }));
 
   for (const prior of priorInstincts) {
+    // P0-4: reject corrupt instincts with empty trigger or reflex.
+    if (prior.trigger.trim().length === 0 || prior.reflex.trim().length === 0) continue;
     const decision = decisionMap.get(prior.id);
     if (!decision || decision.verdict === "still_valid") {
       if (decision) stats.supersession.stillValid++;
@@ -2131,6 +2553,7 @@ export function mergeAndEnforceInstinctCap(
         why: decision.refinedWhy ?? prior.why,
         narrowedCount: (prior.narrowedCount ?? 0) + 1,
       };
+      if (updated.trigger.trim().length === 0 || updated.reflex.trim().length === 0) continue;
       delete updated.appliesWhile;
       delete updated.recheckWhen;
       // When the rule text was rewritten without an explicit refined premise/re-check clause,
@@ -2176,6 +2599,7 @@ export function mergeAndEnforceInstinctCap(
   // (or on older evidence than what retired it) must not bring the obsolete rule back.
   const candidates: InstinctRecord[] = [];
   for (const candidate of newInstincts) {
+    if (candidate.trigger.trim().length === 0 || candidate.reflex.trim().length === 0) continue;
     if (isResurrectionOfSuperseded(candidate, superseded)) {
       stats.resurrectionBlocked++;
       continue;
@@ -2542,26 +2966,530 @@ export function resolveMaxExtraNotesTokens(
   return Math.min(1_080, Math.floor(cap * 0.18));
 }
 
+/** Default Track 3 Working Facts budget: `min(1800, floor(maxCheckpointTokens * 0.30))`. */
+export function resolveMaxWorkingFactsTokens(
+  maxCheckpointTokens: number,
+  configured?: number,
+): number {
+  if (typeof configured === "number" && Number.isFinite(configured) && configured > 0) {
+    return Math.floor(configured);
+  }
+  const cap = Number.isFinite(maxCheckpointTokens) ? maxCheckpointTokens : 6_000;
+  return Math.min(1_800, Math.floor(cap * DEFAULT_MAX_WORKING_FACTS_RATIO));
+}
+
+/**
+ * Sanitize a Track 3 Working Fact `subject` for unambiguous Markdown serialization:
+ * keeps `:` intact (so subjects like `/app/orig:.rodata` and `env:runtime` survive verbatim)
+ * and replaces any em-dash delimiter ` — ` inside `subject` with ` - ` so `subject — claim`
+ * always splits losslessly.
+ */
+export function sanitizeFactSubject(subject: string): string {
+  return collapseOneLine(subject)
+    .replace(/\s*—\s*/g, " - ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function sanitizePointerLocation(location: string): string {
+  return collapseOneLine(location)
+    .replace(/\s+->\s+/g, " / ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Format one Track 3 Working Fact line (used identically by serializer and token meter). */
+export function formatWorkingFactLine(fact: WorkingFactRecord): string {
+  const tag =
+    fact.kind === "pointer"
+      ? `[pointer/${fact.epistemicStatus}; seq ${fact.sourceSeq}]`
+      : `[${fact.epistemicStatus}; seq ${fact.sourceSeq}]`;
+  const subject = sanitizeFactSubject(fact.subject);
+  const claim = collapseOneLine(fact.claim);
+  const locPart =
+    fact.kind === "pointer"
+      ? ` -> ${sanitizePointerLocation(fact.location && fact.location.trim().length > 0 ? fact.location : `seq ${fact.sourceSeq}`)}`
+      : "";
+  const verifyPart = fact.verifyHandle
+    ? ` (verify: ${sanitizeInline(fact.verifyHandle)})`
+    : "";
+  return `- ${fact.id} ${tag} ${subject} — ${claim}${locPart}${verifyPart}`;
+}
+
+export function workingFactLineTokens(fact: WorkingFactRecord): number {
+  return estimateTextTokens(formatWorkingFactLine(fact));
+}
+
+function workingFactsSectionTokens(facts: readonly WorkingFactRecord[]): number {
+  if (facts.length === 0) return 0;
+  return estimateTextTokens(["## Working Facts", ...facts.map(formatWorkingFactLine)].join("\n"));
+}
+
+/**
+ * Graceful `value -> pointer` demotion (design/17): when a `value` Working Fact carries a durable
+ * `location`, project it as a concise experience pointer preserving directory knowledge and
+ * dereference address instead of evicting it outright.
+ */
+export function demoteWorkingFactToPointer(fact: WorkingFactRecord): WorkingFactRecord {
+  if (fact.kind !== "value" || !fact.location || fact.location.trim().length === 0) {
+    return { ...fact };
+  }
+  const gloss =
+    fact.claim.length > 80 ? trimAtBoundary(collapseOneLine(fact.claim), 80) : collapseOneLine(fact.claim);
+  return {
+    ...fact,
+    kind: "pointer",
+    claim: gloss,
+    location: sanitizePointerLocation(fact.location),
+  };
+}
+
+export interface MergeWorkingFactsResult {
+  active: WorkingFactRecord[];
+  archived: ArchivedWorkingFact[];
+  stats: {
+    retired: number;
+    superseded: number;
+    rematerialized: number;
+  };
+}
+
+function toArchivedWorkingFact(
+  fact: WorkingFactRecord,
+  state: "superseded" | "retired",
+  archivedAtTurn: number,
+  supersededBy?: string,
+): ArchivedWorkingFact {
+  return {
+    id: fact.id,
+    subject: fact.subject,
+    claim: fact.claim,
+    ...(fact.location ? { location: fact.location } : {}),
+    epistemicStatus: fact.epistemicStatus,
+    sourceSeq: fact.sourceSeq,
+    ...(fact.producedByEpisode ? { producedByEpisode: fact.producedByEpisode } : {}),
+    ...(fact.activeForEpisodes && fact.activeForEpisodes.length > 0
+      ? { activeForEpisodes: [...fact.activeForEpisodes] }
+      : {}),
+    state,
+    ...(supersededBy ? { supersededBy } : {}),
+    archivedAtTurn,
+  };
+}
+
+/**
+ * Graph-governed Track 3 Working Facts lifecycle merge (design/17):
+ *   1. Monotonic non-colliding `FACT-NN` ID allocation across active + archived facts.
+ *   2. Zero-LLM reopen re-materialization: retired facts whose consumer/producer reopened
+ *      re-enter `active` as `kind: "pointer"` (`location ?? "seq <sourceSeq>"`).
+ *   3. Subject-keyed dedup & supersession: identical updates refresh `lastConfirmedTurn`;
+ *      changed claims on the same canonical `subject` supersede the older fact into `archived`.
+ *   4. Producer/consumer decoupling: closing `producedByEpisode` keeps the fact active while
+ *      any episode in `activeForEpisodes` is open or any open episode references `subject`.
+ *   5. Auto-retirement: when all tracked episodes close and no open episode references `subject`,
+ *      move to `archived` with `state: "retired"`.
+ */
+export function mergeWorkingFacts(
+  priorActive: readonly WorkingFactRecord[],
+  priorArchived: readonly ArchivedWorkingFact[],
+  incoming: readonly WorkingFactRecord[],
+  episodes: readonly EpisodeRecord[],
+  currentTurn: number,
+): MergeWorkingFactsResult {
+  const stats = { retired: 0, superseded: 0, rematerialized: 0 };
+  const usedIds = new Set<string>();
+  let maxFactNum = 0;
+
+  const registerId = (id: string) => {
+    usedIds.add(id);
+    const m = /^FACT-(\d+)$/.exec(id);
+    if (m) maxFactNum = Math.max(maxFactNum, Number(m[1]));
+  };
+  const allocateFactId = (): string => {
+    for (;;) {
+      maxFactNum++;
+      const id = `FACT-${String(maxFactNum).padStart(2, "0")}`;
+      if (!usedIds.has(id)) {
+        usedIds.add(id);
+        return id;
+      }
+    }
+  };
+
+  const active: WorkingFactRecord[] = priorActive.map((f) => {
+    registerId(f.id);
+    return {
+      ...f,
+      ...(f.activeForEpisodes ? { activeForEpisodes: [...f.activeForEpisodes] } : {}),
+    };
+  });
+  const archived: ArchivedWorkingFact[] = [];
+  for (const a of priorArchived) {
+    registerId(a.id);
+    archived.push({
+      ...a,
+      ...(a.activeForEpisodes ? { activeForEpisodes: [...a.activeForEpisodes] } : {}),
+    });
+  }
+
+  const episodeStatusMap = new Map<string, EpisodeStatus>(
+    episodes.map((ep) => [ep.id, ep.status]),
+  );
+  const openEpisodes = episodes.filter((ep) => ep.status === "open");
+
+  // Step 1: Zero-LLM reopen re-materialization from retired archive.
+  const remainingArchived: ArchivedWorkingFact[] = [];
+  for (const arch of archived) {
+    const consumerOpen = (arch.activeForEpisodes ?? []).some(
+      (id) => episodeStatusMap.get(id) === "open",
+    );
+    const producerOpen =
+      arch.producedByEpisode !== undefined &&
+      episodeStatusMap.get(arch.producedByEpisode) === "open";
+    if (arch.state === "retired" && (consumerOpen || producerOpen)) {
+      const subKey = normalizeFactSubjectKey(arch.subject);
+      const alreadyActive = active.some(
+        (f) => normalizeFactSubjectKey(f.subject) === subKey,
+      );
+      if (!alreadyActive) {
+        active.push({
+          id: arch.id,
+          subject: sanitizeFactSubject(arch.subject),
+          kind: "pointer",
+          claim: collapseOneLine(arch.claim),
+          location:
+            arch.location && arch.location.trim().length > 0
+              ? sanitizePointerLocation(arch.location)
+              : `seq ${arch.sourceSeq}`,
+          epistemicStatus: arch.epistemicStatus,
+          sourceSeq: arch.sourceSeq,
+          ...(arch.producedByEpisode ? { producedByEpisode: arch.producedByEpisode } : {}),
+          ...(arch.activeForEpisodes && arch.activeForEpisodes.length > 0
+            ? { activeForEpisodes: [...arch.activeForEpisodes] }
+            : {}),
+          lastConfirmedTurn: currentTurn,
+        });
+        stats.rematerialized++;
+        continue;
+      }
+    }
+    remainingArchived.push(arch);
+  }
+  archived.length = 0;
+  archived.push(...remainingArchived);
+
+  // Step 2: Merge / supersede incoming facts by canonical subject.
+  for (const rawInc of incoming) {
+    const subject = sanitizeFactSubject(rawInc.subject);
+    const claim = collapseOneLine(rawInc.claim);
+    if (!subject || !claim) continue;
+    const subKey = normalizeFactSubjectKey(subject);
+    const location =
+      rawInc.location && rawInc.location.trim().length > 0
+        ? sanitizePointerLocation(rawInc.location)
+        : undefined;
+    const verifyHandle =
+      rawInc.verifyHandle && rawInc.verifyHandle.trim().length > 0
+        ? collapseOneLine(rawInc.verifyHandle)
+        : undefined;
+
+    const matchIdx = active.findIndex((f) => normalizeFactSubjectKey(f.subject) === subKey);
+    if (matchIdx >= 0) {
+      const prev = active[matchIdx]!;
+      const sameClaim =
+        collapseOneLine(prev.claim).toLowerCase() === claim.toLowerCase();
+      const sameKind = prev.kind === rawInc.kind;
+      const sameStatus = prev.epistemicStatus === rawInc.epistemicStatus;
+      const prevLoc = prev.location ? sanitizePointerLocation(prev.location).toLowerCase() : "";
+      const incLoc = location ? location.toLowerCase() : "";
+      const sameLocation = !incLoc || incLoc === prevLoc;
+
+      if (sameClaim && sameKind && sameStatus && sameLocation) {
+        const unionConsumers = [
+          ...new Set([
+            ...(prev.activeForEpisodes ?? []),
+            ...(rawInc.activeForEpisodes ?? []),
+          ]),
+        ];
+        active[matchIdx] = {
+          ...prev,
+          ...(location && !prev.location ? { location } : {}),
+          ...(verifyHandle && !prev.verifyHandle ? { verifyHandle } : {}),
+          ...(rawInc.reDerivationTier && !prev.reDerivationTier
+            ? { reDerivationTier: rawInc.reDerivationTier }
+            : {}),
+          ...(unionConsumers.length > 0 ? { activeForEpisodes: unionConsumers } : {}),
+          lastConfirmedTurn: Math.max(prev.lastConfirmedTurn, currentTurn),
+        };
+        continue;
+      }
+
+      // Subject-keyed supersession: allocate a fresh monotonic ID and archive the older record.
+      const newId = allocateFactId();
+      archived.unshift(toArchivedWorkingFact(prev, "superseded", currentTurn, newId));
+      stats.superseded++;
+      const nextConsumers =
+        rawInc.activeForEpisodes && rawInc.activeForEpisodes.length > 0
+          ? [...new Set(rawInc.activeForEpisodes)]
+          : prev.activeForEpisodes && prev.activeForEpisodes.length > 0
+            ? [...prev.activeForEpisodes]
+            : undefined;
+      active[matchIdx] = {
+        id: newId,
+        subject,
+        kind: rawInc.kind,
+        claim,
+        ...(location !== undefined ? { location } : {}),
+        epistemicStatus: rawInc.epistemicStatus,
+        ...(verifyHandle !== undefined ? { verifyHandle } : {}),
+        sourceSeq: rawInc.sourceSeq,
+        ...(rawInc.producedByEpisode
+          ? { producedByEpisode: rawInc.producedByEpisode }
+          : prev.producedByEpisode
+            ? { producedByEpisode: prev.producedByEpisode }
+            : {}),
+        ...(nextConsumers ? { activeForEpisodes: nextConsumers } : {}),
+        ...(rawInc.reDerivationTier ? { reDerivationTier: rawInc.reDerivationTier } : {}),
+        lastConfirmedTurn: currentTurn,
+      };
+      continue;
+    }
+
+    const assignedId =
+      rawInc.id !== "FACT-00" && /^FACT-\d+$/.test(rawInc.id) && !usedIds.has(rawInc.id)
+        ? (registerId(rawInc.id), rawInc.id)
+        : allocateFactId();
+    active.push({
+      id: assignedId,
+      subject,
+      kind: rawInc.kind,
+      claim,
+      ...(location !== undefined ? { location } : {}),
+      epistemicStatus: rawInc.epistemicStatus,
+      ...(verifyHandle !== undefined ? { verifyHandle } : {}),
+      sourceSeq: rawInc.sourceSeq,
+      ...(rawInc.producedByEpisode ? { producedByEpisode: rawInc.producedByEpisode } : {}),
+      ...(rawInc.activeForEpisodes && rawInc.activeForEpisodes.length > 0
+        ? { activeForEpisodes: [...new Set(rawInc.activeForEpisodes)] }
+        : {}),
+      ...(rawInc.reDerivationTier ? { reDerivationTier: rawInc.reDerivationTier } : {}),
+      lastConfirmedTurn: currentTurn > 0 ? currentTurn : rawInc.lastConfirmedTurn,
+    });
+  }
+
+  // Step 3: Producer/consumer decoupling & auto-retirement on consumer closure.
+  const survivingActive: WorkingFactRecord[] = [];
+  for (const fact of active) {
+    const consumerIds = (fact.activeForEpisodes ?? []).filter((id) => id.trim().length > 0);
+    const trackedIds =
+      consumerIds.length > 0
+        ? consumerIds
+        : fact.producedByEpisode && fact.producedByEpisode.trim().length > 0
+          ? [fact.producedByEpisode]
+          : [];
+    const allTrackedClosed =
+      trackedIds.length > 0 &&
+      trackedIds.every((id) => episodeStatusMap.get(id) === "closed");
+    const producerOpen =
+      fact.producedByEpisode !== undefined &&
+      episodeStatusMap.get(fact.producedByEpisode) === "open";
+    const anyOpenRefsSubject = openEpisodes.some((ep) =>
+      episodeReferencesSubject(ep, fact.subject),
+    );
+    if (allTrackedClosed && !producerOpen && !anyOpenRefsSubject) {
+      archived.unshift(toArchivedWorkingFact(fact, "retired", currentTurn));
+      stats.retired++;
+    } else {
+      survivingActive.push(fact);
+    }
+  }
+
+  return {
+    active: survivingActive,
+    archived: archived.slice(0, MAX_ARCHIVED_WORKING_FACTS),
+    stats,
+  };
+}
+
+export interface WorkingFactLintDrop {
+  id: string;
+  reason: string;
+  missingLiterals: string[];
+}
+
+export interface WorkingFactProvenanceLintResult {
+  kept: WorkingFactRecord[];
+  dropped: WorkingFactLintDrop[];
+}
+
+function stepCardFullTextForProvenance(card: StepCard): string {
+  const parts: string[] = [];
+  for (const u of card.userExcerpts) {
+    if (u.fullText) parts.push(u.fullText);
+    else if (u.preview) parts.push(u.preview);
+  }
+  if (card.assistantText) parts.push(card.assistantText);
+  for (const tc of card.toolCalls) {
+    if (tc.name) parts.push(tc.name);
+    if (tc.rawArguments) parts.push(tc.rawArguments);
+    else if (tc.argsPreview) parts.push(tc.argsPreview);
+  }
+  for (const ptc of card.ptcDispatches) {
+    if (ptc.name) parts.push(ptc.name);
+    if (ptc.rawArguments) parts.push(ptc.rawArguments);
+    else if (ptc.argsPreview) parts.push(ptc.argsPreview);
+    if (ptc.fullOutput) parts.push(ptc.fullOutput);
+    else if (ptc.outputPreview) parts.push(ptc.outputPreview);
+  }
+  for (const out of card.toolOutputs) {
+    if (out.fullText) parts.push(out.fullText);
+    else if (out.preview) parts.push(out.preview);
+  }
+  return parts.join("\n");
+}
+
+/**
+ * Deterministic extraction-only provenance lint for Track 3 Working Facts (design/17):
+ * For every non-inherited fact whose cited `sourceSeq` maps to a StepCard in the span,
+ * every distinctive hex literal (`0x[0-9a-f]{3,}`), multi-digit float (`\d+\.\d{2,}`), and
+ * absolute workspace path in `claim` + `location` MUST appear verbatim in that card's full text.
+ * Facts with missing literals are dropped and reported; inherited facts and out-of-span facts
+ * are never mutated or dropped.
+ */
+function literalAppearsInEvidence(lit: string, raw: string, lower: string): boolean {
+  if (/^0x/i.test(lit)) {
+    const lowLit = lit.toLowerCase();
+    if (lower.includes(lowLit)) return true;
+    // objdump / readelf often prints addresses without `0x` prefix or zero-padded (e.g. `16c4:`, `00000000000016c4`).
+    const bare = lowLit.slice(2).replace(/^0+(?=[0-9a-f])/, "");
+    if (bare.length >= 3) {
+      const hexRe = new RegExp(`(?:^|[^0-9a-f])0*${bare}(?:[^0-9a-f]|$)`, "i");
+      if (hexRe.test(lower)) return true;
+    }
+    return false;
+  }
+  if (raw.includes(lit)) return true;
+  // Trailing-zero equivalence for decimals (e.g. `1.500` evidenced as `1.5` or `45.00` as `45`).
+  if (/^\d+\.\d+$/.test(lit)) {
+    const trimmed = lit.replace(/0+$/, "").replace(/\.$/, "");
+    if (trimmed.length > 0 && trimmed !== lit) {
+      const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const numRe = new RegExp(`(?<![0-9.])${escaped}(?![0-9.])`);
+      if (numRe.test(raw)) return true;
+    }
+  }
+  return false;
+}
+
+export function lintWorkingFactsProvenance(
+  facts: readonly WorkingFactRecord[],
+  cardsBySeq: ReadonlyMap<number, StepCard> | ((seq: number) => StepCard | undefined),
+  inheritedIds: ReadonlySet<string> = new Set(),
+  allSpanCards?: readonly StepCard[],
+): WorkingFactProvenanceLintResult {
+  const lookupCard = (seq: number): StepCard | undefined => {
+    if (typeof cardsBySeq === "function") return cardsBySeq(seq);
+    const direct = cardsBySeq.get(seq);
+    if (direct) return direct;
+    for (const card of cardsBySeq.values()) {
+      if (seq >= card.seqRange.start && seq <= card.seqRange.end) return card;
+    }
+    return undefined;
+  };
+
+  const kept: WorkingFactRecord[] = [];
+  const dropped: WorkingFactLintDrop[] = [];
+  const cardTextCache = new Map<string, { raw: string; lower: string }>();
+  let spanCombinedCache: { raw: string; lower: string } | undefined;
+  const getSpanCombined = (): { raw: string; lower: string } | undefined => {
+    if (!allSpanCards || allSpanCards.length === 0) return undefined;
+    if (!spanCombinedCache) {
+      const raw = allSpanCards.map((c) => stepCardFullTextForProvenance(c)).join("\n");
+      spanCombinedCache = { raw, lower: raw.toLowerCase() };
+    }
+    return spanCombinedCache;
+  };
+
+  for (const fact of facts) {
+    if (inheritedIds.has(fact.id)) {
+      kept.push(fact);
+      continue;
+    }
+    const card = lookupCard(fact.sourceSeq);
+    if (!card) {
+      kept.push(fact);
+      continue;
+    }
+    let cached = cardTextCache.get(card.cardId);
+    if (!cached) {
+      const raw = stepCardFullTextForProvenance(card);
+      cached = { raw, lower: raw.toLowerCase() };
+      cardTextCache.set(card.cardId, cached);
+    }
+    const payload = fact.location ? `${fact.claim} ${fact.location}` : fact.claim;
+    const extracted = extractTechnicalLiterals(payload);
+    let missingLiterals = extracted.filter(
+      (lit) => !literalAppearsInEvidence(lit, cached!.raw, cached!.lower),
+    );
+    // Allow legitimate multi-card consolidated Working Facts when every literal is verbatim
+    // evidenced somewhere in the compacted span; still drop any literal absent from the span.
+    if (missingLiterals.length > 0 && allSpanCards && allSpanCards.length > 0) {
+      const spanText = getSpanCombined();
+      if (spanText) {
+        missingLiterals = missingLiterals.filter(
+          (lit) => !literalAppearsInEvidence(lit, spanText.raw, spanText.lower),
+        );
+      }
+    }
+    if (missingLiterals.length > 0) {
+      dropped.push({
+        id: fact.id,
+        reason: "missing_source_literals",
+        missingLiterals,
+      });
+    } else {
+      kept.push(fact);
+    }
+  }
+
+  return { kept, dropped };
+}
+
+/** Sanitize `:` inside an extra-note topic so `topic: content` parses unambiguously (design/16 P1-2). */
+export function sanitizeNoteTopic(topic: string): string {
+  return sanitizeInline(topic).replace(/:/g, "-").trim();
+}
+
 function normalizeNoteKey(text: string): string {
   return text.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
-function notesDescribeSameFact(a: Pick<ExtraNoteRecord, "topic" | "content">, b: Pick<ExtraNoteRecord, "topic" | "content">): boolean {
+function notesDescribeSameFact(
+  a: Pick<ExtraNoteRecord, "topic" | "content">,
+  b: Pick<ExtraNoteRecord, "topic" | "content">,
+): boolean {
   const topicA = normalizeNoteKey(a.topic);
   const topicB = normalizeNoteKey(b.topic);
   const contentA = normalizeNoteKey(a.content);
   const contentB = normalizeNoteKey(b.content);
   if (topicA.length > 0 && topicA === topicB) return true;
   if (contentA.length > 0 && contentA === contentB) return true;
+  // P1-2: require high normalized topic similarity (>= 0.85) so sibling tables never collide.
   const topicSim = triggerSimilarity(topicA, topicB);
-  const contentSim = triggerSimilarity(contentA, contentB);
-  if (topicSim >= 0.72) return true;
-  return topicSim >= 0.45 && contentSim >= 0.45;
+  return topicSim >= 0.85;
+}
+
+function noteSalienceScore(note: ExtraNoteRecord): number {
+  let score = 0;
+  if (note.anchorSeq !== undefined) score += 2;
+  const literals = extractTechnicalLiterals(note.content);
+  if (literals.length > 0) score += 2;
+  return score;
 }
 
 function noteLineTokens(note: Pick<ExtraNoteRecord, "id" | "topic" | "content" | "anchorSeq">): number {
   const seq = note.anchorSeq !== undefined ? ` [seq ${note.anchorSeq}]` : "";
-  return estimateTextTokens(`- ${note.id}${seq} ${note.topic}: ${note.content}`);
+  return estimateTextTokens(`- ${note.id}${seq} ${sanitizeNoteTopic(note.topic)}: ${note.content}`);
 }
 
 function allocateNoteId(used: ReadonlySet<string>): string {
@@ -2573,17 +3501,32 @@ function allocateNoteId(used: ReadonlySet<string>): string {
   }
 }
 
+export interface MergeExtraNotesOptions {
+  /** IDs of prior notes explicitly re-confirmed this compaction (refreshes `lastConfirmedTurn`). */
+  confirmedIds?: ReadonlySet<string> | undefined;
+}
+
 /**
- * Carry surviving notes forward, fold in newer notes that restate the same topic, assign
- * non-colliding `NOTE-NN` ids, and drop the oldest notes until the token cap holds.
+ * Carry surviving notes forward, fold in newer notes that restate the same topic (preserving
+ * distinct key literals instead of destructively overwriting), refresh confirmation turns,
+ * assign non-colliding `NOTE-NN` ids, and evict oldest / lowest-salience notes first (never
+ * largest-first) until the token cap holds.
  */
 export function mergeExtraNotes(
   priorSurviving: readonly ExtraNoteRecord[],
   incoming: readonly ExtraNoteRecord[],
   maxTokens: number,
   currentTurn: number,
+  options?: MergeExtraNotesOptions,
 ): ExtraNoteRecord[] {
-  const notes: ExtraNoteRecord[] = priorSurviving.map((n) => ({ ...n }));
+  const confirmedIds = options?.confirmedIds;
+  const notes: ExtraNoteRecord[] = priorSurviving.map((n) => ({
+    ...n,
+    lastConfirmedTurn:
+      confirmedIds?.has(n.id) && currentTurn > n.lastConfirmedTurn
+        ? currentTurn
+        : n.lastConfirmedTurn,
+  }));
   const used = new Set(notes.map((n) => n.id));
   for (const inc of incoming) {
     const topic = inc.topic.trim();
@@ -2592,14 +3535,37 @@ export function mergeExtraNotes(
     const idx = notes.findIndex((n) => notesDescribeSameFact(n, { topic, content }));
     if (idx >= 0) {
       const prev = notes[idx]!;
-      const preferIncomingContent = content.length >= prev.content.length;
+      const prevLower = normalizeNoteKey(prev.content);
+      const incLower = normalizeNoteKey(content);
+      const prevLits = extractTechnicalLiterals(prev.content);
+      const incLits = extractTechnicalLiterals(content);
+      const missingFromInc = prevLits.filter((l) => !incLower.includes(l.toLowerCase()));
+      const missingFromPrev = incLits.filter((l) => !prevLower.includes(l.toLowerCase()));
+
+      let mergedContent: string;
+      if (incLower.includes(prevLower)) {
+        mergedContent = content;
+      } else if (prevLower.includes(incLower)) {
+        mergedContent = prev.content;
+      } else if (missingFromInc.length === 0 && content.length >= prev.content.length) {
+        mergedContent = content;
+      } else if (missingFromPrev.length === 0 && prev.content.length >= content.length) {
+        mergedContent = prev.content;
+      } else {
+        // Both sides carry distinct literals/details: concatenate cleanly up to cap instead of dropping.
+        mergedContent = trimAtBoundary(`${prev.content}; ${content}`, 600);
+      }
       const preferIncomingTopic = topic.length >= prev.topic.length;
       notes[idx] = {
         ...prev,
         topic: preferIncomingTopic ? topic : prev.topic,
-        content: preferIncomingContent ? content : prev.content,
-        ...(inc.anchorSeq !== undefined ? { anchorSeq: inc.anchorSeq } : prev.anchorSeq !== undefined ? { anchorSeq: prev.anchorSeq } : {}),
-        lastConfirmedTurn: currentTurn,
+        content: mergedContent,
+        ...(inc.anchorSeq !== undefined
+          ? { anchorSeq: inc.anchorSeq }
+          : prev.anchorSeq !== undefined
+            ? { anchorSeq: prev.anchorSeq }
+            : {}),
+        lastConfirmedTurn: Math.max(prev.lastConfirmedTurn, currentTurn),
       };
       continue;
     }
@@ -2615,13 +3581,19 @@ export function mergeExtraNotes(
   }
   const cap = Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : 0;
   while (notes.length > 0 && notes.reduce((sum, n) => sum + noteLineTokens(n), 0) > cap) {
+    // P1-2: evict oldest / lowest-salience first — NEVER largest-first.
     let drop = 0;
     for (let i = 1; i < notes.length; i++) {
       const a = notes[i]!;
       const b = notes[drop]!;
+      const aSal = noteSalienceScore(a);
+      const bSal = noteSalienceScore(b);
       if (
         a.lastConfirmedTurn < b.lastConfirmedTurn ||
-        (a.lastConfirmedTurn === b.lastConfirmedTurn && noteLineTokens(a) > noteLineTokens(b))
+        (a.lastConfirmedTurn === b.lastConfirmedTurn && aSal < bSal) ||
+        (a.lastConfirmedTurn === b.lastConfirmedTurn &&
+          aSal === bSal &&
+          noteLineTokens(a) < noteLineTokens(b))
       ) {
         drop = i;
       }
@@ -2717,6 +3689,27 @@ export function buildSlimManifest(manifest: CheckpointManifest): SlimCheckpointM
       lastConfirmedTurn: note.lastConfirmedTurn,
     }));
   }
+  if (manifest.workingFacts && manifest.workingFacts.length > 0) {
+    out.workingFacts = manifest.workingFacts.map((fact) => ({
+      id: fact.id,
+      subject: fact.subject,
+      kind: fact.kind,
+      ...(fact.location ? { location: fact.location } : {}),
+      epistemicStatus: fact.epistemicStatus,
+      ...(fact.verifyHandle ? { verifyHandle: fact.verifyHandle } : {}),
+      sourceSeq: fact.sourceSeq,
+      ...(fact.producedByEpisode ? { producedByEpisode: fact.producedByEpisode } : {}),
+      ...(fact.activeForEpisodes && fact.activeForEpisodes.length > 0
+        ? { activeForEpisodes: [...fact.activeForEpisodes] }
+        : {}),
+      ...(fact.supersededBy ? { supersededBy: fact.supersededBy } : {}),
+      ...(fact.reDerivationTier ? { reDerivationTier: fact.reDerivationTier } : {}),
+      lastConfirmedTurn: fact.lastConfirmedTurn,
+    }));
+  }
+  if (manifest.archivedWorkingFacts && manifest.archivedWorkingFacts.length > 0) {
+    out.archivedWorkingFacts = manifest.archivedWorkingFacts.slice(0, MAX_ARCHIVED_WORKING_FACTS);
+  }
   return out;
 }
 
@@ -2769,6 +3762,12 @@ export interface SerializeCheckpointOptions {
   extraNotes?: boolean | undefined;
   /** Token cap applied to extra notes before the checkpoint-wide ladder. */
   maxExtraNotesTokens?: number | undefined;
+  /** Opt-in Track 3 `## Working Facts` semantic memory layer (design/17). Default false. */
+  workingFacts?: boolean | undefined;
+  /** Token ceiling for Track 3 `## Working Facts`. Default `min(1800, floor(maxCheckpointTokens * 0.30))`. */
+  maxWorkingFactsTokens?: number | undefined;
+  /** Optional telemetry sink invoked when `workingFacts` is enabled to report trim counts. */
+  onWorkingFactsTrim?: ((stats: { demotedToPointer: number; trimmed: number }) => void) | undefined;
 }
 
 export function serializeCheckpoint(
@@ -2948,11 +3947,17 @@ export function serializeCheckpoint(
     if (extraLines.length > 0) {
       lines.push(...extraLines);
     }
+    if (options?.workingFacts === true && m.workingFacts && m.workingFacts.length > 0) {
+      lines.push("", "## Working Facts");
+      for (const fact of m.workingFacts) {
+        lines.push(formatWorkingFactLine(fact));
+      }
+    }
     if (options?.extraNotes === true && m.extraNotes && m.extraNotes.length > 0) {
       lines.push("", "## Extra Notes");
       for (const note of m.extraNotes) {
         const seq = note.anchorSeq !== undefined ? ` [seq ${note.anchorSeq}]` : "";
-        const topic = sanitizeInline(note.topic);
+        const topic = sanitizeNoteTopic(note.topic);
         const content = sanitizeInline(note.content);
         lines.push(`- ${note.id}${seq} ${topic}: ${content}`);
       }
@@ -3116,7 +4121,7 @@ export function serializeCheckpoint(
           extraNotes: mergeExtraNotes(
             manifest.extraNotes.map((note) => ({
               ...note,
-              topic: shortenDigestTokens(collapseOneLine(note.topic)),
+              topic: sanitizeNoteTopic(shortenDigestTokens(collapseOneLine(note.topic))),
               content: shortenDigestTokens(collapseOneLine(note.content)),
             })),
             [],
@@ -3125,10 +4130,58 @@ export function serializeCheckpoint(
           ),
         }
       : {}),
+    ...(options?.workingFacts === true && manifest.workingFacts && manifest.workingFacts.length > 0
+      ? {
+          workingFacts: manifest.workingFacts
+            .map((fact): WorkingFactRecord => {
+              const subject = sanitizeFactSubject(canon(shortenDigestTokens(fact.subject)));
+              const claim = canon(shortenDigestTokens(collapseOneLine(fact.claim)));
+              const location =
+                fact.location !== undefined && fact.location.trim().length > 0
+                  ? canon(shortenDigestTokens(sanitizePointerLocation(fact.location)))
+                  : undefined;
+              const verifyHandle =
+                fact.verifyHandle !== undefined && fact.verifyHandle.trim().length > 0
+                  ? canon(shortenDigestTokens(collapseOneLine(fact.verifyHandle)))
+                  : undefined;
+              const normalized: WorkingFactRecord = {
+                id: fact.id,
+                subject,
+                kind: fact.kind,
+                claim,
+                epistemicStatus: fact.epistemicStatus,
+                sourceSeq: fact.sourceSeq,
+                lastConfirmedTurn: fact.lastConfirmedTurn,
+              };
+              if (location !== undefined) normalized.location = location;
+              if (verifyHandle !== undefined) normalized.verifyHandle = verifyHandle;
+              if (fact.producedByEpisode) normalized.producedByEpisode = fact.producedByEpisode;
+              if (fact.activeForEpisodes && fact.activeForEpisodes.length > 0) {
+                normalized.activeForEpisodes = [...fact.activeForEpisodes];
+              }
+              if (fact.supersededBy) normalized.supersededBy = fact.supersededBy;
+              if (fact.reDerivationTier) normalized.reDerivationTier = fact.reDerivationTier;
+              return normalized;
+            })
+            .filter((fact) => fact.subject.length > 0 && fact.claim.length > 0),
+        }
+      : {}),
+    ...(options?.workingFacts === true &&
+    manifest.archivedWorkingFacts &&
+    manifest.archivedWorkingFacts.length > 0
+      ? {
+          archivedWorkingFacts: manifest.archivedWorkingFacts.slice(0, MAX_ARCHIVED_WORKING_FACTS),
+        }
+      : {}),
   };
   if (working.extraNotes && working.extraNotes.length === 0) {
     const { extraNotes: _dropped, ...rest } = working;
     void _dropped;
+    working = rest;
+  }
+  if (working.workingFacts && working.workingFacts.length === 0) {
+    const { workingFacts: _droppedWf, ...rest } = working;
+    void _droppedWf;
     working = rest;
   }
 
@@ -3453,26 +4506,119 @@ export function serializeCheckpoint(
     });
   }
 
-  for (const row of resolveTrimHierarchy(sectionFlags)) {
+  const workingFactsEnabled = options?.workingFacts === true;
+  const maxWorkingFactsTokens = resolveMaxWorkingFactsTokens(
+    maxCheckpointTokens,
+    options?.maxWorkingFactsTokens,
+  );
+  let wfDemotedToPointer = 0;
+  let wfTrimmed = 0;
+
+  const nonFactProseForSalience = (): string =>
+    [
+      ...working.episodes.map((e) => `${e.title} ${e.summary} ${e.anchors.join(" ")}`),
+      ...working.instincts.map((i) => `${i.trigger} ${i.reflex} ${i.why}`),
+    ].join("\n");
+
+  if (workingFactsEnabled) {
+    // yieldRank 25: demote file-backed `value` Working Facts to `pointer` before boilerplate
+    // compresses or any sole-carrier fact is evicted.
+    stepsById.set("working-facts-demote-to-pointer", () => {
+      const currentFacts = working.workingFacts ?? [];
+      if (currentFacts.length === 0) return;
+      const ranked = rankWorkingFactsBySalience(
+        currentFacts,
+        working.episodes,
+        nonFactProseForSalience(),
+      );
+      // Demote lowest-salience backed `value` facts first, preserving high-salience values
+      // inline if partial demotion already relieves pressure.
+      const demoteOrder = [...ranked]
+        .reverse()
+        .filter((f) => f.kind === "value" && f.location && f.location.trim().length > 0)
+        .map((f) => f.id);
+      if (demoteOrder.length === 0) return;
+
+      let facts = currentFacts.map((f) => ({ ...f }));
+      for (const targetId of demoteOrder) {
+        const overCheckpoint = tokenCount > maxCheckpointTokens;
+        const overWfCap = workingFactsSectionTokens(facts) > maxWorkingFactsTokens;
+        if (!overCheckpoint && !overWfCap) break;
+        const idx = facts.findIndex((f) => f.id === targetId);
+        if (idx < 0) continue;
+        const demoted = demoteWorkingFactToPointer(facts[idx]!);
+        if (demoted.kind === "pointer" && facts[idx]!.kind === "value") {
+          facts[idx] = demoted;
+          wfDemotedToPointer++;
+          working = { ...working, workingFacts: facts };
+          built = renderWithBreakdown(working);
+          tokenCount = built.breakdown.total;
+        }
+      }
+    });
+
+    // yieldRank 35: strictly AFTER `boilerplate-compress` (30) and BEFORE `open-narrative-tighten` (40),
+    // evict lowest-salience Working Facts until under both `maxWorkingFactsTokens` and `maxCheckpointTokens`.
+    stepsById.set("working-facts-trim-low-salience", () => {
+      let facts = working.workingFacts ? [...working.workingFacts] : [];
+      while (
+        facts.length > 0 &&
+        (tokenCount > maxCheckpointTokens ||
+          workingFactsSectionTokens(facts) > maxWorkingFactsTokens)
+      ) {
+        const ranked = rankWorkingFactsBySalience(
+          facts,
+          working.episodes,
+          nonFactProseForSalience(),
+        );
+        const dropId = ranked[ranked.length - 1]!.id;
+        facts = facts.filter((f) => f.id !== dropId);
+        wfTrimmed++;
+        if (facts.length > 0) {
+          working = { ...working, workingFacts: facts };
+        } else {
+          const { workingFacts: _droppedWf, ...rest } = working;
+          void _droppedWf;
+          working = rest;
+        }
+        built = renderWithBreakdown(working);
+        tokenCount = built.breakdown.total;
+      }
+    });
+  }
+
+  for (const row of resolveTrimHierarchy(
+    sectionFlags,
+    workingFactsEnabled ? { workingFacts: true } : undefined,
+  )) {
     const step = stepsById.get(row.id);
     if (!step) continue;
     const overCap = tokenCount > maxCheckpointTokens;
     const overCeiling =
       enforceCeilings &&
       (built.spend?.overCeiling ?? []).some((id) => row.spends.includes(id));
-    if (!overCap && !overCeiling) {
+    const needsWfTrim =
+      workingFactsEnabled &&
+      (working.workingFacts?.length ?? 0) > 0 &&
+      workingFactsSectionTokens(working.workingFacts!) > maxWorkingFactsTokens;
+    const overWfRow =
+      needsWfTrim &&
+      (row.id === "working-facts-demote-to-pointer" ||
+        row.id === "working-facts-trim-low-salience");
+    if (!overCap && !overCeiling && !overWfRow) {
       // Legacy semantics: the ladder stops at the first row that is not needed. Ceiling
-      // enforcement (opt-in) instead keeps scanning for a row that trips its own ceiling.
-      if (!enforceCeilings) break;
+      // enforcement (opt-in) and Track 3 per-section cap enforcement keep scanning for rows
+      // that trip their own ceiling.
+      if (!enforceCeilings && !needsWfTrim) break;
       continue;
     }
     step();
     built = renderWithBreakdown(working);
     tokenCount = built.breakdown.total;
-    // Extra notes yield after closed-episode tighten and before open episodes, pins, and
-    // instinct cores. The resident TRIM_HIERARCHY is untouched when the flag is off.
+    // P1-2: Extra notes yield AFTER boilerplate-compress (30) and BEFORE open episodes (40),
+    // pins (50), and instinct cores, evicting oldest / lowest-salience first (never largest-first).
     if (
-      row.id === "closed-narrative-tighten" &&
+      row.id === "boilerplate-compress" &&
       options?.extraNotes === true &&
       tokenCount > maxCheckpointTokens &&
       (working.extraNotes?.length ?? 0) > 0
@@ -3483,11 +4629,14 @@ export function serializeCheckpoint(
         for (let i = 1; i < notes.length; i++) {
           const a = notes[i]!;
           const b = notes[drop]!;
+          const aSal = noteSalienceScore(a);
+          const bSal = noteSalienceScore(b);
           const aTok = estimateTextTokens(a.content);
           const bTok = estimateTextTokens(b.content);
           if (
             a.lastConfirmedTurn < b.lastConfirmedTurn ||
-            (a.lastConfirmedTurn === b.lastConfirmedTurn && aTok >= bTok)
+            (a.lastConfirmedTurn === b.lastConfirmedTurn && aSal < bSal) ||
+            (a.lastConfirmedTurn === b.lastConfirmedTurn && aSal === bSal && aTok < bTok)
           ) {
             drop = i;
           }
@@ -3503,6 +4652,13 @@ export function serializeCheckpoint(
         tokenCount = built.breakdown.total;
       }
     }
+  }
+
+  if (workingFactsEnabled && options?.onWorkingFactsTrim) {
+    options.onWorkingFactsTrim({
+      demotedToPointer: wfDemotedToPointer,
+      trimmed: wfTrimmed,
+    });
   }
 
   return {

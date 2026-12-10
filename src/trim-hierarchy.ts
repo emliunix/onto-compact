@@ -29,11 +29,20 @@ export type TrimRowId =
   | "trim-open-loops"
   | "trim-env-facts"
   | "trim-intent"
+  | "working-facts-demote-to-pointer"
   | "boilerplate-compress"
+  | "working-facts-trim-low-salience"
   | "open-narrative-tighten"
   | "pin-width-cap"
   | "boilerplate-eliminate"
   | "hard-clamp";
+
+export type TrimFeatureFlag = "workingFacts";
+
+export interface ResolveTrimHierarchyOptions {
+  /** Opt-in Track 3 Working Facts trim rows (yieldRank 25 and 35). Default false. */
+  workingFacts?: boolean | undefined;
+}
 
 export interface TrimRowDescriptor {
   id: TrimRowId;
@@ -43,6 +52,8 @@ export interface TrimRowDescriptor {
   yieldRank: number;
   /** The experimental lane this row trims; absent for resident rows. */
   category?: ExperimentalCategoryId;
+  /** Optional non-category feature flag gating this row; absent for resident/category rows. */
+  featureFlag?: TrimFeatureFlag;
   /** Current-law rationale, kept beside the row so the order is never re-derived by reading code. */
   rule: string;
 }
@@ -96,10 +107,24 @@ export const TRIM_HIERARCHY: readonly TrimRowDescriptor[] = [
     rule: "Density-inferred lane: stronger prior than the provisional lanes, still unvalidated, so it yields before ablation-backed rows.",
   },
   {
+    id: "working-facts-demote-to-pointer",
+    spends: [],
+    yieldRank: 25,
+    featureFlag: "workingFacts",
+    rule: "Track 3 (design/17): file-backed Working Facts demote from inline value to experience pointer before instinct boilerplate compresses or any fact is evicted.",
+  },
+  {
     id: "boilerplate-compress",
     spends: ["verdicts-boilerplate"],
     yieldRank: 30,
     rule: "Instinct lifecycle boilerplate compresses before any core reflex is touched.",
+  },
+  {
+    id: "working-facts-trim-low-salience",
+    spends: [],
+    yieldRank: 35,
+    featureFlag: "workingFacts",
+    rule: "Track 3 (design/17): lowest-salience Working Facts trim strictly after instinct boilerplate compression (30) and before open-episode narrative tightening (40).",
   },
   {
     id: "open-narrative-tighten",
@@ -138,27 +163,40 @@ export const TRIM_HIERARCHY: readonly TrimRowDescriptor[] = [
   },
 ] as const;
 
+function isTrimRowEnabled(
+  row: TrimRowDescriptor,
+  flags: CategorySectionFlags | undefined,
+  options: ResolveTrimHierarchyOptions | undefined,
+): boolean {
+  if (row.featureFlag === "workingFacts") {
+    return options?.workingFacts === true;
+  }
+  return row.category === undefined || isCategorySectionEnabled(flags, row.category);
+}
+
 /**
- * The live rows in yield order. With every lane flag off this is exactly the pre-scaffolding
- * ladder: closed narrative, boilerplate compression, open narrative, pin width, boilerplate
- * elimination, hard clamp.
+ * The live rows in yield order. With every lane flag and feature flag off this is exactly the
+ * pre-scaffolding ladder: closed narrative, boilerplate compression, open narrative, pin width,
+ * boilerplate elimination, hard clamp.
  */
 export function resolveTrimHierarchy(
   flags?: CategorySectionFlags | undefined,
+  options?: ResolveTrimHierarchyOptions | undefined,
 ): TrimRowDescriptor[] {
-  return TRIM_HIERARCHY.filter(
-    (row) => row.category === undefined || isCategorySectionEnabled(flags, row.category),
-  ).sort((a, b) => a.yieldRank - b.yieldRank);
+  return TRIM_HIERARCHY.filter((row) => isTrimRowEnabled(row, flags, options)).sort(
+    (a, b) => a.yieldRank - b.yieldRank,
+  );
 }
 
 /** Every row with its liveness, for inspection and for the slot tests. */
 export function trimHierarchySlots(
   flags?: CategorySectionFlags | undefined,
+  options?: ResolveTrimHierarchyOptions | undefined,
 ): Array<{ row: TrimRowDescriptor; enabled: boolean }> {
   return [...TRIM_HIERARCHY]
     .sort((a, b) => a.yieldRank - b.yieldRank)
     .map((row) => ({
       row,
-      enabled: row.category === undefined || isCategorySectionEnabled(flags, row.category),
+      enabled: isTrimRowEnabled(row, flags, options),
     }));
 }

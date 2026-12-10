@@ -1,0 +1,17 @@
+schema_version: 1
+kind: document-contract
+document:
+  path: design/17-working-facts-and-experience-pointers.md
+  kind: design
+  depends_on:
+    - constitution.md
+    - design/00-design-file-guide.md
+    - design/01-onto-compact.md
+    - design/03-checkpoint-output-contract.md
+    - design/05-checkpoint-budget-distribution.md
+    - design/10-environment-facts.md
+    - design/15-checkpoint-fidelity-and-generalization.md
+    - design/16-kg-ontology-ranking-and-jev-conditioning.md
+commands:
+  - uv run --group test python -m pytest -q
+evidence_level: E1

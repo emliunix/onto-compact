@@ -54,12 +54,13 @@ type Unit =
   | "closed-episode-narrative"
   | "cross-episode-deps"
   | "next-steps"
-  | "extra-notes";
+  | "extra-notes"
+  | "working-facts";
 
 /** Verbatim port of `parse_onto`. */
 export function parseOnto(text: string): Array<[Unit, string]> {
   const parts: Array<[Unit, string]> = [];
-  let section: "instincts" | "pins" | "episodes" | "deps" | "nextsteps" | "extranotes" | undefined;
+  let section: "instincts" | "pins" | "episodes" | "deps" | "nextsteps" | "extranotes" | "workingfacts" | undefined;
   let inManifest = false;
   let episodeStatus: "open" | "closed" | undefined;
   for (const line of text.split("\n")) {
@@ -111,6 +112,12 @@ export function parseOnto(text: string): Array<[Unit, string]> {
       parts.push(["structural", line]);
       continue;
     }
+    if (line.startsWith("## Working Facts")) {
+      section = "workingfacts";
+      episodeStatus = undefined;
+      parts.push(["structural", line]);
+      continue;
+    }
     if (line.startsWith("### ep") && section === "episodes") {
       episodeStatus = line.includes("(open;") ? "open" : line.includes("(closed;") ? "closed" : undefined;
       parts.push([`${episodeStatus ?? "closed"}-episode-handle`, line]);
@@ -130,6 +137,7 @@ export function parseOnto(text: string): Array<[Unit, string]> {
     } else if (section === "deps") parts.push(["cross-episode-deps", line]);
     else if (section === "nextsteps") parts.push(["next-steps", line]);
     else if (section === "extranotes") parts.push(["extra-notes", line]);
+    else if (section === "workingfacts") parts.push(["working-facts", line]);
     else parts.push(["structural", line]);
   }
   return parts;
