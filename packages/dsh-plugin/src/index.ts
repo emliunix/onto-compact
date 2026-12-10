@@ -26,6 +26,7 @@ import {
   assertShrinkInvariant,
   buildManifestJournalRecord,
   createConfiguredJevBackend,
+  estimateTextTokens,
   OntoCompactOrchestrator,
   parseCheckpoint,
   projectSessionSpan,
@@ -402,6 +403,18 @@ export class OntoCompactEngine extends BasicCompactionEngine {
       throw new Error(`onto-compact-dsh: checkpoint does not round-trip through parseCheckpoint (source ${roundTrip.manifestSource})`);
     }
     assertShrinkInvariant(result.checkpoint.tokenCount, span.shadowedRouteTokenCount);
+    // Boundary guard for zero-card single-checkpoint spans (`shadowedSeqs = [priorCheckpoint]`):
+    // `span.shadowedRouteTokenCount` includes DSH's `frameSummary` wrapper while
+    // `result.checkpoint.tokenCount` is unframed. If re-serializing the carried-forward manifest
+    // does not strictly shrink the unframed body itself, DSH's `framedSummaryTokenCount >=
+    // shadowedRouteTokenCount` check will reject it; fail closed here before `#stash` so no
+    // orphaned stash entry, manifest record (P-dsh-05), or receipt is produced.
+    if (span.cards.length === 0 && aligned.shadowedSeqs.length === 1 && span.priorCheckpointText !== undefined) {
+      const priorBodyTokens = singleCheckpointBodyTokens(events, aligned.shadowedSeqs[0]!);
+      if (priorBodyTokens !== undefined) {
+        assertShrinkInvariant(result.checkpoint.tokenCount, priorBodyTokens);
+      }
+    }
     const scan = scanCheckpointInvariants(text);
     if (!structuralInvariantsClean(scan)) {
       const summary = HARD_STRUCTURAL_INVARIANTS
@@ -619,6 +632,43 @@ function liveCompactionId(session: Session): string {
 
 function hasAnyFlag(flags: CategorySectionFlags): boolean {
   return Object.values(flags).some((v) => v === true);
+}
+
+/**
+ * When a zero-card span shadows only a single prior `compact-checkpoint` message framed by
+ * `BasicCompactionEngine` (`[preamble + <compacted-summary>, ...body, </compacted-summary>]`),
+ * return the token estimate of its unframed summary body so `summarize()` can enforce shrink
+ * symmetrically before DSH re-applies `frameSummary()`.
+ */
+function singleCheckpointBodyTokens(
+  events: readonly DshEvent[],
+  seq: number,
+): number | undefined {
+  const ev = events.find((e) => e.seq === seq);
+  if (!ev || ev.type !== "user/message") return undefined;
+  const data = ev.data as Record<string, unknown> | undefined;
+  const msg = (data?.["message"] as Record<string, unknown> | undefined) ?? data;
+  if (!msg) return undefined;
+  const source = msg["source"] as { kind?: unknown } | undefined;
+  const content = msg["content"];
+  if (!Array.isArray(content) || content.length === 0) return undefined;
+  const textBlocks = content
+    .filter((b): b is { type: string; text: string } =>
+      Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "text" && typeof (b as { text?: unknown }).text === "string"),
+    )
+    .map((b) => b.text);
+  if (textBlocks.length === 0) return undefined;
+  const isCheckpoint =
+    source?.kind === "compact-checkpoint" || textBlocks.some((t) => t.includes("<compacted-summary>"));
+  if (!isCheckpoint) return undefined;
+  if (
+    textBlocks.length >= 3 &&
+    textBlocks[0]!.trimEnd().endsWith("<compacted-summary>") &&
+    textBlocks[textBlocks.length - 1]!.trim() === "</compacted-summary>"
+  ) {
+    return estimateTextTokens(textBlocks.slice(1, -1).join("\n"));
+  }
+  return estimateTextTokens(textBlocks.join("\n"));
 }
 
 function toTokenUsage(usage: TransportUsage): { inputTokens: number; outputTokens: number; totalTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number } {

@@ -462,8 +462,8 @@ export function buildScopeReprompt(violating: readonly InstinctRecord[]): string
     )
     .join("\n");
   return [
-    "The instinct lines below were written WITHOUT any structural scope token (an absolute or ~/ path, host name, #channel/#task, dm:@/task:@ handle, /dev node, or .service unit). A scopeless rule reads as applying everywhere, which is how rules contaminate unrelated lanes.",
-    "For EACH line, either fold its true scope surface into the trigger as a concrete addressable token copied from the evidence, or — only when the rule is genuinely universal, learned under no particular host, path, channel, or person — declare `declaredUniversal: true`. Never invent a scope the evidence does not carry.",
+    "The instinct lines below were written WITHOUT any structural scope token (an absolute or ~/ workspace/file path, host name, /dev node, .service unit, or — only when evidenced — a #channel/#task or dm:@/task:@ handle). A scopeless rule reads as applying everywhere, which is how rules contaminate unrelated tasks.",
+    "For EACH line, either fold its true scope surface into the trigger as a concrete addressable token copied from the evidence, or — only when the rule is genuinely universal, learned under no particular path, host, device, or handle — declare `declaredUniversal: true`. Never invent a scope, approval gate, worktree, or handle that the evidence does not carry.",
     "",
     lines,
     "",

@@ -3,14 +3,18 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
+  allocateNonCollidingInstinctId,
   assertShrinkInvariant,
   buildManifestJournalRecord,
+  DEFAULT_MAX_EPISODES,
   decayClosedSummary,
   deduplicateBullets,
   extractDistinctiveLiterals,
   extractScopeKeys,
+  filterStaleCrossEpisodeDependencies,
   mergeAndEnforceInstinctCap,
   mergeEpisodes,
+  mergeInstinctPair,
   orderAnchorsByDistinctiveness,
   parseCheckpoint,
   scopeKeyRelation,
@@ -981,6 +985,370 @@ describe("checkpoint", () => {
       expect(lits).toContain("/home/u/.agentctl/.credentials.yaml");
       // The shallow worktree root (single segment under /tmp) is generic scope, not a literal.
       expect(lits).not.toContain("/tmp/wt-17");
+    });
+  });
+
+  describe("C2+ ID slot-reuse immunity, near-duplicate dedup, and [user] requirement protection", () => {
+    const inst = (over: Partial<InstinctRecord> & { id: string }): InstinctRecord => ({
+      trigger: "placeholder trigger",
+      reflex: "placeholder reflex",
+      why: "because",
+      scope: "session",
+      anchorSeq: 100,
+      lastConfirmedTurn: 5,
+      ...over,
+    });
+
+    it("never blindly overwrites a prior instinct when a C2+ unrelated candidate reuses the same slot ID", () => {
+      const prior: InstinctRecord[] = [
+        inst({
+          id: "INST-C1-01",
+          scope: "user",
+          trigger: "Cross-compiling /app/doom/doomgeneric_mips for MIPS",
+          reflex: "Build with mips-linux-gnu-gcc -mips1 -msoft-float (no FPU instructions)",
+          why: "Target MIPS VM implements MIPS1 integer ISA only",
+          appliesWhile: "targeting /app/doom/doomgeneric_mips on MIPS1 without FPU",
+          anchorSeq: 12,
+          lastConfirmedTurn: 1,
+        }),
+      ];
+      const unrelatedC2: InstinctRecord = inst({
+        id: "INST-C1-01",
+        scope: "session",
+        trigger: "Checking compiler stderr logs in /tmp/build.log",
+        reflex: "Read only the last 30 lines to avoid flooding context",
+        why: "Full build log exceeds preview window",
+        anchorSeq: 240,
+        lastConfirmedTurn: 8,
+      });
+
+      const result = mergeAndEnforceInstinctCap(prior, [unrelatedC2], [], 25);
+      expect(result.stats.dedupMerges).toBe(0);
+      expect(result.active).toHaveLength(2);
+      const preserved = result.active.find((i) => i.id === "INST-C1-01")!;
+      expect(preserved.scope).toBe("user");
+      expect(preserved.reflex).toContain("mips-linux-gnu-gcc");
+      expect(preserved.appliesWhile).toContain("MIPS1 without FPU");
+      const rekeyed = result.active.find((i) => i.id !== "INST-C1-01")!;
+      expect(rekeyed.id).toBe("INST-C1-02");
+      expect(rekeyed.reflex).toContain("last 30 lines");
+      expect(rekeyed.appliesWhile).toBeUndefined();
+      // Deterministic allocator skips every reserved id
+      const used = new Set(["INST-C1-01", "INST-C1-02"]);
+      expect(allocateNonCollidingInstinctId("INST-C1-01", used)).toBe("INST-C1-03");
+    });
+
+    it("collapses near-duplicate threshold restatements without collapsing incompatible actions or conflicting hosts", () => {
+      const candidates: InstinctRecord[] = [
+        inst({
+          id: "INST-C1-01",
+          trigger: "Verifying rendered /app/image.ppm output quality",
+          reflex: "Iterate image.c until normalized L2 similarity >= 0.99",
+          why: "Task acceptance requires normalized L2 >= 0.99",
+          scope: "user",
+          anchorSeq: 50,
+        }),
+        inst({
+          id: "INST-C2-01",
+          trigger: "Checking rendered image.ppm output quality against reference",
+          reflex: "Keep iterating image.c until normalized L2 similarity is >= 0.99",
+          why: "Normalized L2 threshold is 0.99",
+          scope: "session",
+          anchorSeq: 120,
+        }),
+        inst({
+          id: "INST-C3-01",
+          trigger: "Evaluating rendered image.ppm accuracy",
+          reflex: "Iterate until normalized L2 >= 0.99 against reference",
+          why: "Must hit 0.99 L2",
+          scope: "session",
+          anchorSeq: 180,
+        }),
+        inst({
+          id: "INST-C4-01",
+          trigger: "Re-checking rendered image.ppm similarity score",
+          reflex: "Iterate image.c until normalized L2 >= 0.99",
+          why: "Acceptance threshold 0.99",
+          scope: "session",
+          anchorSeq: 240,
+        }),
+        // Incompatible action pair (commit vs push) must remain distinct
+        inst({
+          id: "INST-C5-01",
+          trigger: "Finishing changes on a task branch",
+          reflex: "Commit locally on the task branch only",
+          scope: "user",
+          anchorSeq: 300,
+        }),
+        inst({
+          id: "INST-C5-02",
+          trigger: "Finishing changes on a task branch",
+          reflex: "Never push or merge without explicit approval",
+          scope: "user",
+          anchorSeq: 305,
+        }),
+        // Conflicting host scope must remain distinct
+        inst({
+          id: "INST-C6-01",
+          trigger: "Verifying rendered image.ppm on alpha.local",
+          reflex: "Iterate image.c until normalized L2 >= 0.99",
+          scope: "repo/env",
+          anchorSeq: 320,
+        }),
+        inst({
+          id: "INST-C6-02",
+          trigger: "Verifying rendered image.ppm on beta.local",
+          reflex: "Iterate image.c until normalized L2 >= 0.99",
+          scope: "repo/env",
+          anchorSeq: 330,
+        }),
+      ];
+
+      const result = mergeAndEnforceInstinctCap([], candidates, [], 25);
+      // 4 unscoped L2 near-duplicates -> 1; commit + push -> 2; alpha.local + beta.local -> 2
+      const l2Survivors = result.active.filter(
+        (i) => i.reflex.includes("0.99") && !i.trigger.includes(".local"),
+      );
+      expect(l2Survivors).toHaveLength(1);
+      expect(l2Survivors[0]!.scope).toBe("user");
+      expect(result.active.some((i) => i.trigger.includes("alpha.local"))).toBe(true);
+      expect(result.active.some((i) => i.trigger.includes("beta.local"))).toBe(true);
+      expect(result.active.some((i) => i.id === "INST-C5-01")).toBe(true);
+      expect(result.active.some((i) => i.id === "INST-C5-02")).toBe(true);
+    });
+
+    it("protects non-provisional scope=user hard requirements from eviction or overwrite by session notes", () => {
+      const userReq = inst({
+        id: "INST-USER-REQ",
+        scope: "user",
+        trigger: "Producing final /app/image.c renderer",
+        reflex: "Produce a standalone C binary compiling cleanly with gcc -O2 -lm",
+        why: "Prompt deliverable requirement",
+        anchorSeq: 10,
+        lastConfirmedTurn: 1,
+      });
+      // Decorated session notes with every bonus signal (open episode, sole literal, premise, refs, recency)
+      const sessionNotes: InstinctRecord[] = [1, 2, 3].map((k) =>
+        inst({
+          id: `INST-SESS-${k}`,
+          scope: "session",
+          trigger: `Debugging helper script /tmp/scratch/tool_${k}.py on run ${k}`,
+          reflex: `Never overwrite /tmp/scratch/out_${k}.log before checking exit code`,
+          why: `Keeps trace ${k} intact`,
+          appliesWhile: `running /tmp/scratch/tool_${k}.py`,
+          recheckWhen: `script ${k} finishes`,
+          exactRefs: [`/tmp/scratch/out_${k}.log`],
+          anchorSeq: 500 + k,
+          evidenceSeqs: [501 + k, 502 + k],
+          lastConfirmedTurn: 20,
+        }),
+      );
+
+      const capped = mergeAndEnforceInstinctCap([], [userReq, ...sessionNotes], [], 2, {
+        openSeqRanges: [{ start: 450, end: 600 }],
+        closedSeqRanges: [{ start: 1, end: 50 }],
+      });
+      expect(capped.active.map((i) => i.id)).toContain("INST-USER-REQ");
+      expect(capped.evicted.map((i) => i.id)).not.toContain("INST-USER-REQ");
+
+      // In mergeInstinctPair, a decorated session note must not overwrite a non-provisional user requirement
+      const decoratedSessionDup = inst({
+        id: "INST-SESS-DUP",
+        scope: "session",
+        trigger: "Compiling /app/image.c during quick local test",
+        reflex: "Try gcc -O0 while debugging /tmp/scratch/debug_only.c",
+        why: "Faster local iteration",
+        appliesWhile: "debugging /app/image.c locally",
+        exactRefs: ["/tmp/scratch/debug_only.c"],
+        anchorSeq: 520,
+        evidenceSeqs: [521, 522],
+        lastConfirmedTurn: 20,
+      });
+      const merged = mergeInstinctPair(userReq, decoratedSessionDup);
+      expect(merged.scope).toBe("user");
+      expect(merged.reflex).toBe(userReq.reflex);
+      expect(merged.trigger).toBe(userReq.trigger);
+    });
+  });
+
+  describe("Track C: episode consolidation, bounded cap, stale dependency filtering, and closed technical-fact preservation", () => {
+    it("consolidates overlapping/duplicate episodes across compactions while keeping distinct numbered tasks separate", () => {
+      const prior: EpisodeRecord[] = [
+        {
+          id: "ep-sphere-intersect-writes",
+          title: "Implement sphere intersection in /app/image.c",
+          status: "open",
+          summary: "Implemented quadratic solver in /app/image.c.",
+          anchors: ["/app/image.c", "intersect_sphere"],
+          seqRanges: [{ start: 10, end: 50 }],
+          lastUpdatedTurn: 3,
+        },
+        {
+          id: "ep-15",
+          title: "Task #15 HTTP timeout fix",
+          status: "open",
+          summary: "Debugging timeout in client.",
+          anchors: ["/app/http.ts"],
+          seqRanges: [{ start: 51, end: 80 }],
+          lastUpdatedTurn: 4,
+        },
+      ];
+
+      const incoming: EpisodeRecord[] = [
+        // Canonical slug duplicate (`ep6-sphere-intersect-writes` -> `ep-sphere-intersect-writes`)
+        {
+          id: "ep6-sphere-intersect-writes",
+          title: "Sphere intersection writes in /app/image.c",
+          status: "open",
+          summary: "Fixed discriminant sign bug in intersect_sphere; /app/image.c builds cleanly.",
+          anchors: ["/app/image.c", "/tmp/rt/orig.asm"],
+          seqRanges: [{ start: 81, end: 110 }],
+          lastUpdatedTurn: 6,
+        },
+        // Overlapping title + anchors under a fresh numbered id (`ep4` duplicating `ep-sphere-intersect-writes`)
+        {
+          id: "ep4",
+          title: "Implement sphere intersection /app/image.c",
+          status: "open",
+          summary: "Verified sphere normal normalization in /app/image.c.",
+          anchors: ["/app/image.c", "intersect_sphere"],
+          seqRanges: [{ start: 111, end: 130 }],
+          lastUpdatedTurn: 7,
+        },
+        // Distinct numbered task (`Task #17` must NOT merge into `Task #15`)
+        {
+          id: "ep-17",
+          title: "Task #17 HTTP timeout fix",
+          status: "open",
+          summary: "Separate timeout issue for task #17.",
+          anchors: ["/app/http.ts"],
+          seqRanges: [{ start: 131, end: 150 }],
+          lastUpdatedTurn: 7,
+        },
+      ];
+
+      const merged = mergeEpisodes(prior, incoming, [], 7);
+      expect(merged.map((e) => e.id)).toEqual(["ep-sphere-intersect-writes", "ep-15", "ep-17"]);
+      const sphere = merged.find((e) => e.id === "ep-sphere-intersect-writes")!;
+      expect(sphere.seqRanges).toEqual([{ start: 10, end: 50 }, { start: 81, end: 130 }]);
+      expect(sphere.anchors).toContain("/app/image.c");
+      expect(sphere.anchors).toContain("/tmp/rt/orig.asm");
+      expect(sphere.anchors).toContain("intersect_sphere");
+    });
+
+    it("enforces bounded maxEpisodes cap across multi-compaction sequences (C1..C13)", () => {
+      let current: EpisodeRecord[] = [];
+      for (let c = 1; c <= 13; c++) {
+        const nextEp: EpisodeRecord = {
+          id: `ep-phase-${c}`,
+          title: `Phase ${c} module-${c} implementation`,
+          status: c < 13 ? "closed" : "open",
+          summary: `Completed phase ${c} with magic=0x${(0x1000 + c).toString(16)} in /app/mod_${c}.c.`,
+          anchors: [`/app/mod_${c}.c`],
+          seqRanges: [{ start: c * 100, end: c * 100 + 40 }],
+          lastUpdatedTurn: c * 2,
+        };
+        current = mergeEpisodes(current, [nextEp], [], c * 2, { maxEpisodes: DEFAULT_MAX_EPISODES });
+        expect(current.length).toBeLessThanOrEqual(DEFAULT_MAX_EPISODES);
+      }
+      expect(current.length).toBe(DEFAULT_MAX_EPISODES);
+      // Latest open episode survives intact.
+      const latest = current.find((e) => e.id === "ep-phase-13");
+      expect(latest).toBeDefined();
+      expect(latest!.status).toBe("open");
+      // Custom lower cap is also respected.
+      const capped = mergeEpisodes(current, [], [], 26, { maxEpisodes: 4 });
+      expect(capped.length).toBe(4);
+    });
+
+    it("filters stale Cross-Episode Dependencies claiming closed episodes are concurrently open while keeping valid open->closed artifact deps", () => {
+      const episodes: EpisodeRecord[] = [
+        {
+          id: "ep-7",
+          title: "Build verification",
+          status: "closed",
+          summary: "Build verified and closed.",
+          anchors: ["/app/doom"],
+          seqRanges: [{ start: 10, end: 60 }],
+          lastUpdatedTurn: 3,
+        },
+        {
+          id: "ep-8",
+          title: "MIPS runtime execution",
+          status: "open",
+          summary: "Running compiled binary under emulator.",
+          anchors: ["/app/doom_mips"],
+          seqRanges: [{ start: 61, end: 120 }],
+          lastUpdatedTurn: 6,
+        },
+        {
+          id: "ep-1",
+          title: "Initial setup",
+          status: "closed",
+          summary: "Setup completed.",
+          anchors: ["/tmp/setup-wt"],
+          seqRanges: [{ start: 1, end: 9 }],
+          lastUpdatedTurn: 1,
+        },
+      ];
+
+      const filtered = filterStaleCrossEpisodeDependencies(
+        [
+          "ep-7 (Build verification) is concurrently open and sharing /app/doom artifacts",
+          "Do not clean up /app/build until ep-7 finishes",
+          "ep-8 waits on ep-7 still holding shared build lock",
+          "ep-1 depends on ep-7 verification",
+          'MIPS runtime execution references /tmp/setup-wt/lib.so inside the worktree /tmp/setup-wt set up by "Initial setup" (ep-1); do not remove /tmp/setup-wt until MIPS runtime execution finishes or has its own copy.',
+        ],
+        episodes,
+      );
+
+      expect(filtered).toHaveLength(1);
+      expect(filtered[0]).toContain("MIPS runtime execution references /tmp/setup-wt/lib.so");
+    });
+
+    it("retains verified technical constants and anchors on closed reverse-engineering episodes through mergeEpisodes and serializeCheckpoint", () => {
+      const rodataEp: EpisodeRecord = {
+        id: "ep-rodata",
+        title: "Disassemble /tmp/rt/orig.asm and decode .rodata scene constants",
+        status: "closed",
+        summary: [
+          "Decoded all .rodata scene constants and raymarch formula from /tmp/rt/orig.asm; verified against reference binary.",
+          "Constants: cam=(0.0, 1.2, -3.5), fov=60.0, 0x402010=0.5, 0x402018=0.35, max_depth=4, gamma=2.2, width=512, height=512.",
+        ].join("\n"),
+        anchors: [
+          "/tmp/rt/orig.asm",
+          "/app/image.c",
+          "0x402010",
+          "intersect_sphere",
+        ],
+        seqRanges: [{ start: 10, end: 95 }],
+        lastUpdatedTurn: 5,
+      };
+
+      const merged = mergeEpisodes([rodataEp], [], [{ id: "ep-rodata", status: "closed" }], 6);
+      const closed = merged[0]!;
+      expect(closed.status).toBe("closed");
+      // Single fact-bearing line + [Closed stub ...] footer (INV-02 compliant: 1 narrative line).
+      expect(closed.summary.split("\n")).toHaveLength(2);
+      expect(closed.summary).toContain("cam=(0.0, 1.2, -3.5)");
+      expect(closed.summary).toContain("0x402010=0.5");
+      expect(closed.summary).toContain("gamma=2.2");
+
+      const serialized = serializeCheckpoint(
+        {
+          schemaVersion: 2,
+          episodes: merged,
+          instincts: [],
+          pinnedConstraints: [],
+        },
+        6_000,
+      );
+      expect(serialized.renderedText).toContain("cam=(0.0, 1.2, -3.5)");
+      expect(serialized.renderedText).toContain("0x402010=0.5");
+      expect(serialized.renderedText).toContain("gamma=2.2");
+      expect(serialized.renderedText).toContain("/tmp/rt/orig.asm");
+      expect(serialized.renderedText).toContain("intersect_sphere");
     });
   });
 });

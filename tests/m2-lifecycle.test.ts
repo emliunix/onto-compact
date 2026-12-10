@@ -760,3 +760,71 @@ describe("M2 pin scoping: episode-scoped vs global/user-scoped", () => {
     expect(res.renderedText).toContain("[PIN-CRED @");
   });
 });
+
+describe("M2 premise coherence on narrowed rewrite and instinct merge", () => {
+  it("clears stale appliesWhile/recheckWhen when narrowed rewrites trigger/reflex onto an unrelated subject without supplying refined clauses", () => {
+    const prior: InstinctRecord[] = [
+      {
+        id: "INST-C1-01",
+        trigger: "Cross-compiling /app/doom/doomgeneric_mips for MIPS",
+        reflex: "Compile with mips-linux-gnu-gcc -mips1 -msoft-float",
+        why: "MIPS VM implements MIPS1 integer ISA without hardware FPU",
+        scope: "repo/env",
+        anchorSeq: 40,
+        lastConfirmedTurn: 2,
+        appliesWhile: "building /app/doom/doomgeneric_mips on MIPS1 without FPU",
+        recheckWhen: "MIPS VM gains hardware FPU support",
+      },
+    ];
+    const unrelatedRewrite: SupersessionDecision[] = [
+      {
+        instinctId: "INST-C1-01",
+        verdict: "narrowed",
+        confidence: 0.85,
+        refinedTrigger: "Evaluating recursive Scheme closures in /app/scheme/eval.py",
+        refinedReflex: "Use a trampoline loop in eval.py to avoid Python recursion errors",
+        evidenceSeq: 300,
+      },
+    ];
+    const r = mergeAndEnforceInstinctCap(prior, [], unrelatedRewrite, 25, { currentTurn: 10 });
+    const narrowed = r.active.find((i) => i.id === "INST-C1-01")!;
+    expect(narrowed.trigger).toContain("eval.py");
+    expect(narrowed.appliesWhile).toBeUndefined();
+    expect(narrowed.recheckWhen).toBeUndefined();
+  });
+
+  it("never splices an unrelated loser premise/recheck clause onto primary during mergeInstinctPair", () => {
+    const primary: InstinctRecord = {
+      id: "INST-C2-01",
+      trigger: "Evaluating tail calls in /app/scheme/eval.py",
+      reflex: "Bounce tail calls through a trampoline loop in eval.py",
+      why: "Deep Scheme recursion overflows Python's 1000-frame call stack",
+      scope: "user",
+      anchorSeq: 220,
+      lastConfirmedTurn: 8,
+    };
+    const unrelatedLoser: InstinctRecord = {
+      id: "INST-C1-01",
+      trigger: "Building /app/doom/doomgeneric_mips for MIPS1",
+      reflex: "Pass -mips1 -msoft-float to mips-linux-gnu-gcc",
+      why: "No FPU in VM",
+      scope: "session",
+      anchorSeq: 40,
+      lastConfirmedTurn: 1,
+      appliesWhile: "targeting /app/doom/doomgeneric_mips without FPU",
+      recheckWhen: "MIPS VM gains hardware FPU support",
+    };
+
+    const merged = mergeInstinctPair(primary, unrelatedLoser);
+    expect(merged.trigger).toBe(primary.trigger);
+    expect(merged.reflex).toBe(primary.reflex);
+    expect(merged.appliesWhile).toBeUndefined();
+    expect(merged.recheckWhen).toBeUndefined();
+
+    // Reverse argument order (unrelated existing as loser) must also clear stale clauses
+    const mergedReverse = mergeInstinctPair(unrelatedLoser, primary);
+    expect(mergedReverse.trigger).toBe(primary.trigger);
+    expect(mergedReverse.appliesWhile).toBeUndefined();
+    expect(mergedReverse.recheckWhen).toBeUndefined();
+  });
+});

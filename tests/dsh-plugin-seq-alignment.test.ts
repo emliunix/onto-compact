@@ -250,6 +250,12 @@ describe.skipIf(!existsSync(FROZEN_LOG))("P-dsh-02 seq alignment on the frozen s
       shadowedSeqs,
     });
     assertCardsEqual(hookSide.cards, offline.cards);
+    // The prior checkpoint (seq 4549) must seed priorCheckpointText without leaking into any
+    // StepCard's userExcerpts or seqs on either side.
+    for (const card of [...hookSide.cards, ...offline.cards]) {
+      expect(card.seqs).not.toContain(4549);
+      expect(card.userExcerpts.some((u) => u.seq === 4549 || u.fullText.includes("<compacted-summary>"))).toBe(false);
+    }
     // The prior checkpoint is visible on both sides through the stock compaction's summary.
     expect(hookSide.priorCheckpointText).toBe(offline.priorCheckpointText);
     expect(hookSide.priorCheckpointText).toContain("Primary Request and Intent");

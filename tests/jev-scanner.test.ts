@@ -679,4 +679,46 @@ describe("jev-scanner", () => {
     expect(buildOverlappingWindows([oversized], Number.NaN, 200, Number.NaN, Number.NaN).length).toBe(1);
     expect(buildOverlappingWindows([oversized], 500, 200, 1, 10).length).toBe(1);
   });
+
+  it("sends evidence-driven general engineering JEV prompts without hardcoded multi-agent/worktree/owner-lead priors", async () => {
+    const requests: JudgeBackendRequest[] = [];
+    const backend: JudgeBackend = {
+      id: "audit-jev",
+      capabilities: {
+        calibrated: true,
+        probability: true,
+        confidence: true,
+        independentQuestions: true,
+        batch: true,
+        structuredCriteria: true,
+        maxQuestions: 128,
+        maxOptions: 255,
+        maxLevels: 10,
+        stateTokenBudget: 32_000,
+      },
+      async complete(req: JudgeBackendRequest): Promise<JudgeBackendResponse> {
+        requests.push(req);
+        return {
+          answers: req.questions.map((q) =>
+            q.kind === "rate"
+              ? { id: q.id, kind: "rate" as const, value: "high", confidence: 0.9, basis: "calibrated" as const }
+              : q.kind === "choose"
+                ? { id: q.id, kind: "choose" as const, value: "ep-17", confidence: 0.9, basis: "calibrated" as const }
+                : { id: q.id, kind: "verify" as const, value: "no", probability: 0.2, confidence: 0.85, basis: "calibrated" as const },
+          ),
+        };
+      },
+    };
+
+    const scanner = new JevScanner({ judgeBackend: backend });
+    await scanner.scanCards([makeSyntheticCard(0)], SAMPLE_ONTOLOGY);
+
+    const wireText = JSON.stringify(requests);
+    expect(wireText).not.toContain("branch/worktree setup");
+    expect(wireText).not.toContain("dm:@lead");
+    expect(wireText).not.toContain("dm:@owner-handle");
+    expect(wireText).not.toContain("shared worktree/venv");
+    expect(wireText).toContain("decoded constants/ABI/layout specs");
+    expect(wireText).toContain("do not infer an approval gate unless the card explicitly states one");
+  });
 });

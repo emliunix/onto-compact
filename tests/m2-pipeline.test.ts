@@ -612,7 +612,7 @@ ${JSON.stringify({
     expect(hotPrompt).toContain("answer in the language he uses");
     expect(hotPrompt).toContain('"appliesWhile":"..."');
     expect(hotPrompt).toContain('"episodeId":"<OPEN episode id>"');
-    expect(hotPrompt).toContain("REPLY-LANGUAGE preference");
+    expect(hotPrompt).toContain("explicit user/reviewer directives");
     const h1 = res.checkpoint.manifest.instincts.find((i) => i.id === "INST-H2-01")!;
     expect(h1.appliesWhile).toBe("I run on this box, not buildbox.local");
     expect(h1.recheckWhen).toBe("the owner approves or I move host");

@@ -62,7 +62,7 @@ const KEEP_LEVEL_DESCRIPTIONS: JsonValue[] = [
   {
     what: "noise",
     criteria:
-      "Passive unread-message/inbox alerts, dismissed or deferred housekeeping reminders, empty polls, redundant status pings, or trivial acknowledgments with no new facts or lessons.",
+      "Empty polls, redundant status pings, trivial acknowledgments, or (when present) passive unread-message/inbox alerts and dismissed reminders with no new facts or lessons.",
   },
   {
     what: "low",
@@ -77,12 +77,12 @@ const KEEP_LEVEL_DESCRIPTIONS: JsonValue[] = [
   {
     what: "high",
     criteria:
-      "Concrete state change or durable artifact anchor: code/config edit, build/test/lint result, commit/tree hash, branch/worktree setup, package artifact/digest, task/issue/card ID, or verified root-cause finding.",
+      "Concrete state change or durable technical finding: code/config edit, build/test/lint result, decoded constants/ABI/layout specs, commit/tree hash, binary/package artifact, branch/workspace setup, issue ID, or verified root-cause finding.",
   },
   {
     what: "critical",
     criteria:
-      "Explicit user/owner directive, mandatory approval or safety gate, irreversible constraint, final deliverable/handoff, or cross-cutting operational trap/lesson that must survive compaction.",
+      "Explicit user requirement or directive, verified blocker or irreversible constraint, critical runtime/ABI/environment trap, final deliverable, or (when explicitly evidenced) mandatory approval or safety gate that must survive compaction.",
   },
 ];
 
@@ -1133,17 +1133,17 @@ export class JevScanner {
           questions.push({
             id: `s1a_keep__${card.cardId}`,
             kind: "rate",
-            instruction: `Rate the compaction retention value (keep_value) of step card ${card.cardId}. Passive inbox/reminder alerts and routine read-only inspections with no error, decision, or concrete anchor belong in noise/low.`,
+            instruction: `Rate the compaction retention value (keep_value) of step card ${card.cardId}. Empty/redundant status pings, passive notification banners, and routine read-only inspections with no error, decision, or concrete technical finding belong in noise/low.`,
             levels: KEEP_LEVEL_DESCRIPTIONS,
           });
           questions.push({
             id: `s1a_instinct__${card.cardId}`,
             kind: "verify",
-            instruction: `Does step card ${card.cardId} establish a durable session instinct (user/reviewer correction or pushback, surprising runtime/tool/repo trap, reusable conditional tradeoff, collaboration norm) OR an explicit owner constraint/approval gate that must survive compaction?`,
+            instruction: `Does step card ${card.cardId} establish a durable operational lesson (explicit user requirement or correction, surprising runtime/build/tool/ABI/environment trap, reusable conditional tradeoff, or — only if present — an explicit collaboration/approval constraint) that must survive compaction?`,
             criteria: {
-              true: "Explicitly teaches a reusable operational rule/trap or states a hard owner/reviewer constraint or approval gate.",
+              true: "Explicitly teaches a reusable operational rule, build/runtime/ABI trap, or hard user/safety constraint (including an explicit approval gate only when actually stated in the card).",
               false:
-                "Routine file/log reads, ordinary task execution or passing tests, passive unread-message/inbox notification banners, or housekeeping reminders without a durable rule.",
+                "Routine file/log reads, ordinary task execution or passing tests, passive notification banners, or housekeeping pings without a durable rule.",
             },
           });
         }
@@ -1276,19 +1276,19 @@ export class JevScanner {
           questions.push({
             id: `s1b_corr__${card.cardId}`,
             kind: "verify",
-            instruction: `In card ${card.cardId}, is there an explicit owner/user/reviewer directive, correction, pushback, preference, or mandatory approval/safety gate telling the agent what to do or never do?`,
+            instruction: `In card ${card.cardId}, is there an explicit user/reviewer directive, specification constraint, correction, pushback, preference, or explicitly stated safety/approval gate telling the agent what to do or never do?`,
             criteria: {
-              true: "States an explicit owner/user/reviewer correction, preference, refusal, mandatory approval/safety gate, or hard behavioral rule (including assistant confirming an explicit owner gate).",
+              true: "States an explicit user/reviewer requirement, correction, preference, refusal, safety constraint, or explicitly stated approval gate (do not infer an approval gate unless the card explicitly states one).",
               false:
-                "Passive unread-message/inbox alert banner, automated cleaner reminder, or routine mechanical execution with no rule or gate.",
+                "Routine mechanical execution, ordinary code comments or guards, or passive notification/reminder banners with no explicit user directive or constraint.",
             },
           });
           questions.push({
             id: `s1b_trap__${card.cardId}`,
             kind: "verify",
-            instruction: `In card ${card.cardId}, does the agent uncover an unexpected failure, non-obvious runtime/tool/environment/dependency trap, silent misbehavior, or subtle root-cause bug that would bite again if forgotten?`,
+            instruction: `In card ${card.cardId}, does the agent uncover an unexpected failure, non-obvious runtime/build/ABI/tool/environment/dependency trap, silent misbehavior, or subtle root-cause bug that would bite again if forgotten?`,
             criteria: {
-              true: "Reveals a non-obvious tool, runtime, dependency, harness, or environment pitfall, misleading metric, or subtle workaround.",
+              true: "Reveals a non-obvious tool, compiler, runtime, ABI, dependency, harness, or environment pitfall, misleading metric, or subtle workaround.",
               false: "Ordinary expected command output, routine passing edits/tests, or simple status reads.",
             },
           });
@@ -1304,10 +1304,10 @@ export class JevScanner {
           questions.push({
             id: `s1b_collab__${card.cardId}`,
             kind: "verify",
-            instruction: `In card ${card.cardId}, is a durable collaboration norm, host/hardware boundary, review handoff discipline, channel/thread etiquette, or cleanup/isolation hygiene rule established?`,
+            instruction: `In card ${card.cardId}, is a durable operational boundary or hygiene rule established (environment/host/hardware/resource boundary, artifact/cleanup hygiene, verification discipline, or — when multi-agent coordination is present — collaboration/handoff norm)?`,
             criteria: {
-              true: "Defines a durable collaboration norm, review/verification discipline, safety/isolation boundary, or cleanup hygiene rule.",
-              false: "Passive inbox notice, routine status message, or mechanical step with no durable norm.",
+              true: "Defines a durable environment/hardware boundary, verification or cleanup hygiene rule, or (when explicitly present) a collaboration/handoff norm.",
+              false: "Routine mechanical step, ordinary status output, or passive notification with no durable boundary or hygiene rule.",
             },
           });
           // WS-C0: category predicates ride after the resident four, in registration order.

@@ -397,7 +397,10 @@ export function projectLiveSurface(
 
       if (event.type === "user/message") {
         const txt = extractTextFromBlocks(message.content, false);
-        if (txt.includes("<compacted-summary>")) {
+        if (
+          (message.source?.kind === "compact-checkpoint" || txt.includes("<compacted-summary>")) &&
+          txt.length > 0
+        ) {
           priorCheckpointText = txt;
         }
       }
@@ -529,7 +532,10 @@ export function projectSessionSpan(
       const msg = asMessage(event);
       if (msg) {
         const txt = extractTextFromBlocks(msg.content, false);
-        if (txt.includes("<compacted-summary>")) {
+        if (
+          (msg.source?.kind === "compact-checkpoint" || txt.includes("<compacted-summary>")) &&
+          txt.length > 0
+        ) {
           priorCheckpointText = txt;
         }
       }
@@ -583,8 +589,17 @@ export function projectSessionSpan(
       const msg = asMessage(event);
       if (!msg) continue;
       const fullText = extractTextFromBlocks(msg.content, false);
-      if (fullText.includes("<compacted-summary>") && !priorCheckpointText) {
-        priorCheckpointText = fullText;
+      const isCompactCheckpoint =
+        msg.source?.kind === "compact-checkpoint" || fullText.includes("<compacted-summary>");
+      if (isCompactCheckpoint) {
+        // Carried-forward checkpoint state: update `priorCheckpointText` (keeping the latest
+        // checkpoint if multiple appear in the span). Surface tokens were already counted in
+        // `shadowedRouteTokenCount` above; never leak checkpoint text or seq into StepCard
+        // `userExcerpts` (prevents fake rollover episodes and self-referential meta-instincts).
+        if (fullText.length > 0) {
+          priorCheckpointText = fullText;
+        }
+        continue;
       }
       const sourceKind =
         typeof msg.source?.kind === "string" ? msg.source.kind : "user";

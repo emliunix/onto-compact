@@ -379,6 +379,18 @@ describe("P-dsh-03 / P-dsh-04 / P-dsh-05 hook output and the manifest record", (
       );
       session.append("step/end", { turn: 2, step: 1 });
       session.append("turn/end", { turn: 2, reason: { kind: "completed" } });
+      // Add a trailing turn 3 user message so compactNow's retained-tail boundary compacts
+      // turn 2's step card (`cards.length === 1`) instead of a 0-card span.
+      session.append("turn/start", { turn: 3 });
+      session.append(
+        "user/message",
+        createUserMessage({
+          content: [{ type: "text", text: "Continue checking /opt/probe/work." }],
+          source: { kind: "user" },
+        }),
+        { surfaceOp: "append" },
+      );
+      session.append("turn/end", { turn: 3, reason: { kind: "completed" } });
       const live = projectLiveSurface(session.snapshotEvents() as unknown as readonly DshEvent[], session.seq, {
         applyPrunes: true,
       });
@@ -913,10 +925,13 @@ describe("P-dsh-10 category routing, authorConcurrency, and v2 cost ledger", () 
       );
 
       stage1Calls = 0;
+      const promptsBeforeZeroCard = script.prompts.length;
       const nodes2 = session.surface.nodes;
       // Compact the user-only region [checkpointUserMsg, runtimeContextUserMsg] — 0 step cards.
       await engine.compactRegion(nodes2[1]!, nodes2[nodes2.length - 1]!, agentFor(session));
       expect(stage1Calls).toBe(0);
+      // Fast-path: 0 LLM calls burned on a zero-card span carrying a prior checkpoint.
+      expect(script.prompts.length).toBe(promptsBeforeZeroCard);
 
       const lines = receiptLines(dir);
       expect(lines).toHaveLength(2);
@@ -940,6 +955,21 @@ describe("P-dsh-10 category routing, authorConcurrency, and v2 cost ledger", () 
       expect(secondReceipt.jev.stage1BCalls).toBe(0);
       expect(secondReceipt.jev.windowFailures1A).toBe(0);
       expect(secondReceipt.jev.windowFailures1B).toBe(0);
+
+      // Boundary case (make-doom-for-mips Arm 1 seq 241/248/257): shadowing ONLY the single
+      // prior checkpoint node (`[checkpointUserMsg]`, 0 cards) cannot strictly shrink once
+      // re-framed. It must fail closed with 0 LLM calls, 0 JEV calls, and write no extra
+      // manifest record (P-dsh-05) or receipt.
+      const promptsBeforeSingleCkpt = script.prompts.length;
+      const manifestsBeforeSingleCkpt = manifestRecords(session).length;
+      const nodes3 = session.surface.nodes;
+      await expect(
+        engine.compactRegion(nodes3[1]!, nodes3[1]!, agentFor(session)),
+      ).rejects.toThrow(/Shrink invariant violated|not smaller/i);
+      expect(stage1Calls).toBe(0);
+      expect(script.prompts.length).toBe(promptsBeforeSingleCkpt);
+      expect(manifestRecords(session)).toHaveLength(manifestsBeforeSingleCkpt);
+      expect(receiptLines(dir)).toHaveLength(2);
     } finally {
       delete process.env[envVar];
     }

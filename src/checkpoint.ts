@@ -755,10 +755,18 @@ export function collapseClosedStub(summary: string, seqRanges: readonly SeqRange
   return `${firstLine}\n[Closed stub — drill-down ${seqNote}]`;
 }
 
+/**
+ * Concrete technical-fact indicators on secondary lines of a closed episode summary:
+ * hex addresses/magic numbers, floating-point constants, explicit key=value numeric specs,
+ * or labeled technical-fact prefixes. Generic narrative prose never matches.
+ */
+const TECHNICAL_FACT_LINE_RE =
+  /0x[0-9a-f]{2,}|\b\d+\.\d+\b|\b[A-Za-z_][\w.-]*\s*=\s*[-+]?(?:0x[0-9a-f]+|\d)|^(?:constants?|specs?|abi|syscalls?|layout|memory|offsets?|flags?|formulas?|decoded|facts?)\s*:/i;
+
 export function decayClosedSummary(
   summary: string,
   seqRanges: readonly SeqRange[],
-  maxFirstLineChars = 220,
+  maxFirstLineChars = 480,
 ): string {
   const lines = summary
     .split(/\r?\n/)
@@ -771,12 +779,26 @@ export function decayClosedSummary(
   // WS8a rollback: a short closed episode whose entire content is one decision-carrying
   // event is the only checkpoint resident of that decision — collapsing it to a bare
   // pointer erases the reflex-firing content. Such episodes keep up to 4 lines; long
-  // episodes still decay to the one-line pointer.
+  // episodes still decay to a single-line summary.
   const totalSeqs = seqRanges.reduce((n, r) => n + (r.end - r.start + 1), 0);
   const small = seqRanges.length <= 2 && totalSeqs <= 12;
-  const keepLines = (small ? lines.slice(0, 4) : lines.slice(0, 1)).map((l) =>
-    trimAtBoundary(l, maxFirstLineChars),
-  );
+  let keepLines: string[];
+  if (small) {
+    keepLines = lines.slice(0, 4).map((l) => trimAtBoundary(l, maxFirstLineChars));
+  } else if (lines.length === 0) {
+    keepLines = [];
+  } else {
+    // Preserve verified technical facts (decoded constants, addresses, ABI/syscall specs,
+    // formulas) from secondary lines by folding them into the single retained line so
+    // closed technical episodes stay dense and self-contained while staying 1-line (INV-02).
+    const first = lines[0]!;
+    const factExtras = lines
+      .slice(1)
+      .filter((l) => TECHNICAL_FACT_LINE_RE.test(l) && !first.includes(l));
+    const combined =
+      factExtras.length > 0 ? `${first}; ${factExtras.join("; ")}` : first;
+    keepLines = [trimAtBoundary(combined, maxFirstLineChars)];
+  }
   if (keepLines.length === 0) keepLines.push("Closed episode.");
   return `${keepLines.join("\n")}\n[Closed stub — drill-down seqs: ${seqStr}]`;
 }
@@ -874,16 +896,286 @@ export function deduplicateBullets(items: readonly string[], maxItems = 10): str
   return result.slice(0, maxItems);
 }
 
+export const DEFAULT_MAX_EPISODES = 8;
+
+export interface MergeEpisodesOptions {
+  /** Maximum retained episodes after deduplication and compaction (default `DEFAULT_MAX_EPISODES`). */
+  maxEpisodes?: number;
+}
+
+const EPISODE_TITLE_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "into", "onto", "over", "under", "that", "this",
+  "task", "step", "work", "phase", "part", "episode", "session", "initial", "final",
+  "update", "updates", "continue", "continued", "continuation", "follow", "followup",
+]);
+
+function normalizeEpisodeSlug(id: string): string {
+  return id
+    .toLowerCase()
+    .replace(/^(?:episode|ep)[-_]?\d*[-_]?/, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function tokenizeEpisodeTitle(title: string): Set<string> {
+  const tokens = title
+    .toLowerCase()
+    .replace(/[^a-z0-9_./-]+/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !EPISODE_TITLE_STOPWORDS.has(w));
+  return new Set(tokens);
+}
+
+/**
+ * Extract explicit numbered task/issue/lane identifiers from a title so distinct numbered
+ * workstreams (`Task #15` vs `Task #17`, `Lane 1` vs `Lane 2`) are never collapsed together.
+ */
+function extractExplicitTaskNumbers(title: string): Set<string> {
+  const nums = new Set<string>();
+  const re = /#\s*(\d+)\b|\b(?:task|issue|lane|pr|bug|ticket|card)[-_ #]+(\d+)\b/gi;
+  for (const m of title.matchAll(re)) {
+    const num = m[1] ?? m[2];
+    if (num) nums.add(num);
+  }
+  return nums;
+}
+
+function hasConflictingTaskNumbers(aTitle: string, bTitle: string): boolean {
+  const aNums = extractExplicitTaskNumbers(aTitle);
+  const bNums = extractExplicitTaskNumbers(bTitle);
+  if (aNums.size === 0 || bNums.size === 0) return false;
+  for (const n of aNums) {
+    if (bNums.has(n)) return false;
+  }
+  return true;
+}
+
+function normalizeAnchorSet(anchors: readonly string[]): Set<string> {
+  return new Set(
+    anchors
+      .map((a) => collapseOneLine(a).toLowerCase().replace(/\/+$/, ""))
+      .filter((a) => a.length >= 4),
+  );
+}
+
+function episodeOverlapMetrics(a: EpisodeRecord, b: EpisodeRecord): {
+  slugMatch: boolean;
+  titleJaccard: number;
+  titleContainment: number;
+  sharedTitleTokens: number;
+  sharedAnchors: number;
+  anchorJaccard: number;
+  anchorContainment: number;
+  combinedScore: number;
+} {
+  const slugA = normalizeEpisodeSlug(a.id);
+  const slugB = normalizeEpisodeSlug(b.id);
+  const slugMatch = slugA.length >= 6 && slugA === slugB;
+
+  const ta = tokenizeEpisodeTitle(a.title);
+  const tb = tokenizeEpisodeTitle(b.title);
+  let sharedTitleTokens = 0;
+  for (const t of ta) {
+    if (tb.has(t)) sharedTitleTokens++;
+  }
+  const titleUnion = ta.size + tb.size - sharedTitleTokens;
+  const titleMin = Math.min(ta.size, tb.size);
+  const titleJaccard = titleUnion > 0 ? sharedTitleTokens / titleUnion : 0;
+  const titleContainment = titleMin > 0 ? sharedTitleTokens / titleMin : 0;
+
+  const aa = normalizeAnchorSet(a.anchors);
+  const ab = normalizeAnchorSet(b.anchors);
+  let sharedAnchors = 0;
+  for (const x of aa) {
+    if (ab.has(x)) sharedAnchors++;
+  }
+  const anchorUnion = aa.size + ab.size - sharedAnchors;
+  const anchorMin = Math.min(aa.size, ab.size);
+  const anchorJaccard = anchorUnion > 0 ? sharedAnchors / anchorUnion : 0;
+  const anchorContainment = anchorMin > 0 ? sharedAnchors / anchorMin : 0;
+
+  const combinedScore =
+    (slugMatch ? 2.0 : 0) + titleJaccard + anchorJaccard * 0.9 + titleContainment * 0.25;
+
+  return {
+    slugMatch,
+    titleJaccard,
+    titleContainment,
+    sharedTitleTokens,
+    sharedAnchors,
+    anchorJaccard,
+    anchorContainment,
+    combinedScore,
+  };
+}
+
+function findOverlappingEpisodeId(
+  byId: ReadonlyMap<string, EpisodeRecord>,
+  candidate: EpisodeRecord,
+): string | undefined {
+  if (byId.has(candidate.id)) return candidate.id;
+
+  let bestId: string | undefined;
+  let bestScore = 0;
+  for (const existing of byId.values()) {
+    if (hasConflictingTaskNumbers(existing.title, candidate.title)) continue;
+    const m = episodeOverlapMetrics(existing, candidate);
+    const qualifies =
+      m.slugMatch ||
+      (m.sharedTitleTokens >= 2 && m.titleJaccard >= 0.6) ||
+      (m.sharedTitleTokens >= 2 && m.titleContainment >= 0.8 && m.titleJaccard >= 0.45) ||
+      (m.sharedAnchors >= 2 && m.titleJaccard >= 0.3) ||
+      (m.sharedAnchors >= 1 && m.anchorContainment >= 0.5 && m.titleJaccard >= 0.4);
+    if (!qualifies) continue;
+    const score = m.combinedScore + (existing.status === "open" ? 0.1 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      bestId = existing.id;
+    }
+  }
+  return bestId;
+}
+
+function episodeMaxSeqEnd(ep: EpisodeRecord): number {
+  return ep.seqRanges.reduce((m, r) => Math.max(m, r.end), 0);
+}
+
+function compactTwoEpisodes(older: EpisodeRecord, newer: EpisodeRecord): EpisodeRecord {
+  const mergedSeqs = mergeSeqRanges(older.seqRanges, newer.seqRanges);
+  const mergedAnchors = selectDistinctiveAnchors(
+    dedupeUuidPrefixedAnchors([...new Set([...newer.anchors, ...older.anchors])]),
+    10,
+  );
+  const status: EpisodeStatus =
+    older.status === "open" || newer.status === "open" ? "open" : "closed";
+  const olderTitle = collapseOneLine(older.title);
+  const newerTitle = collapseOneLine(newer.title);
+  const title =
+    olderTitle.toLowerCase() === newerTitle.toLowerCase()
+      ? newerTitle
+      : trimAtBoundary(`${newerTitle}; ${olderTitle}`, 90);
+
+  const olderFirst = older.summary
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0 && !l.startsWith("[Closed stub")) ?? "";
+  const newerClean = newer.summary
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith("[Closed stub"))
+    .join("\n");
+
+  const combinedRaw =
+    olderFirst && !newerClean.includes(olderFirst)
+      ? newerClean
+        ? `${newerClean}\n${olderFirst}`
+        : olderFirst
+      : newerClean || olderFirst;
+
+  const summary =
+    status === "closed"
+      ? decayClosedSummary(combinedRaw, mergedSeqs)
+      : combinedRaw;
+
+  return {
+    id: newer.id,
+    title,
+    status,
+    summary,
+    anchors: mergedAnchors,
+    seqRanges: mergedSeqs,
+    lastUpdatedTurn: Math.max(older.lastUpdatedTurn, newer.lastUpdatedTurn),
+  };
+}
+
+/**
+ * Filter out stale `Cross-Episode Dependencies` bullets that contradict the current episode
+ * statuses — e.g. claiming a now-`closed` episode is `"concurrently open"`, `"in-progress"`,
+ * still holding a shared resource, or blocking cleanup until the closed episode finishes.
+ * Preserves valid dependencies where an `open` episode references an artifact/path created
+ * by an earlier closed episode.
+ */
+export function filterStaleCrossEpisodeDependencies(
+  deps: readonly string[],
+  episodes: readonly EpisodeRecord[],
+): string[] {
+  if (deps.length === 0 || episodes.length === 0) return [...deps];
+  const closedEpisodes = episodes.filter((e) => e.status === "closed");
+  const openEpisodes = episodes.filter((e) => e.status === "open");
+  if (closedEpisodes.length === 0) return [...deps];
+
+  const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const mentionsEpisode = (dep: string, ep: EpisodeRecord): boolean => {
+    const idRe = new RegExp(`(?<![A-Za-z0-9_-])${escapeRe(ep.id)}(?![A-Za-z0-9_-])`, "i");
+    if (idRe.test(dep)) return true;
+    const title = collapseOneLine(ep.title);
+    if (title.length >= 6 && dep.toLowerCase().includes(title.toLowerCase())) return true;
+    return false;
+  };
+
+  const CONCURRENT_OPEN_RE =
+    /\b(?:concurrently\s+open|still\s+open|currently\s+open|open\s*(?:\/|and)\s*in[- ]progress|still\s+in[- ]progress|still\s+running|still\s+active|still\s+holding\b|actively\s+holding\b)\b/i;
+  const ACTIVE_COORD_RE =
+    /\b(?:concurrent|open|in[- ]progress|still\s+running|still\s+active|holding|wait(?:ing)?\s+(?:for|on|until)|depends?\s+on|blocked\s+(?:by|on)|cleanup|do\s+not\s+remove|until\b.*\bfinish)\b/i;
+
+  return deps.filter((raw) => {
+    const dep = collapseOneLine(raw);
+    if (!dep) return false;
+
+    const mentionedClosed = closedEpisodes.filter((e) => mentionsEpisode(dep, e));
+    const mentionedOpen = openEpisodes.filter((e) => mentionsEpisode(dep, e));
+
+    // If no open episodes remain at all, any claim about concurrent open work or waiting on
+    // an episode to finish is stale.
+    if (openEpisodes.length === 0 && ACTIVE_COORD_RE.test(dep)) {
+      return false;
+    }
+
+    if (mentionedClosed.length === 0) return true;
+
+    // 1. Claims a closed episode is concurrently open / still active / still holding a resource.
+    if (CONCURRENT_OPEN_RE.test(dep)) {
+      return false;
+    }
+
+    // 2. Gates cleanup or completion on a CLOSED episode finishing or closing.
+    for (const ep of mentionedClosed) {
+      const idPat = escapeRe(ep.id);
+      const title = collapseOneLine(ep.title);
+      const refPat = title.length >= 6 ? `(?:${idPat}|${escapeRe(title)})` : idPat;
+      const waitOnClosedRe = new RegExp(
+        `(?:until|wait(?:ing)?\\s+(?:for|on)|after|gate\\w*\\s+[^.;]*\\bon)\\s+[^.;]{0,60}\\b${refPat}\\b[^.;]{0,40}\\b(?:finish(?:es|ed|ing)?|complet(?:es|ed|ing)|clos(?:es|ed|ing)|done)\\b`,
+        "i",
+      );
+      if (waitOnClosedRe.test(dep)) return false;
+    }
+
+    // 3. References ONLY closed episode(s) and zero open episodes with active coordination text.
+    if (mentionedOpen.length === 0 && ACTIVE_COORD_RE.test(dep)) {
+      return false;
+    }
+
+    return true;
+  });
+}
+
 /**
  * Merge prior episodes with newly summarized episodes and Pass 0 status transitions
  * (`open -> closed -> reopened`).
- * Closed episodes not reopened decay into 2-line stubs with `seq` pointers.
+ *
+ * - Consolidates newly proposed episodes whose canonical slug or title+anchors heavily overlap
+ *   an existing episode so C2+ compactions do not spawn duplicate episodes for the same topic.
+ * - Closed episodes not reopened decay into compact stubs while preserving verified technical
+ *   facts and distinctive anchors.
+ * - Enforces a bounded episode cap (`options.maxEpisodes`, default `DEFAULT_MAX_EPISODES`) by
+ *   compacting overlapping or oldest closed episodes when over cap.
  */
 export function mergeEpisodes(
   priorEpisodes: readonly EpisodeRecord[],
   newEpisodes: readonly EpisodeRecord[],
   updates: readonly PriorEpisodeUpdate[],
   currentTurn: number,
+  options?: MergeEpisodesOptions,
 ): EpisodeRecord[] {
   const updateMap = new Map<string, EpisodeTransition>();
   for (const u of updates) {
@@ -904,7 +1196,7 @@ export function mergeEpisodes(
         ...prior,
         status: "closed",
         summary: decayClosedSummary(prior.summary, prior.seqRanges),
-        anchors: selectDistinctiveAnchors(prior.anchors, 8),
+        anchors: selectDistinctiveAnchors(prior.anchors, 12),
       });
     } else {
       byId.set(prior.id, { ...prior });
@@ -912,7 +1204,8 @@ export function mergeEpisodes(
   }
 
   for (const next of newEpisodes) {
-    const existing = byId.get(next.id);
+    const matchedId = findOverlappingEpisodeId(byId, next);
+    const existing = matchedId ? byId.get(matchedId) : undefined;
     if (!existing) {
       byId.set(next.id, {
         ...next,
@@ -922,26 +1215,53 @@ export function mergeEpisodes(
       continue;
     }
 
-    const transition = updateMap.get(next.id);
+    const canonicalId = existing.id;
+    const isOverlapConsolidation = canonicalId !== next.id;
+    const transition = updateMap.get(canonicalId) ?? updateMap.get(next.id);
     const status =
       transition === "reopened" || next.status === "open"
         ? "open"
         : transition === "closed"
           ? "closed"
-          : next.status;
+          : isOverlapConsolidation && existing.status === "open"
+            ? "open"
+            : next.status;
 
     const mergedSeqs = mergeSeqRanges(existing.seqRanges, next.seqRanges);
     const mergedAnchors = dedupeUuidPrefixedAnchors(
       orderAnchorsByDistinctiveness([...new Set([...existing.anchors, ...next.anchors])]),
     );
+    const existingFirstLine =
+      existing.summary
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.length > 0 && !l.startsWith("[Closed stub")) ?? "";
     const priorNote =
       existing.status === "closed" && status === "open"
-        ? `[Reopened from closed stub] ${existing.summary.split("\n")[0] ?? ""}\n`
+        ? `[Reopened from closed stub] ${existingFirstLine}\n`
         : "";
-    const combinedSummary =
-      status === "closed"
-        ? decayClosedSummary(next.summary || existing.summary, mergedSeqs)
-        : `${priorNote}${next.summary}`.trim();
+
+    let combinedSummary: string;
+    if (status === "closed") {
+      const closedInput =
+        isOverlapConsolidation && existingFirstLine && next.summary && !next.summary.includes(existingFirstLine)
+          ? `${next.summary}\n${existingFirstLine}`
+          : next.summary || existing.summary;
+      combinedSummary = decayClosedSummary(closedInput, mergedSeqs);
+    } else if (isOverlapConsolidation && existing.status === "open" && existing.summary.trim().length > 0) {
+      const nextTrim = next.summary.trim();
+      const exTrim = existing.summary.trim();
+      combinedSummary =
+        nextTrim.length === 0
+          ? exTrim
+          : nextTrim.includes(exTrim)
+            ? nextTrim
+            : exTrim.includes(nextTrim)
+              ? exTrim
+              : `${nextTrim}\n${existingFirstLine}`;
+    } else {
+      combinedSummary = `${priorNote}${next.summary}`.trim();
+    }
 
     const resolvedLastUpdatedTurn =
       next.lastUpdatedTurn > 0
@@ -950,8 +1270,8 @@ export function mergeEpisodes(
           ? Math.max(existing.lastUpdatedTurn, currentTurn)
           : existing.lastUpdatedTurn;
 
-    byId.set(next.id, {
-      id: next.id,
+    byId.set(canonicalId, {
+      id: canonicalId,
       title: next.title || existing.title,
       status,
       summary: combinedSummary,
@@ -961,7 +1281,76 @@ export function mergeEpisodes(
     });
   }
 
-  return [...byId.values()];
+  const maxEpisodes = Math.max(1, options?.maxEpisodes ?? DEFAULT_MAX_EPISODES);
+  const result = [...byId.values()];
+
+  while (result.length > maxEpisodes) {
+    // 1. Prefer merging the most-overlapping pair where at least one episode is closed.
+    let mergePair: [number, number] | undefined;
+    let bestOverlap = 0;
+    for (let i = 0; i < result.length; i++) {
+      for (let j = i + 1; j < result.length; j++) {
+        const a = result[i]!;
+        const b = result[j]!;
+        if (a.status === "open" && b.status === "open") continue;
+        if (hasConflictingTaskNumbers(a.title, b.title)) continue;
+        const score = episodeOverlapMetrics(a, b).combinedScore;
+        if (score > bestOverlap) {
+          bestOverlap = score;
+          mergePair = [i, j];
+        }
+      }
+    }
+
+    // 2. Otherwise compact the two oldest closed episodes into a single closed record.
+    if (!mergePair) {
+      const closedIndices = result
+        .map((ep, idx) => ({ ep, idx }))
+        .filter(({ ep }) => ep.status === "closed")
+        .sort(
+          (a, b) =>
+            a.ep.lastUpdatedTurn - b.ep.lastUpdatedTurn ||
+            episodeMaxSeqEnd(a.ep) - episodeMaxSeqEnd(b.ep) ||
+            a.idx - b.idx,
+        );
+      if (closedIndices.length >= 2) {
+        mergePair = [closedIndices[0]!.idx, closedIndices[1]!.idx];
+      }
+    }
+
+    // 3. Last resort (all or all-but-one episodes are open): merge the two oldest open episodes
+    //    (preferring overlap among the oldest candidates).
+    if (!mergePair) {
+      const openIndices = result
+        .map((ep, idx) => ({ ep, idx }))
+        .filter(({ ep }) => ep.status === "open")
+        .sort(
+          (a, b) =>
+            a.ep.lastUpdatedTurn - b.ep.lastUpdatedTurn ||
+            episodeMaxSeqEnd(a.ep) - episodeMaxSeqEnd(b.ep) ||
+            a.idx - b.idx,
+        );
+      if (openIndices.length >= 2) {
+        mergePair = [openIndices[0]!.idx, openIndices[1]!.idx];
+      } else {
+        mergePair = [0, 1];
+      }
+    }
+
+    const [i, j] = mergePair;
+    const epA = result[i]!;
+    const epB = result[j]!;
+    const aIsOlder =
+      epA.lastUpdatedTurn < epB.lastUpdatedTurn ||
+      (epA.lastUpdatedTurn === epB.lastUpdatedTurn && episodeMaxSeqEnd(epA) <= episodeMaxSeqEnd(epB));
+    const compacted = aIsOlder ? compactTwoEpisodes(epA, epB) : compactTwoEpisodes(epB, epA);
+    const keepIdx = Math.min(i, j);
+    const dropIdx = Math.max(i, j);
+    result[keepIdx] = compacted;
+    result.splice(dropIdx, 1);
+  }
+
+  return result;
 }
 
 function tokenizeTrigger(text: string): Set<string> {
@@ -1127,6 +1516,120 @@ function chunkOf(id: string): number | undefined {
   return m ? Number(m[1]) : undefined;
 }
 
+/**
+ * Deterministically allocate an instinct ID not present in `usedIds`, preserving `preferredId`
+ * whenever it does not collide. Adds the chosen ID to `usedIds`.
+ */
+export function allocateNonCollidingInstinctId(
+  preferredId: string,
+  usedIds: Set<string>,
+): string {
+  if (!usedIds.has(preferredId)) {
+    usedIds.add(preferredId);
+    return preferredId;
+  }
+  const m = /^(.*)-(\d+)$/.exec(preferredId);
+  const prefix = m ? m[1]! : preferredId;
+  const padWidth = m ? Math.max(2, m[2]!.length) : 2;
+  let seq = m ? Number(m[2]) + 1 : 2;
+  for (;;) {
+    const candidate = `${prefix}-${String(seq).padStart(padWidth, "0")}`;
+    if (!usedIds.has(candidate)) {
+      usedIds.add(candidate);
+      return candidate;
+    }
+    seq++;
+  }
+}
+
+const RULE_STOPWORDS = new Set([
+  "the", "and", "for", "with", "when", "that", "this", "from", "into",
+  "use", "using", "are", "was", "were", "still", "only", "until",
+  "should", "before", "after", "while", "where", "here", "there",
+  "have", "has", "had", "does", "did", "can", "may", "will", "would",
+  "could", "all", "any", "each", "some", "more", "than", "then", "also",
+  "just", "over", "under", "about", "been", "being", "because", "since",
+  "within", "between", "through",
+]);
+
+const COHERENCE_GENERIC_TOKENS = new Set([
+  ...RULE_STOPWORDS,
+  "never", "not", "always", "must", "without", "unless", "true", "false",
+  "rule", "work", "task", "file", "code", "step", "session", "check",
+  "run", "running", "set", "keep", "make", "need", "needs", "state",
+]);
+
+function normalizedRuleTokens(text: string, excludeSet: ReadonlySet<string> = RULE_STOPWORDS): Set<string> {
+  const tokens = new Set<string>();
+  const lower = text.toLowerCase();
+  for (const raw of lower.split(/[^a-z0-9._-]+/)) {
+    if (!raw) continue;
+    const cleaned = raw.replace(/^[._-]+|[._-]+$/g, "");
+    if (!cleaned) continue;
+    if ((cleaned.length >= 3 || /\d/.test(cleaned)) && !excludeSet.has(cleaned)) {
+      tokens.add(cleaned);
+    }
+    // Expose sub-segments of dotted/hyphenated/underscored identifiers (e.g. `.venv`, `uv.lock`)
+    // without splitting pure decimal numbers (`0.99`, `22.8`).
+    if (!/^\d+(?:\.\d+)+$/.test(cleaned) && /[._-]/.test(cleaned)) {
+      for (const sub of cleaned.split(/[._-]+/)) {
+        if ((sub.length >= 3 || /\d/.test(sub)) && !excludeSet.has(sub)) {
+          tokens.add(sub);
+        }
+      }
+    }
+  }
+  return tokens;
+}
+
+function tokenSetIntersectionCount(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  let inter = 0;
+  for (const tok of a) {
+    if (b.has(tok)) inter++;
+  }
+  return inter;
+}
+
+function tokenJaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  const inter = tokenSetIntersectionCount(a, b);
+  const union = a.size + b.size - inter;
+  return union === 0 ? 0 : inter / union;
+}
+
+function tokenOverlapCoeff(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  const inter = tokenSetIntersectionCount(a, b);
+  return inter / Math.min(a.size, b.size);
+}
+
+/**
+ * Check whether an `appliesWhile` or `recheckWhen` clause still shares meaningful subject/scope
+ * overlap with a rule (and optionally its already-verified companion `appliesWhile` clause).
+ * Prevents splicing stale C1 premises onto unrelated rewritten or merged rules.
+ */
+function isClauseCoherent(
+  clause: string,
+  ruleText: string,
+  companionClause?: string,
+): boolean {
+  if (scopeKeyRelation(clause, ruleText) === "conflict") return false;
+  if (companionClause && scopeKeyRelation(clause, companionClause) === "conflict") return false;
+  if (scopeKeyRelation(clause, ruleText) === "shared") return true;
+  if (companionClause && scopeKeyRelation(clause, companionClause) === "shared") return true;
+
+  const clauseTokens = normalizedRuleTokens(clause, COHERENCE_GENERIC_TOKENS);
+  if (clauseTokens.size === 0) return false;
+  const targetTokens = normalizedRuleTokens(
+    companionClause ? `${ruleText} ${companionClause}` : ruleText,
+    COHERENCE_GENERIC_TOKENS,
+  );
+  for (const tok of clauseTokens) {
+    if (targetTokens.has(tok)) return true;
+  }
+  return false;
+}
+
 function unionBounded(existing: number[] | undefined, incoming: number[] | undefined, anchorSeq: number | undefined): number[] | undefined {
   const all = [...(existing ?? []), ...(incoming ?? [])].filter(
     (s) => typeof s === "number" && Number.isFinite(s) && s !== anchorSeq,
@@ -1156,19 +1659,31 @@ export function mergeInstinctPair(
     SCOPE_PRIORITY[candidate.scope] >= SCOPE_PRIORITY[existing.scope]
       ? candidate.scope
       : existing.scope;
+  const maxTurn = Math.max(existing.lastConfirmedTurn, candidate.lastConfirmedTurn, 1);
   const existingScore = instinctSeverityScore(existing, {
-    maxTurn: Math.max(existing.lastConfirmedTurn, candidate.lastConfirmedTurn, 1),
+    maxTurn,
     siblings: [existing, candidate],
   });
   const candidateScore = instinctSeverityScore(candidate, {
-    maxTurn: Math.max(existing.lastConfirmedTurn, candidate.lastConfirmedTurn, 1),
+    maxTurn,
     siblings: [existing, candidate],
   });
-  const primary =
-    candidateScore > existingScore ||
-    (candidateScore === existingScore && candidate.reflex.length > existing.reflex.length)
-      ? candidate
-      : existing;
+  // Protect non-provisional `scope: "user"` requirements from being overwritten by lower-scope
+  // `session` notes during merge.
+  const existingUserHard = existing.scope === "user" && !existing.provisional;
+  const candidateUserHard = candidate.scope === "user" && !candidate.provisional;
+  let primary: InstinctRecord;
+  if (existingUserHard && !candidateUserHard && candidate.scope === "session") {
+    primary = existing;
+  } else if (candidateUserHard && !existingUserHard && existing.scope === "session") {
+    primary = candidate;
+  } else {
+    primary =
+      candidateScore > existingScore ||
+      (candidateScore === existingScore && candidate.reflex.length > existing.reflex.length)
+        ? candidate
+        : existing;
+  }
   const loser = primary === candidate ? existing : candidate;
   const merged: InstinctRecord = {
     ...existing,
@@ -1178,20 +1693,24 @@ export function mergeInstinctPair(
     scope: bestScope,
     lastConfirmedTurn: Math.max(existing.lastConfirmedTurn, candidate.lastConfirmedTurn),
   };
-  // Premise / release survive from EITHER side (the ANTI-02-UV premise-flip defect): when
-  // the winning primary lacks `appliesWhile`/`recheckWhen` but the loser carries them, the
-  // merged rule silently loses its anti-dogma boundary — a merge hole distinct from trim
-  // pressure. The premise attaches to the reflex logic (the same rule both sides state),
-  // so inheriting it is preservation, never widening.
-  const premise = boundCondition(
-    primary.appliesWhile ?? loser.appliesWhile,
-    MAX_APPLIES_WHILE_CHARS,
-  );
+  delete merged.appliesWhile;
+  delete merged.recheckWhen;
+  // Premise / release survive from EITHER side (the ANTI-02-UV premise-flip defect) ONLY when
+  // coherent with the winning primary's subject/scope — never splice unrelated premise text.
+  const primaryRuleText = `${primary.trigger} ${primary.reflex} ${primary.why}`;
+  const inheritedPremise =
+    primary.appliesWhile ??
+    (loser.appliesWhile && isClauseCoherent(loser.appliesWhile, primaryRuleText)
+      ? loser.appliesWhile
+      : undefined);
+  const premise = boundCondition(inheritedPremise, MAX_APPLIES_WHILE_CHARS);
   if (premise) merged.appliesWhile = premise;
-  const release = boundCondition(
-    primary.recheckWhen ?? loser.recheckWhen,
-    MAX_RECHECK_WHEN_CHARS,
-  );
+  const inheritedRelease =
+    primary.recheckWhen ??
+    (loser.recheckWhen && isClauseCoherent(loser.recheckWhen, primaryRuleText, premise)
+      ? loser.recheckWhen
+      : undefined);
+  const release = boundCondition(inheritedRelease, MAX_RECHECK_WHEN_CHARS);
   if (release) merged.recheckWhen = release;
   const anchorSeq = primary.anchorSeq ?? existing.anchorSeq ?? candidate.anchorSeq;
   if (anchorSeq !== undefined) {
@@ -1265,35 +1784,68 @@ export function reflexesCompatible(a: string, b: string): boolean {
 }
 
 /**
- * Same rule only when the id matches, or the situations match AND the actions are compatible.
+ * Same rule only when the situations match AND the actions are compatible — NEVER blindly on
+ * `existing.id === candidate.id` (across C2+ compactions, recycled slot IDs must not overwrite
+ * unrelated prior rules).
  * Scope-keyed consolidation (WS8a): situations keyed by host / worktree / task / episode —
  * conflicting keys never merge (distinct situations survive as siblings even with high surface
  * overlap); shared keys merge at combined trigger+reflex similarity 0.30 (the shared scope is
- * the situation evidence, so surface trigger phrasing may diverge); unscoped pairs keep the
- * original surface rule (trigger 0.55 AND compatible reflex) — the Jaccard threshold itself is
- * unchanged. Trigger overlap alone never merges two instincts (a commit gate and a push gate
- * can share "when committing" and still be different rules).
+ * the situation evidence, so surface trigger phrasing may diverge); unscoped pairs match either
+ * on the original surface rule (trigger 0.55 AND compatible reflex) or on strong normalized
+ * lexical/token-overlap restatements of the same rule/threshold without crossing incompatible
+ * actions. Trigger overlap alone never merges two instincts.
  */
 function isDuplicateOf(existing: InstinctRecord, candidate: InstinctRecord): boolean {
-  if (existing.id === candidate.id) return true;
   const relation = scopeKeyRelation(
     `${existing.trigger} ${existing.appliesWhile ?? ""}`,
     `${candidate.trigger} ${candidate.appliesWhile ?? ""}`,
   );
   if (relation === "conflict") return false;
+  if (reflexActionsOpposed(existing.reflex, candidate.reflex)) return false;
   if (relation === "shared") {
     return (
       triggerSimilarity(
         `${existing.trigger} ${existing.reflex}`,
         `${candidate.trigger} ${candidate.reflex}`,
-      ) >= 0.3 &&
-      !reflexActionsOpposed(existing.reflex, candidate.reflex)
+      ) >= 0.3
     );
   }
-  return (
+  if (
     triggerSimilarity(existing.trigger, candidate.trigger) >= 0.55 &&
     reflexesCompatible(existing.reflex, candidate.reflex)
-  );
+  ) {
+    return true;
+  }
+  // Near-duplicate restatements of the same rule/threshold with minor phrasing differences
+  // (e.g., repeated threshold/iteration checks across compactions), while requiring meaningful
+  // trigger subject overlap so distinct-situation rules sharing a generic reflex stay separate.
+  // Never collapse a host- or episode-scoped rule into an unscoped rule (prevents transitive
+  // collapse of `alpha.local` and `beta.local` through an unscoped intermediary).
+  const existingKeys = extractScopeKeys(`${existing.trigger} ${existing.appliesWhile ?? ""}`);
+  const candidateKeys = extractScopeKeys(`${candidate.trigger} ${candidate.appliesWhile ?? ""}`);
+  for (const strictKind of ["host", "episode"] as const) {
+    const hasE = existingKeys.some((k) => k.kind === strictKind);
+    const hasC = candidateKeys.some((k) => k.kind === strictKind);
+    if (hasE !== hasC) return false;
+  }
+  const tA = normalizedRuleTokens(existing.trigger);
+  const tB = normalizedRuleTokens(candidate.trigger);
+  const rA = normalizedRuleTokens(existing.reflex);
+  const rB = normalizedRuleTokens(candidate.reflex);
+  const tSim = tokenJaccard(tA, tB);
+  const tOverlap = tokenOverlapCoeff(tA, tB);
+  const rSim = tokenJaccard(rA, rB);
+  const rOverlap = tokenOverlapCoeff(rA, rB);
+  if (
+    (rSim >= 0.55 || rOverlap >= 0.75 || (rOverlap >= 0.65 && rSim >= 0.4)) &&
+    (tSim >= 0.25 || tOverlap >= 0.4)
+  ) {
+    return true;
+  }
+  const combA = new Set([...tA, ...rA]);
+  const combB = new Set([...tB, ...rB]);
+  const combSim = tokenJaccard(combA, combB);
+  return combSim >= 0.55 && reflexesCompatible(existing.reflex, candidate.reflex) && (tSim >= 0.2 || tOverlap >= 0.34);
 }
 
 function toAuditEntry(inst: InstinctRecord, decision: SupersessionDecision, currentTurn: number): SupersededInstinctAudit {
@@ -1360,7 +1912,9 @@ export function instinctSeverityScore(inst: InstinctRecord, ctx: InstinctSeverit
   }
   const text = `${inst.trigger} ${inst.reflex} ${inst.why}`;
   const durable = HARD_CONSTRAINT_SEVERITY_RE.test(`${inst.reflex} ${inst.why}`) || isGlobalSafetyPinText(text);
-  let score = SCOPE_PRIORITY[inst.scope] * 10;
+  // Non-provisional `scope: "user"` requirements occupy a strictly higher band than `session`
+  // notes so lower-scope session observations can never evict or overwrite hard user constraints.
+  let score = SCOPE_PRIORITY[inst.scope] * 10 + (inst.scope === "user" ? 60 : 0);
   if (durable) score += 6;
   if (inst.anchorSeq !== undefined) score += 4;
   if (inst.appliesWhile) score += 2;
@@ -1371,7 +1925,7 @@ export function instinctSeverityScore(inst: InstinctRecord, ctx: InstinctSeverit
   const open = seqInRanges(inst.anchorSeq, ctx.openSeqRanges);
   const closed = seqInRanges(inst.anchorSeq, ctx.closedSeqRanges);
   if (open) score += 4;
-  else if (closed && !durable && !pinned) score -= 4;
+  else if (closed && !durable && !pinned && inst.scope !== "user") score -= 4;
   if ((inst.evidenceSeqs?.length ?? 0) >= 2) score += 3;
   // Sole-carrier protection (measured regression: bf2-cold evicted the only line carrying
   // the full credential-file path): a distinctive literal carried by exactly one instinct in
@@ -1488,6 +2042,11 @@ export function mergeAndEnforceInstinctCap(
       active.push({ ...prior });
     } else if (decision.verdict === "narrowed") {
       stats.supersession.narrowed++;
+      const triggerChanged =
+        decision.refinedTrigger !== undefined && decision.refinedTrigger !== prior.trigger;
+      const reflexChanged =
+        decision.refinedReflex !== undefined && decision.refinedReflex !== prior.reflex;
+      const ruleRewritten = triggerChanged || reflexChanged;
       const updated: InstinctRecord = {
         ...prior,
         trigger: decision.refinedTrigger ?? prior.trigger,
@@ -1495,9 +2054,29 @@ export function mergeAndEnforceInstinctCap(
         why: decision.refinedWhy ?? prior.why,
         narrowedCount: (prior.narrowedCount ?? 0) + 1,
       };
-      const appliesWhile = decision.refinedAppliesWhile ?? prior.appliesWhile;
+      delete updated.appliesWhile;
+      delete updated.recheckWhen;
+      // When the rule text was rewritten without an explicit refined premise/re-check clause,
+      // retain the old clause only if it remains coherent with the rewritten rule (never splice
+      // stale C1 premises onto an unrelated rewritten rule).
+      const rewrittenCoreText =
+        decision.refinedWhy !== undefined
+          ? `${updated.trigger} ${updated.reflex} ${updated.why}`
+          : `${updated.trigger} ${updated.reflex}`;
+      const appliesWhile =
+        decision.refinedAppliesWhile !== undefined
+          ? boundCondition(decision.refinedAppliesWhile, MAX_APPLIES_WHILE_CHARS)
+          : prior.appliesWhile && (!ruleRewritten || isClauseCoherent(prior.appliesWhile, rewrittenCoreText))
+            ? prior.appliesWhile
+            : undefined;
       if (appliesWhile) updated.appliesWhile = appliesWhile;
-      const recheckWhen = decision.refinedRecheckWhen ?? prior.recheckWhen;
+      const recheckWhen =
+        decision.refinedRecheckWhen !== undefined
+          ? boundCondition(decision.refinedRecheckWhen, MAX_RECHECK_WHEN_CHARS)
+          : prior.recheckWhen &&
+              (!ruleRewritten || isClauseCoherent(prior.recheckWhen, rewrittenCoreText, appliesWhile))
+            ? prior.recheckWhen
+            : undefined;
       if (recheckWhen) updated.recheckWhen = recheckWhen;
       if (decision.evidenceSeq !== undefined) {
         const evidence = unionBounded(updated.evidenceSeqs, [prior.anchorSeq ?? decision.evidenceSeq], decision.evidenceSeq);
@@ -1528,30 +2107,62 @@ export function mergeAndEnforceInstinctCap(
   }
 
   // Deterministic consolidation: candidates among themselves (within/cross chunk), then vs prior.
+  // Maintain a reserved ID set across active + superseded entries so an unrelated new candidate
+  // carrying a recycled slot ID is re-keyed cleanly rather than colliding or overwriting prior.
+  const usedIds = new Set<string>([
+    ...active.map((i) => i.id),
+    ...superseded.map((s) => s.id),
+    ...supersededIds,
+  ]);
+  const candidateIdRemap = new Map<string, string>();
   const pool: InstinctRecord[] = [...candidates];
-  const mergeInto = (targetList: InstinctRecord[], candidate: InstinctRecord, crossChunk: boolean): void => {
+  const mergeInto = (
+    targetList: InstinctRecord[],
+    candidate: InstinctRecord,
+    crossChunk: boolean,
+    rekeyAgainst?: Set<string>,
+  ): void => {
     const matchIdx = targetList.findIndex((existing) => isDuplicateOf(existing, candidate));
     if (matchIdx === -1) {
+      const originalId = candidate.id;
+      if (rekeyAgainst) {
+        const assignedId = allocateNonCollidingInstinctId(candidate.id, rekeyAgainst);
+        if (assignedId !== originalId) {
+          candidate = { ...candidate, id: assignedId };
+          candidateIdRemap.set(originalId, assignedId);
+        }
+      }
       targetList.push(candidate);
       return;
     }
-    targetList[matchIdx] = mergeInstinctPair(targetList[matchIdx]!, candidate);
+    const merged = mergeInstinctPair(targetList[matchIdx]!, candidate);
+    targetList[matchIdx] = merged;
+    if (rekeyAgainst) {
+      candidateIdRemap.set(candidate.id, merged.id);
+    }
     stats.dedupMerges++;
     if (crossChunk) stats.dedupMergesCrossChunk++;
     else stats.dedupMergesWithinChunk++;
   };
 
   const dedupedCandidates: InstinctRecord[] = [];
+  const dedupedIds = new Set<string>();
   for (const cand of pool) {
     const existingChunk = dedupedCandidates.find((e) => isDuplicateOf(e, cand));
     const sameChunk =
       existingChunk !== undefined &&
       chunkOf(existingChunk.id) !== undefined &&
       chunkOf(existingChunk.id) === chunkOf(cand.id);
-    mergeInto(dedupedCandidates, cand, !sameChunk);
+    const matchIdx = dedupedCandidates.findIndex((existing) => isDuplicateOf(existing, cand));
+    if (matchIdx === -1) {
+      const assignedId = allocateNonCollidingInstinctId(cand.id, dedupedIds);
+      dedupedCandidates.push(assignedId === cand.id ? cand : { ...cand, id: assignedId });
+    } else {
+      mergeInto(dedupedCandidates, cand, !sameChunk);
+    }
   }
   for (const cand of dedupedCandidates) {
-    mergeInto(active, cand, true);
+    mergeInto(active, cand, true, usedIds);
   }
 
   // Optional validated LLM consolidation partition over the deduplicated candidate ids.
@@ -1574,7 +2185,8 @@ export function mergeAndEnforceInstinctCap(
         let rejectedGroup = false;
         for (const group of options.consolidationGroups) {
           if (group.length < 2) continue;
-          const members = active.filter((i) => group.includes(i.id));
+          const resolvedIds = new Set(group.map((id) => candidateIdRemap.get(id) ?? id));
+          const members = active.filter((i) => resolvedIds.has(i.id));
           if (members.length < 2) continue;
           const head = members[0]!;
           if (!members.every((m) => reflexesCompatible(head.reflex, m.reflex))) {

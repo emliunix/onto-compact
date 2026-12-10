@@ -763,6 +763,8 @@ export interface CacheLifecyclePolicy {
    */
   hotFallbackWorkBudgetMs: number;
   maxInstincts: number;
+  /** Maximum retained episodes across multi-compaction merges (default 8). */
+  maxEpisodes?: number;
   maxCheckpointTokens: number;
   maxPinTokens: number;
   maxTotalPinTokens: number;

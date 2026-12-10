@@ -259,4 +259,121 @@ describe("projector", () => {
     expect(rendered).toContain("subagent:worker-202");
     expect(rendered).toContain("/tmp/repo-task-202");
   });
+
+  it("excludes compact-checkpoint and <compacted-summary> messages from StepCard userExcerpts while keeping the latest priorCheckpointText", () => {
+    const jsonl = [
+      JSON.stringify({
+        type: "session",
+        version: 4,
+        id: "sess-ckpt-exclude",
+        createdAt: 1000,
+        cwd: "/app",
+        delegationDepth: 0,
+      }),
+      JSON.stringify({
+        type: "system/message",
+        seq: 1,
+        time: 1001,
+        surfaceOp: "append",
+        data: { turn: 1, step: 1, message: { role: "system", content: [{ type: "text", text: "System prompt" }] } },
+      }),
+      JSON.stringify({ type: "turn/start", seq: 2, time: 1002, data: { turn: 1 } }),
+      JSON.stringify({
+        type: "user/message",
+        seq: 10,
+        time: 1010,
+        surfaceOp: "append",
+        data: {
+          role: "user",
+          source: { kind: "compact-checkpoint" },
+          content: [{ type: "text", text: "<compacted-summary>\nC1_OLDER_CHECKPOINT\n</compacted-summary>" }],
+        },
+      }),
+      JSON.stringify({
+        type: "user/message",
+        seq: 20,
+        time: 1020,
+        surfaceOp: "append",
+        data: {
+          role: "user",
+          source: { kind: "user" },
+          content: [{ type: "text", text: "Preamble\n<compacted-summary>\nC2_LATEST_CHECKPOINT\n</compacted-summary>" }],
+        },
+      }),
+      JSON.stringify({
+        type: "user/message",
+        seq: 25,
+        time: 1025,
+        surfaceOp: "append",
+        data: {
+          role: "user",
+          source: { kind: "user" },
+          content: [{ type: "text", text: "Compile /app/doom for mips1 without FPU." }],
+        },
+      }),
+      JSON.stringify({ type: "step/start", seq: 26, time: 1026, data: { turn: 1, step: 1 } }),
+      JSON.stringify({
+        type: "assistant/message",
+        seq: 27,
+        time: 1027,
+        surfaceOp: "append",
+        data: {
+          turn: 1,
+          step: 1,
+          message: { role: "assistant", content: [{ type: "text", text: "Building doomgeneric_mips now." }] },
+        },
+      }),
+    ].join("\n");
+
+    const parsed = parseDshJsonl(jsonl);
+    const span = projectSessionSpan(parsed, { startSeq: 10, endSeq: 27 });
+
+    // Latest checkpoint wins (C2, not C1)
+    expect(span.priorCheckpointText).toContain("C2_LATEST_CHECKPOINT");
+    expect(span.priorCheckpointText).not.toContain("C1_OLDER_CHECKPOINT");
+    // Checkpoint messages are still accounted for in shadowedSeqs and route token count
+    expect(span.shadowedSeqs).toEqual([10, 20, 25, 27]);
+    expect(span.shadowedRouteTokenCount).toBeGreaterThan(30);
+    // Neither checkpoint text nor its seq may leak into StepCard userExcerpts or seqs
+    expect(span.cards).toHaveLength(1);
+    const card = span.cards[0]!;
+    expect(card.userExcerpts.map((u) => u.seq)).toEqual([25]);
+    expect(card.userExcerpts[0]!.fullText).toBe("Compile /app/doom for mips1 without FPU.");
+    expect(card.seqs).not.toContain(10);
+    expect(card.seqs).not.toContain(20);
+    expect(serializeStepCardForJev(card)).not.toContain("<compacted-summary>");
+    expect(serializeStepCardForJev(card)).not.toContain("C2_LATEST_CHECKPOINT");
+  });
+
+  it("projects zero StepCards from a checkpoint-only span while preserving priorCheckpointText and route tokens", () => {
+    const jsonl = [
+      JSON.stringify({
+        type: "session",
+        version: 4,
+        id: "sess-ckpt-only",
+        createdAt: 1000,
+        cwd: "/app",
+        delegationDepth: 0,
+      }),
+      JSON.stringify({
+        type: "user/message",
+        seq: 225,
+        time: 2000,
+        surfaceOp: "replace",
+        data: {
+          role: "user",
+          source: { kind: "compact-checkpoint" },
+          content: [{ type: "text", text: "<compacted-summary>\n## Episodes\n### ep-1 — Build MIPS (open; seq 1..100)\n</compacted-summary>" }],
+        },
+      }),
+    ].join("\n");
+
+    const parsed = parseDshJsonl(jsonl);
+    const span = projectSessionSpan(parsed, { startSeq: 225, endSeq: 225, shadowedSeqs: [225] });
+
+    expect(span.cards).toHaveLength(0);
+    expect(span.shadowedSeqs).toEqual([225]);
+    expect(span.shadowedRouteTokenCount).toBeGreaterThan(0);
+    expect(span.priorCheckpointText).toContain("Build MIPS");
+  });
 });

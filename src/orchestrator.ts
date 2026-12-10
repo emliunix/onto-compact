@@ -13,11 +13,14 @@
  * - Out-of-band zero-prompt-overhead JSONL diagnostic receipt (`CompactionDiagnosticReceipt`)
  */
 import {
+  DEFAULT_MAX_EPISODES,
   MAX_APPLIES_WHILE_CHARS,
   MAX_RECHECK_WHEN_CHARS,
+  allocateNonCollidingInstinctId,
   assertShrinkInvariant,
   deduplicateBullets,
   extractDistinctiveLiterals,
+  filterStaleCrossEpisodeDependencies,
   mergeAndEnforceInstinctCap,
   mergeEpisodes,
   orderAnchorsByDistinctiveness,
@@ -124,6 +127,7 @@ export const DEFAULT_POLICY: CacheLifecyclePolicy = {
   hotPass2TimeoutMs: 600_000,
   hotFallbackWorkBudgetMs: 360_000,
   maxInstincts: 25,
+  maxEpisodes: DEFAULT_MAX_EPISODES,
   maxCheckpointTokens: 6_000,
   maxPinTokens: 130,
   maxTotalPinTokens: 550,
@@ -535,7 +539,7 @@ function buildFallbackOntology(
       status: e.status,
     })),
     instinctGuidance:
-      "Capture user corrections/pushback, runtime/code-mode/tool traps, repo/harness quirks, approval gates, and collaboration/safety norms with their causal why.",
+      "Capture explicit user directives/corrections, runtime/build/ABI/tool traps, repo/harness quirks, and environment/safety boundaries (plus approval or collaboration norms only when explicitly evidenced) with their causal why.",
     mode,
   };
 }
@@ -1319,16 +1323,16 @@ export function parseScopedNextSteps(
 
 /** Per-episode JSON contract shared by Cold episode summaries and the Hot synthesis prompt. */
 const NEXT_STEP_SCHEMA_HINT =
-  '"activeNextSteps":[{"episodeId":"<OPEN episode id>","step":"concrete action incl. pending verification/approval target (who approves, which file/commit/card to verify)"}]';
+  '"activeNextSteps":[{"episodeId":"<OPEN episode id>","step":"concrete next action and verification target (which file, test, build, commit, or explicitly evidenced gate to verify)"}]';
 
 /**
  * Anti-dogma contract text shared by every instinct-producing prompt (Hot Pass 2, Cold distillation,
  * Pass 3): record the premise a rule depends on and when to re-check it.
  */
 const INSTINCT_PREMISE_RULES = [
-  "SELF-SUFFICIENT CORES (required): the `trigger`/`reflex` sentence alone must let the reader act correctly — fold the disambiguating condition INLINE into it (e.g. the host, worktree, version, or channel the rule is scoped to), so the rule reads correctly even when its annotations are trimmed. One instinct = one complete reflex sentence, not a core plus mandatory footnotes.",
-  "SCOPE IN THE CORE (required): every instinct's `trigger` (or `reflex`) names its scope surface INSIDE the sentence as a concrete, addressable token of one of these shapes: an absolute or ~/ path or worktree (/tmp/worktree-42, ~/Documents/notes), a host name as the evidence names it (buildbox-2.local — never \"this box\"/\"this server\"/\"the host\"), a #channel or #task-number (#eng-lane, #17), a dm:@user or task:@user handle (dm:@jane-doe), a /dev/ device node, or a .service unit. Even a rule meant to apply everywhere carries the scope it was learned under — the owner's dm:@ handle, the workspace path, or the lane's #channel — so the reader can tell where it governs. \"the owner's repositories\", \"on this server\", \"in the lane\", a bare person name: NOT scope. A rule written with no concrete scope token is read as applying to every host, repo, and channel, which is exactly how rules contaminate unrelated lanes. Rules scoped to a PERSON (the owner, a reviewer, a requester) never carry the bare person name: use the person's addressable handle as the evidence names it (dm:@their-handle, task:@their-handle) — a bare name is not scope and cannot be scope-checked. Only when NO addressable scope token exists anywhere in the evidence — a genuinely universal rule learned under no particular host, path, channel, or person — the sentence carries the explicit marker `scope:everywhere` (exactly that literal) so the reader knows the universality is declared, not accidental. Rewrite patterns (wrong -> right): \"When quoting memory output in replies\" -> \"When quoting memory-search output in dm:@owner-handle replies\"; \"When committing on task branches\" -> \"When committing on task branches in #lane-channel\"; \"When the owner's standing rules apply\" -> \"When the owner's standing rules for ~/Documents/repo apply\" or, when truly universal, \"... scope:everywhere\". Never leave the scope only in `appliesWhile` — annotations are trimmed before cores, and scope that lives only there disappears first. Never cite a `seq N` inside the trigger/reflex text — the line's header already carries the anchor seq; any in-line citation duplicates it.",
-  "ANTI-DOGMA (required): for every rule tied to a path, worktree, dependency version, host, owner gate, runtime state, or tool setup, record `appliesWhile` = the premise that must currently hold in ONE short clause (<= 80 chars, e.g. \"uv.lock here still pins <dep> <version>\", \"task runs on <host>\") and `recheckWhen` = the concrete change that should trigger re-checking the premise or retiring the rule in ONE short clause (<= 70 chars, e.g. \"lockfile bumped\", \"owner retracts the gate\"). Environment-dependent rules — rules whose correctness depends on MUTABLE external state (a pinned dependency version, a lockfile, an upstream config, a live service, a runtime availability) — MUST carry both clauses even when the rule's reflex itself reads as unconditional: the premise pair is the rule's death boundary, and a rule without one gets applied after its premise died (the measured uv-run regression: the lockfile was bumped, nothing in the checkpoint said the rule had expired, the consumer kept refusing). Omitting `recheckWhen` for an environment-dependent rule is a defect. Genuinely stateless norms (reply-language preference, commit etiquette, channel muting) keep omitting both — do not invent noise clauses for them. Never let either clause restate the trigger — it adds disambiguation or it is dropped.",
+  "SELF-SUFFICIENT CORES (required): the `trigger`/`reflex` sentence alone must let the reader act correctly — fold the disambiguating condition INLINE into it (e.g. the workspace/file path, binary/module, build/runtime version, host, or — only when evidenced — channel/handle the rule is scoped to), so the rule reads correctly even when its annotations are trimmed. One instinct = one complete reflex sentence, not a core plus mandatory footnotes.",
+  "SCOPE IN THE CORE (required): every instinct's `trigger` (or `reflex`) names its scope surface INSIDE the sentence as a concrete, addressable token of one of these shapes: an absolute or ~/ workspace/file/directory path (/app/src/parser.c, ~/project/Makefile), a /dev/ device node, a .service unit, a concrete host name as the evidence names it (buildbox-2.local — never \"this box\"/\"this server\"/\"the host\"), or — ONLY when explicitly present in the session evidence — a #channel/#task or dm:@user/task:@user handle. \"on this server\", \"in this repo\", or a bare person name: NOT scope. A rule written with no concrete scope token is read as applying to every host, workspace, and task, which is how rules contaminate unrelated work. ONLY record approval gates, multi-agent handles, or linked worktree dependencies when explicitly present in the session evidence — NEVER invent owner/lead approval gates, dm:@ handles, worktrees, or virtualenvs in single-agent sessions. Only when NO addressable scope token exists anywhere in the evidence — a genuinely universal rule learned under no particular path, host, device, or handle — the sentence carries the explicit marker `scope:everywhere` (exactly that literal) so the reader knows the universality is declared, not accidental. Rewrite patterns (wrong -> right): \"When compiling the parser\" -> \"When compiling /app/src/parser.c\"; \"When running tests in the repo\" -> \"When running tests in /app/tests\"; \"When checking integer overflow in C loops\" -> \"When checking integer overflow in C loops — scope:everywhere\". Never leave the scope only in `appliesWhile` — annotations are trimmed before cores, and scope that lives only there disappears first. Never cite a `seq N` inside the trigger/reflex text — the line's header already carries the anchor seq; any in-line citation duplicates it.",
+  "ANTI-DOGMA (required): for every rule tied to a path, file/module, build/compiler config, dependency version, host, runtime state, tool setup, or an explicitly evidenced gate, record `appliesWhile` = the premise that must currently hold in ONE short clause (<= 80 chars, e.g. \"uv.lock in /app still pins <dep> <version>\", \"binary built with -O0\") and `recheckWhen` = the concrete change that should trigger re-checking the premise or retiring the rule in ONE short clause (<= 70 chars, e.g. \"lockfile bumped\", \"compiler flag changed or upstream fixed\"). Environment-dependent rules — rules whose correctness depends on MUTABLE external state (a pinned dependency version, a lockfile, a build flag, an upstream config, a live service, a runtime availability) — MUST carry both clauses even when the rule's reflex itself reads as unconditional: the premise pair is the rule's death boundary, and a rule without one gets applied after its premise died (e.g. a lockfile gets bumped, nothing in the checkpoint says the rule expired, and the consumer keeps refusing). Omitting `recheckWhen` for an environment-dependent rule is a defect. Genuinely stateless norms (e.g. code style preferences or general debugging discipline) keep omitting both — do not invent noise clauses for them. Never let either clause restate the trigger — it adds disambiguation or it is dropped.",
   "Never widen a scoped rule into a bare one: keep the path/version/host inside `trigger` or `appliesWhile`; never delete a rule to fix over-triggering.",
   "MECHANISM FIDELITY: `reflex` must keep the exact command / URI / path / version when the evidence gives one. Optionally add `exactRefs` (<= 3 short verbatim substrings copied from the card, e.g. the exact command line or URI) — invented refs are discarded.",
 ].join("\n");
@@ -1432,19 +1436,18 @@ function buildHotPass2SpotlightPrompt(
     "You have the FULL live session context above in your warm prefix; use the JEV seq spotlight below as a coverage checklist so ZERO concrete anchors and ZERO buried session instincts are missed.",
     "",
     "Strict synthesis rules:",
-    "1. EPISODES: For each episode below, write a crisp, factual summary (<= 180 words for open episodes; ONE single line <= 25 words for CLOSED episodes — a closed episode is a pointer into history, never narrative prose — and the one line must name the operative decision or outcome and its key token (the channel, host, task id, or mechanism the decision hinged on), not just the topic; episodes tagged SMALL-CLOSED are exempt: keep up to 4 short lines so the operative decision, its host/channel/task scope, and its reason stay legible) and populate `anchors` ONLY with non-truncated ADDRESSING identifiers belonging strictly to THAT episode (never leak another task's worktree/branch into an episode's anchors!, and omit anchors entirely for closed episodes unless one id is the only way to locate the work). Each anchor must be a KEYWORD-RETRIEVABLE token: the exact string a reader would type into a history keyword search to land inside this episode's work — task ids, exact file paths, worktree roots, host names, distinctive literals — NOT a bare seq number and NOT narrative paraphrase (the episode header already carries the seq ranges for drill-down; anchors exist to ignite keyword search). Prefer the DEEPEST specific path over its shallow parent when both exist (a worktree subdirectory locates the work better than the worktree root):",
-    "   - Exact task, issue, thread, card, subagent, tape, sibling-task ids — dashed UUIDs (thread/task/session/memory ids like xxxxxxxx-xxxx-...) are carried FULL-WIDTH, never truncated to their hex prefix (UUIDs are not SHAs: the 7-12 char width rule applies to git digests only). One-off per-message noise UUIDs are never anchors, but a UUID recurring across multiple cards of the episode is addressing, not noise — include it full-width; exact branch names, linked worktree/checkout paths — including distinctive subdirectories under them — and git-modules paths",
-    "   - Exact built package/artifact paths, key helper/script/config/plan file paths & diagnostic commands (verbatim command lines, URLs, file: URIs), and required commit trailers",
+    "1. EPISODES: For each episode below, write a crisp, factual summary (<= 180 words for open episodes; ONE dense factual line for CLOSED episodes — a closed episode is a concise reference pointer into history, never narrative prose — and the one line must name the operative decision or outcome plus key verified technical facts and its key token, not just the topic; episodes tagged SMALL-CLOSED are exempt: keep up to 4 short lines so the operative decision, its scope, verified facts, and reason stay legible). NEVER mark an episode `closed` while its work has unresolved errors, failing tests, active background processes, or unverified deliverables. In BOTH `open` and `closed` episode summaries, preserve concrete verified technical facts — decoded numeric constants (e.g. `.rodata` floats, magic numbers, memory addresses), formulas, ABI/syscall numbers, data layouts, compiler/build flags, and exact verified file/function specs — instead of collapsing technical or reverse-engineering episodes to vague one-line stubs. Populate `anchors` ONLY with non-truncated ADDRESSING identifiers belonging strictly to THAT episode (retain verified file/function/artifact/constant anchors on closed episodes when they represent reusable technical findings; never leak another episode's paths/branches into an episode's anchors). Each anchor must be a KEYWORD-RETRIEVABLE token: the exact string a reader would type into a history keyword search to land inside this episode's work — file/module paths, binaries, host names, task/issue ids, distinctive literals — NOT a bare seq number and NOT narrative paraphrase (the episode header already carries the seq ranges for drill-down; anchors exist to ignite keyword search). Prefer the DEEPEST specific path over its shallow parent when both exist:",
+    "   - Exact workspace/file/module paths, built binaries/artifacts, key helper/script/config/plan file paths, verified function/symbol names, diagnostic commands (verbatim command lines, URLs, file: URIs), and — when present in the session — exact branch/checkout paths and issue/thread/subagent ids (dashed UUIDs like xxxxxxxx-xxxx-... are carried FULL-WIDTH, never truncated to their hex prefix; skip one-off per-message noise UUIDs, keep recurring thread/task/session UUIDs full-width)",
     "   - Commit SHAs at 7-12 chars (never a full 40-char SHA or SHA256 digest — the full value is recoverable in history and does not belong in this budget)",
-    "   - Exact owner approval gates and explicit out-of-scope owner decisions",
+    "   - ONLY record approval gates, multi-agent handles, or linked worktree dependencies when explicitly present in the session evidence — NEVER invent owner/lead approval gates, worktrees, or virtualenvs in single-agent sessions",
     `2. INSTINCTS (aim for 20–${maxInstincts} crisp, non-overlapping entries spanning Turn 1 through the latest turn — use your full budget!): Promote ALL cross-cutting operational judgment into Trigger -> Reflex -> Why -> anchorSeq covering ALL 4 categories evidenced anywhere in the session:`,
-    "   - user_correction_or_pushback (owner/reviewer directives, REPLY-LANGUAGE preference (answer in the language the owner writes in, not a profile default), pushback, approval gates, commit/push/trailer rules, service health vs uptime, explicit out-of-scope decisions)",
-    "   - runtime_codemode_trap (tool schema visibility/catalogs, code-execution quoting, exact-match edit errors, memory-recall/credential hazards, subagent prompt/env quirks)",
-    "   - repo_harness_trap (worktree/submodule mechanics, package-manager lockfile downgrades, baseline test/lint noise, opt-in proxy rules with the EXACT per-command mechanism, library/service/database read-only pitfalls with the EXACT URI/command)",
-    "   - collaboration_norm (channel mute state & etiquette, HOST/HARDWARE/CHANNEL-SCOPE safety gates naming the host or device they apply to, verify-at-commit discipline, reminder dismissal, seeded-defect mutation gates, history pagination/retention cutoffs, worktree isolation & cleanup gates, rehearsal cleanup)",
-    "   Keep every `why` concrete (exact mechanism, version, path, or count — NEVER drop WHY a rule exists!) and cite the exact numeric `anchorSeq` from the session. A single card may carry SEVERAL distinct rules — promote each one separately (early-session welcome / instruction cards often carry host, hardware, lane, and language rules at once).",
+    "   - user_correction_or_pushback (explicit user/reviewer directives, specification constraints, corrections, pushback, commit/push rules, privacy/read-only rules, or — ONLY when explicitly present in the session — approval gates or reply preferences)",
+    "   - runtime_codemode_trap (compiler/linker/emulator/tool quirks, ABI/syscall/calling-convention pitfalls, code-execution quoting, exact-match edit errors, memory/credential hazards)",
+    "   - repo_harness_trap (build/test/toolchain mechanics, package-manager lockfile version downgrades, baseline test/lint noise, opt-in proxy/env/URI mechanisms, or — when present — worktree/submodule mechanics)",
+    "   - collaboration_norm (environment/host/hardware/resource safety boundaries naming the exact host/device/path, verification discipline, cleanup/isolation hygiene, or — ONLY when multi-agent coordination is present in the session — channel/handoff norms)",
+    "   Keep every `why` concrete (exact mechanism, version, path, or count — NEVER drop WHY a rule exists!) and cite the exact numeric `anchorSeq` from the session. A single card may carry SEVERAL distinct rules — promote each one separately. ONLY record approval gates, multi-agent handles, or worktree dependencies when explicitly evidenced in the session.",
     "   " + INSTINCT_PREMISE_RULES,
-    `3. CROSS-EPISODE DEPENDENCIES & NEXT STEPS: Explicitly record shared virtualenvs, source paths, artifacts, or checkouts referenced by one open episode inside another episode's worktree, live subagents/reviewers waiting on handoff, and concrete next actions. Emit next steps ONLY for OPEN episodes (${openEpisodeIds.join(", ") || "none"}), each with its concrete pending verification/approval target.`,
+    `3. CROSS-EPISODE DEPENDENCIES & NEXT STEPS: Record cross-episode dependencies ONLY when one OPEN episode genuinely depends on artifacts, files, build outputs, or interfaces from another episode (never invent shared worktrees/virtualenvs, and never claim a closed episode is concurrently open). Emit next steps ONLY for OPEN episodes (${openEpisodeIds.join(", ") || "none"}), each with its concrete verification target (and approval target only if an explicit approval gate exists in the session).`,
     "4. IMMUTABLE PINS: Do NOT remove, weaken, or modify any JEV-pinned hard constraint listed below.",
     "5. BORDERLINE AUDIT: Check the borderline seqs below against the live context and recover any missed instinct, anchor, or gate.",
     "",
@@ -1603,6 +1606,176 @@ export class OntoCompactOrchestrator {
           pinnedConstraints: [],
         };
 
+    // Fast-path for zero-card checkpoint-only spans (`span.cards.length === 0` with a prior
+    // checkpoint): no new step cards exist to classify or summarize, so carry forward
+    // `priorManifest` directly without burning Pass 0 / Pass 1 / Pass 2 LLM or JEV calls.
+    if (span.cards.length === 0 && span.priorCheckpointText !== undefined) {
+      signal?.throwIfAborted();
+      const commitStarted = Date.now();
+      const checkpoint = serializeCheckpoint(
+        priorManifest,
+        this.policy.maxCheckpointTokens,
+        this.serializeOptions({}),
+      );
+      assertShrinkInvariant(checkpoint.tokenCount, span.shadowedRouteTokenCount);
+      const commitLatencyMs = Date.now() - commitStarted;
+      const totalLatencyMs = Date.now() - startedAt;
+
+      const emptyScan: Pass1ScanResult = {
+        stage1A: new Map(),
+        stage1B: new Map(),
+        keptCardIds: [],
+        droppedCardIds: [],
+        instinctCardIds: [],
+        episodeBuckets: new Map(),
+        pinnedConstraints: [],
+        borderlineCards: [],
+        stats: {
+          totalCalls: 0,
+          stage1ACalls: 0,
+          stage1BCalls: 0,
+          supersessionCalls: 0,
+          totalQuestions: 0,
+          totalLatencyMs: 0,
+          stage1ALatencyMs: 0,
+          stage1BLatencyMs: 0,
+          maxBatchQuestions: 0,
+          maxBatchStateTokens: 0,
+          usedFallback: false,
+          windowFailures1A: 0,
+          windowFailures1B: 0,
+        },
+      };
+      const carriedOntology: Pass0Ontology = {
+        episodes: priorManifest.episodes.map((e) => ({
+          id: e.id,
+          title: e.title,
+          inclusionCriteria: "",
+          status: e.status,
+        })),
+        priorEpisodeUpdates: [],
+        instinctGuidance: "",
+        mode,
+      };
+      const instinctMergeStats: InstinctMergeStats = {
+        candidates: 0,
+        dedupMerges: 0,
+        dedupMergesWithinChunk: 0,
+        dedupMergesCrossChunk: 0,
+        consolidationGroupsApplied: 0,
+        consolidationRejected: false,
+        resurrectionBlocked: 0,
+        supersession: { stillValid: 0, narrowed: 0, superseded: 0 },
+        evicted: [],
+        activeWithPremise: checkpoint.manifest.instincts.filter((i) => i.appliesWhile).length,
+        activeWithRecheck: checkpoint.manifest.instincts.filter((i) => i.recheckWhen).length,
+        activeWithExactRefs: checkpoint.manifest.instincts.filter((i) => (i.exactRefs?.length ?? 0) > 0).length,
+        exactRefsVerified: checkpoint.manifest.instincts.reduce((s, i) => s + (i.exactRefs?.length ?? 0), 0),
+        exactRefsRejected: 0,
+        candidateCardsTotal: 0,
+        candidateCardsCovered: 0,
+      };
+      const retainedTailTokens =
+        options.retainedTailTokens ??
+        (triggerKind === "pre_ttl_idle"
+          ? this.policy.idleRetainTokens
+          : this.policy.activeRetainTokens);
+      const hotPass2FallbackReason: HotPass2FallbackReason = mode === "cold" ? "cold_mode" : "none";
+      const pass3SkipReason: Pass3SkipReason = mode === "cold" ? "cold_mode" : "none";
+      const ttlHeadroomMs = Math.max(0, this.policy.cacheTtlMs - idleElapsedMs);
+
+      const receipt = buildDiagnosticReceipt({
+        sessionId: span.sessionId,
+        ...(options.compactionId ? { compactionId: options.compactionId } : {}),
+        ...(options.parentCompactionId ? { parentCompactionId: options.parentCompactionId } : {}),
+        mode,
+        outcome: "committed",
+        triggerKind,
+        idleElapsedMs,
+        predictedCacheState,
+        ...(options.simulatePrefixConfigMismatch ? { prefixConfigMismatch: true } : {}),
+        ttlHeadroomMs,
+        hotPass2Executed: false,
+        hotPass2FallbackReason,
+        pass3SkipReason,
+        latenciesMs: {
+          project: options.projectLatencyMs ?? 0,
+          pass0: 0,
+          jev_1a: 0,
+          jev_1b: 0,
+          pass2: 0,
+          pass3: 0,
+          commit: commitLatencyMs,
+          total: totalLatencyMs,
+          blockingPreStepMs: triggerKind === "pre_ttl_idle" ? 0 : totalLatencyMs,
+        },
+        span,
+        scan: emptyScan,
+        checkpoint,
+        pass2InputTokens: 0,
+        pass2OutputTokens: 0,
+        llmOutputTelemetry,
+        retainedTailTokens,
+        pass3AdditiveAnchored: 0,
+        pass3AdditiveProvisional: 0,
+        crossEpisodeDependenciesAdded: checkpoint.manifest.crossEpisodeDependencies?.length ?? 0,
+        borderlineCardsPromoted: 0,
+        activeNextStepsCount: checkpoint.manifest.activeNextSteps?.length ?? 0,
+        blockedPinnedConstraintMutations: 0,
+        instinctLifecycle: {
+          ...instinctMergeStats,
+          pinScoping: {
+            global: checkpoint.manifest.pinnedConstraints.filter((p) => (p.scope ?? "global") === "global").length,
+            episodeOpen: checkpoint.manifest.pinnedConstraints.filter((p) => p.scope === "episode" && p.text.trim().length > 0).length,
+            episodeClosedDemoted: checkpoint.manifest.pinnedConstraints.filter((p) => p.scope === "episode" && p.text.trim().length === 0).length,
+            expiredDemoted: 0,
+          },
+          nextStepsDroppedClosed: 0,
+          crossEpisodePathDependenciesAdded: 0,
+          recoveryCalls: 0,
+          recoveryInstinctsAdded: 0,
+          uncoveredHighValue: [],
+        },
+      });
+      if (this.diagnosticsJsonlPath) {
+        appendDiagnosticReceiptJsonl(this.diagnosticsJsonlPath, receipt);
+      }
+      const fastResult: CompactionResult = {
+        mode,
+        checkpoint,
+        ontology: carriedOntology,
+        scan: emptyScan,
+        supersession: [],
+        evictedInstincts: [],
+        supersededInstincts: priorManifest.supersededInstincts ?? [],
+        instinctMergeStats,
+        hotPass2Executed: false,
+        hotPass2FallbackReason,
+        pass3Executed: false,
+        blockedPinnedConstraintMutations: 0,
+        primaryLlmRequests,
+        coldLlmRequests,
+        shadowedRouteTokenCount: span.shadowedRouteTokenCount,
+        framedSummaryTokenCount: checkpoint.tokenCount,
+        durationMs: totalLatencyMs,
+        diagnosticReceipt: receipt,
+      };
+      if (pass3SkipReason !== "none") fastResult.pass3SkippedReason = pass3SkipReason;
+      return fastResult;
+    }
+
+    // Reserve all IDs already carried in `priorManifest` (active + superseded) so C2+ compactions
+    // allocate strictly non-colliding IDs for newly distilled instincts while C1 preserves
+    // `INST-C<chunk>-<nn>` formatting unchanged.
+    const reservedInstinctIds = new Set<string>([
+      ...priorManifest.instincts.map((i) => i.id),
+      ...(priorManifest.supersededInstincts ?? []).map((s) => s.id),
+    ]);
+    const priorChunkOffset = [...reservedInstinctIds].reduce((max, id) => {
+      const m = /^INST-C(\d+)-/.exec(id);
+      return m ? Math.max(max, Number(m[1])) : max;
+    }, 0);
+
     const currentTurn = span.cards.reduce((m, c) => Math.max(m, c.turn), 0);
     const cardsById = new Map(span.cards.map((c) => [c.cardId, c]));
 
@@ -1637,11 +1810,12 @@ export class OntoCompactOrchestrator {
     const pass0Prompt = [
       "Generate a compact JSON compaction ontology for this DSH session span.",
       "Rules:",
-      "- Emit 5 to 8 concrete task/topic episodes covering the ENTIRE span chronologically from the first turn to the last turn (NEVER omit major early- or mid-session tasks or closed investigations!).",
-      "- Inspect intra-turn segments (`[seg k/n]`), `topics=[...]`, and `actions:` closely: keep EVERY distinct numbered task/issue (e.g. `#channel:#A` vs `#channel:#B`), DM thread, concurrent worktree/branch, or newly spawned subagent task in its OWN SEPARATE episode — NEVER merge two concurrent active tasks into one episode even when they occur within the same turn!",
+      "- Emit concise, distinct task/topic episodes (typically 1 to 6; reuse existing `priorEpisodes` IDs whenever continuing or refining prior work rather than inventing duplicate IDs for the same workstream) covering the ENTIRE span chronologically from the first turn to the last turn without omitting major tasks or investigations.",
+      "- Inspect intra-turn segments (`[seg k/n]`), `topics=[...]`, and `actions:` closely: keep genuinely distinct concurrent workstreams (different sub-projects/bugs, or — when present in the session — separate issue/thread IDs, branches, or subagent tasks) in separate episodes, while consolidating sequential phases of the same task under one existing episode ID.",
+      "- NEVER mark an episode `closed` while its work has unresolved errors, failing tests, active background processes, or unverified deliverables; mark `closed` ONLY when the evidence explicitly shows verified completion or an explicit decision to stop/defer.",
       "- NEVER include a `noise` episode (noise filtering is handled separately).",
       '- If a prior closed episode is resumed by new turns, include it in `priorEpisodeUpdates` with `status: "reopened"`.',
-      "- Include `instinctGuidance` naming session-specific operational traps, user corrections, approval gates, and collaboration norms to watch for.",
+      "- Include `instinctGuidance` naming session-specific technical traps, build/runtime/ABI constraints, explicit user directives, and (only when explicitly present in the session) any collaboration or approval constraints. NEVER invent multi-agent handles, worktrees, or owner/lead approval gates in single-agent sessions.",
       `Prior episodes: ${priorEpisodesText}`,
       'Respond ONLY with JSON: {"episodes":[{"id":"...","title":"...","inclusionCriteria":"...","status":"open|closed|reopened"}],"priorEpisodeUpdates":[{"id":"...","status":"open|closed|reopened","reason":"..."}],"instinctGuidance":"..."}',
     ].join("\n");
@@ -1776,21 +1950,23 @@ export class OntoCompactOrchestrator {
         const lengthDirective =
           epDef.status === "closed"
             ? closedAndSmall
-              ? "EPISODE LENGTH: this episode is CLOSED and SMALL — it is the checkpoint's only resident of the decision it records, so keep the summary up to 4 short lines preserving the operative decision, its host/channel/task scope, and its reason; do not collapse it to a bare topic pointer. Omit `anchors` unless one worktree/branch/task id is the only way to locate the work."
-              : "EPISODE LENGTH: this episode is CLOSED — write the summary as ONE single line (<= 25 words) naming the operative decision or outcome and its key token (the channel, host, task id, or mechanism the decision hinged on), not just the topic; it is a pointer into history, never narrative prose. Omit `anchors` unless one worktree/branch/task id is the only way to locate the work."
-            : "EPISODE LENGTH: this episode is OPEN — keep the summary crisp (<= 170 words) with the final status/deliverables, and record owner approval gates or explicit out-of-scope owner decisions in it.";
+              ? "EPISODE LENGTH: this episode is CLOSED and SMALL — it is the checkpoint's only resident of the decision it records, so keep the summary up to 4 short lines preserving the operative decision, its concrete scope, verified technical constants/specs if any, and its reason; do not collapse it to a bare topic pointer. Retain verified file/function/artifact/constant anchors in `anchors` when they locate reusable findings."
+              : "EPISODE LENGTH: this episode is CLOSED — write the summary as ONE single line (dense and factual) naming the operative decision or outcome plus key verified technical facts (decoded numeric constants such as `.rodata` floats or magic numbers, memory addresses, formulas, ABI/syscall numbers, compiler flags, or exact file/function specs) and its key token; it is a concise reference pointer into history, never narrative prose. Retain verified file/function/artifact/constant anchors in `anchors` when the episode produced reusable technical findings."
+            : "EPISODE LENGTH: this episode is OPEN — keep the summary crisp (<= 170 words) with current status, verified technical facts (decoded constants, addresses, formulas, ABI/syscall specs, data layouts, build/compiler flags, exact file/function specs), unresolved errors/failing tests if any, and deliverables. ONLY record approval gates or worktree constraints when explicitly evidenced in the session — NEVER invent owner/lead approval gates, worktrees, or virtualenvs.";
 
         const prompt = [
           `Summarize episode "${epDef.id}" (${epDef.title}) from the step cards below.`,
           ...(otherOpen.length > 0
             ? [
-                `Other concurrently OPEN/IN-PROGRESS episodes in this session: ${otherOpen.join("; ")}. (Do NOT say to "start" an episode that is already open, and DO gate any shared-worktree/venv/source-path cleanup on those concurrent open episodes finishing!)`,
+                `Other currently OPEN episodes in this session: ${otherOpen.join("; ")}. (Do NOT say to "start" an episode that is already open; record a cross-episode dependency ONLY if this episode actually shares a concrete file, artifact, or build dependency with one of them — never invent worktrees or virtualenvs, and never claim a closed episode is concurrently open.)`,
               ]
             : []),
-          "Preserve high-value technical anchors in `anchors` as KEYWORD-RETRIEVABLE ADDRESSING the reader can search from — each anchor is the exact string a reader would type into a history keyword search to land inside this episode's work (never a bare seq number, never narrative paraphrase). Prioritize the identifiers that locate the work (exact task/issue ids, branch names, linked worktree/checkout paths AND distinctive subdirectories under them — prefer the deepest specific path over its shallow parent when both exist — artifact paths, file: URIs, URLs with port, exact diagnostic command lines) over bulk content; keep commit SHAs at 7-12 chars (never a full 40-char SHA or SHA256 digest — the full value is recoverable in history and does not belong in this budget); do not duplicate a short SHA when a longer prefix is already listed. UUIDs are NOT SHAs: never truncate a dashed UUID (thread, task, memory, or session ids like xxxxxxxx-xxxx-...) — carry it full-width or omit it; the SHA width rule applies to git digests only. Never include one-off per-message noise UUIDs, but a thread/task/session UUID recurring across multiple cards is addressing, not noise — include it full-width.",
+          "NEVER mark an episode `closed` while its cards show unresolved errors, failing tests, active background processes, or unverified deliverables.",
+          "Preserve concrete verified technical facts — decoded numeric constants (e.g. `.rodata` floats, magic numbers, memory addresses), formulas, ABI/syscall numbers, data layouts, compiler/build flags, and exact verified file/function specs — in BOTH `open` and `closed` summaries instead of collapsing technical/reverse-engineering episodes to vague one-line stubs.",
+          "Preserve high-value technical anchors in `anchors` as KEYWORD-RETRIEVABLE ADDRESSING the reader can search from — each anchor is the exact string a reader would type into a history keyword search to land inside this episode's work (never a bare seq number, never narrative paraphrase). Prioritize the identifiers that locate the work (exact workspace/file/module paths — prefer the deepest specific path over its shallow parent when both exist — binaries/artifacts, function/symbol names, diagnostic command lines, URLs/file: URIs, and when present in the session: branch/checkout paths and issue/thread IDs) over bulk content; keep commit SHAs at 7-12 chars (never a full 40-char SHA or SHA256 digest — the full value is recoverable in history and does not belong in this budget); do not duplicate a short SHA when a longer prefix is already listed. UUIDs are NOT SHAs: never truncate a dashed UUID (thread, task, memory, or session ids like xxxxxxxx-xxxx-...) — carry it full-width or omit it; the SHA width rule applies to git digests only. Never include one-off per-message noise UUIDs, but a thread/task/session UUID recurring across multiple cards is addressing, not noise — include it full-width.",
           lengthDirective,
-          "Emit `crossEpisodeDependencies` and `activeNextSteps` ONLY if this episode is still `open`; each next step names its concrete pending verification/approval target (who approves, which file/commit/card to verify).",
-          `Respond ONLY with compact valid JSON: {"title":"...","status":"open|closed","summary":"...","anchors":["exact SHA/tree/path/branch/digest/task-ID/gate strings..."],"crossEpisodeDependencies":["..."],${NEXT_STEP_SCHEMA_HINT}}`,
+          "Emit `crossEpisodeDependencies` and `activeNextSteps` ONLY if this episode is still `open`; each next step names its concrete verification target (and approval target ONLY if an explicit approval gate exists in the session). ONLY record approval gates, multi-agent handles, or linked worktree dependencies when explicitly present in the session evidence — NEVER invent them.",
+          `Respond ONLY with compact valid JSON: {"title":"...","status":"open|closed","summary":"...","anchors":["exact file/path/symbol/constant/SHA/artifact/command strings..."],"crossEpisodeDependencies":["..."],${NEXT_STEP_SCHEMA_HINT}}`,
           "",
           cardsPayload,
         ].join("\n");
@@ -1800,7 +1976,7 @@ export class OntoCompactOrchestrator {
           provider: episodeRoute.provider,
           model: episodeRoute.model,
           system:
-            "You are a precision technical compactor. Never drop commit SHAs, tree hashes, paths, branches, digests, task/card IDs, or owner approval gates. Return strict JSON.",
+            "You are a precision technical compactor. Preserve verified technical constants, addresses, formulas, ABI/build specs, file/function paths, commit SHAs, and (only when explicitly evidenced) approval gates. Never invent approval gates, multi-agent handles, or worktrees. Return strict JSON.",
           messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
           maxTokens: AUTHORING_MAX_OUTPUT_TOKENS,
           reasoningEffort: "low",
@@ -1862,16 +2038,16 @@ export class OntoCompactOrchestrator {
         const prompt = [
           "Distill reusable, cross-cutting session instincts from the flagged step cards below.",
           `Guidance: ${ontology.instinctGuidance}`,
-          "Cover all 4 instinct categories whenever evidenced in the cards:",
-          "1. user_correction_or_pushback (owner/reviewer directives, REPLY-LANGUAGE preference — answer in the language the owner actually writes in, not a profile default; pushback; explicit approval/question-card/landing gates; commit/push/trailer rules; privacy/read-only data rules with the exact URI/command; explicit out-of-scope owner decisions; service health vs uptime)",
-          "2. runtime_codemode_trap (tool schema visibility/catalogs, code-execution quoting, exact-match edit errors, memory-recall/credential hazards, subagent prompt/env quirks)",
-          "3. repo_harness_trap (worktree/submodule mechanics, package-manager/lockfile version downgrades when running `uv`/`pip`/runners vs direct venv binaries, baseline test/lint noise, library teardown/logging/exception pitfalls, opt-in proxy rules WITH the exact per-command mechanism (URL with port, command-line flag, env var), read-only DB constraints with the exact URI)",
-          "4. collaboration_norm (channel muting, HOST/HARDWARE/CHANNEL-SCOPE safety gates naming the host, device, or channel they apply to and which host they are reserved for, verify-at-commit discipline, reminder dismissal, seeded-defect mutation gate, history pagination/retention cutoff, worktree isolation & cleanup gates, rehearsal cleanup)",
-          "COVERAGE: every card below was flagged as rule-bearing. A single card may carry SEVERAL distinct rules (welcome / instruction / memory-index cards often carry lane, hardware, host, commit-policy, and language rules at once) — emit one instinct per distinct rule and do not skip a card's later lines because its first line was already used. Prefer the card's `RULES:` lines as the source of truth.",
-          "Scope rules (CRITICAL for retention priority): use `scope: \"user\"` for owner/reviewer directives, approval/landing gates, privacy/read-only rules, and commit/push safety rules; use `scope: \"repo/env\"` for tool, venv, package-manager, library, worktree, proxy, or harness traps; use `scope: \"session\"` only for temporary session-local norms.",
-          "For EACH instinct, keep `trigger` <= 105 chars, `reflex` <= 165 chars, `why` <= 100 chars (1 crisp clause naming the exact mechanism/versions/paths/numbers), and exact numeric `anchorSeq`. The core sentence must stand alone: if the rule only applies in a host/worktree/version/channel scope, that scope goes INSIDE the trigger or reflex, not only in trailing annotations.",
+          "Cover all 4 instinct categories whenever evidenced in the cards (NEVER invent rules, approval gates, multi-agent handles, worktrees, or virtualenvs not present in the cards):",
+          "1. user_correction_or_pushback (explicit user/reviewer directives, specification constraints, pushback, commit/push rules, privacy/read-only data rules with the exact URI/command, or — ONLY when explicitly evidenced in the cards — approval gates or reply preferences)",
+          "2. runtime_codemode_trap (compiler/linker/emulator/tool quirks, ABI/syscall/calling-convention pitfalls, tool schema visibility, code-execution quoting, exact-match edit errors, memory/credential hazards)",
+          "3. repo_harness_trap (build/test/toolchain mechanics, package-manager/lockfile version downgrades when running `uv`/`pip`/runners vs direct binaries, baseline test/lint noise, library teardown/logging/exception pitfalls, opt-in proxy/env/URI mechanisms, or — when present — worktree/submodule mechanics)",
+          "4. collaboration_norm (environment/host/hardware/resource safety boundaries naming the exact host, device, or path, verification discipline, cleanup/isolation hygiene, or — ONLY when multi-agent coordination is present in the session — channel/handoff norms)",
+          "COVERAGE: every card below was flagged as rule-bearing. A single card may carry SEVERAL distinct rules — emit one instinct per distinct rule and do not skip a card's later lines because its first line was already used. Prefer the card's `RULES:` lines as the source of truth.",
+          "Scope rules (CRITICAL for retention priority): use `scope: \"user\"` for explicit user/reviewer directives, specification/privacy/read-only rules, commit/push safety rules, and explicitly evidenced approval gates; use `scope: \"repo/env\"` for build, compiler, ABI, tool, package-manager, library, proxy, or harness traps; use `scope: \"session\"` only for temporary session-local norms.",
+          "For EACH instinct, keep `trigger` <= 105 chars, `reflex` <= 165 chars, `why` <= 100 chars (1 crisp clause naming the exact mechanism/versions/paths/numbers), and exact numeric `anchorSeq`. The core sentence must stand alone: if the rule only applies to a path/file/host/version/environment, that scope goes INSIDE the trigger or reflex, not only in trailing annotations.",
           INSTINCT_PREMISE_RULES,
-          "Skip passive inbox/reminder notification banners that contain no durable rule.",
+          "Skip passive notification banners that contain no durable rule.",
           `Emit up to ${maxPerChunk} crisp, non-overlapping, highest-impact instincts from this batch (fewer only if the batch truly holds fewer distinct rules).`,
           'Respond ONLY with compact valid JSON: {"instincts":[{"id":"INST-01","category":"...","scope":"user|repo/env|session","trigger":"When ...","reflex":"Do / Never ...","why":"Because ...","anchorSeq":1234,"appliesWhile":"...","recheckWhen":"...","exactRefs":["..."]}]}',
           "",
@@ -1883,7 +2059,7 @@ export class OntoCompactOrchestrator {
           provider: instinctRoute.provider,
           model: instinctRoute.model,
           system:
-            "You distill operational instincts (`Trigger -> Reflex -> Why -> anchorSeq`, plus `appliesWhile` premise and `recheckWhen` release condition when the rule depends on a path/version/host/gate/runtime state) for an autonomous engineering agent. Preserve concrete mechanisms, commands, URIs, versions, paths, approval/privacy gates, and numbers. Return strict compact JSON.",
+            "You distill operational instincts (`Trigger -> Reflex -> Why -> anchorSeq`, plus `appliesWhile` premise and `recheckWhen` release condition when the rule depends on a path/version/host/runtime state or an explicitly evidenced gate) for an autonomous engineering agent. Preserve concrete mechanisms, commands, URIs, versions, paths, ABI/build constraints, and numbers. Never invent approval gates, multi-agent handles, or worktrees. Return strict compact JSON.",
           messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
           maxTokens: AUTHORING_MAX_OUTPUT_TOKENS,
           reasoningEffort: "low",
@@ -1896,7 +2072,14 @@ export class OntoCompactOrchestrator {
         const res = await coldLlm.generate(req);
         pass2InputTokens += res.usage?.inputTokens ?? estimateTextTokens(prompt);
         pass2OutputTokens += res.usage?.outputTokens ?? estimateTextTokens(res.text);
-        return parseInstinctsResponse(res.text, chunkMaxTurn, chunkIdx, resolveSeqTurn, seqToCard, refStats);
+        return parseInstinctsResponse(
+          res.text,
+          chunkMaxTurn,
+          chunkIdx + priorChunkOffset,
+          resolveSeqTurn,
+          seqToCard,
+          refStats,
+        );
       });
 
       const [epResults, instinctBatches] = await Promise.all([
@@ -1904,7 +2087,11 @@ export class OntoCompactOrchestrator {
         Promise.all(instinctPromises),
       ]);
       summarizedEpisodes = epResults.map((r) => r.episode);
-      distilledInstincts = instinctBatches.flat();
+      const coldUsedIds = new Set<string>(reservedInstinctIds);
+      distilledInstincts = instinctBatches.flat().map((inst) => ({
+        ...inst,
+        id: allocateNonCollidingInstinctId(inst.id, coldUsedIds),
+      }));
       const coldDeps = epResults
         .filter((r) => r.episode.status === "open")
         .flatMap((r) => r.crossEpisodeDependencies);
@@ -2033,7 +2220,11 @@ export class OntoCompactOrchestrator {
             hotPass2Executed = true;
             hotPass2FallbackReason = "none";
             summarizedEpisodes = parsedHot.episodes;
-            distilledInstincts = parsedHot.instincts;
+            const hotUsedIds = new Set<string>(reservedInstinctIds);
+            distilledInstincts = parsedHot.instincts.map((inst) => ({
+              ...inst,
+              id: allocateNonCollidingInstinctId(inst.id, hotUsedIds),
+            }));
             nextStepsDroppedClosed += parsedHot.nextStepsDroppedClosed;
             if (parsedHot.crossEpisodeDependencies.length > 0) {
               crossEpisodeDependencies = [
@@ -2190,33 +2381,121 @@ export class OntoCompactOrchestrator {
     }
     const pass2LatencyMs = Date.now() - pass2Started;
 
+    // Capture raw pre-decay summaries before `mergeEpisodes` so any episode reopened by the
+    // deterministic continuity guard below recovers its full summary rather than a closed stub.
+    const rawSummaryByEpisodeId = new Map<string, string>();
+    for (const ep of priorManifest.episodes) {
+      rawSummaryByEpisodeId.set(ep.id, ep.summary);
+    }
+    for (const ep of summarizedEpisodes) {
+      if (ep.summary.trim().length > 0) {
+        rawSummaryByEpisodeId.set(ep.id, ep.summary);
+      }
+    }
+
     // Merge Episodes + Instincts + immutable JEV Pinned Constraints
     const mergedEpisodes = mergeEpisodes(
       priorManifest.episodes,
       summarizedEpisodes,
       ontology.priorEpisodeUpdates,
       currentTurn,
+      { maxEpisodes: this.policy.maxEpisodes ?? DEFAULT_MAX_EPISODES },
     );
-    // Degradation-correlated continuity guard: episode statuses are model-authored, and a
-    // model CAN legitimately close a tail-reaching episode when the work is verifiably done
-    // (the pin-scoping lifecycle depends on it). But when the JEV scan degraded — per-window
-    // failures or full fallback, exactly the bf2f8857 condition whose mid-flight cut closed
-    // ALL episodes with zero active next steps — the closure judgment was authored on
-    // corrupted evidence. In that case a mass closure with zero surviving next steps is
-    // untrustworthy, so the tail-reaching episodes stay open as the continuity floor. The
-    // cost asymmetry favors this: an extra open episode costs budget; losing all wake
-    // continuity loses the session's in-flight work.
+
+    // Anti-premature closure & wake-continuity guard (Track C):
+    // 1. Per-episode unresolved error guard: if a closed episode's latest anchored card(s)
+    //    in the current span carry `hasError === true` (with no subsequent error-free
+    //    verification card in that episode), OR its own summary still reports failing tests /
+    //    unresolved errors / live background jobs, reopen it so broken work is never sealed.
+    // 2. Mid-session mass-closure guard: if ALL episodes are marked `closed` (`open === 0`)
+    //    with zero `activeNextSteps` AND either the JEV scan degraded OR tail cards show
+    //    active unfinished mid-session work (not an explicit verified closure), reopen the
+    //    tail-reaching episode(s) so the agent never loses wake continuity.
+    const restoreEpisodeSummary = (ep: EpisodeRecord): void => {
+      const raw = rawSummaryByEpisodeId.get(ep.id);
+      if (raw && raw.trim().length > 0 && !raw.includes("[Closed stub")) {
+        ep.summary = raw;
+      } else if (ep.summary.includes("[Closed stub")) {
+        ep.summary = ep.summary
+          .split(/\r?\n/)
+          .filter((l) => !l.trim().startsWith("[Closed stub"))
+          .join("\n")
+          .trim();
+      }
+    };
+    const cardsForEpisode = (ep: EpisodeRecord): StepCard[] => {
+      const seen = new Set<string>();
+      const out: StepCard[] = [];
+      for (const cid of scan.episodeBuckets.get(ep.id) ?? []) {
+        const c = cardsById.get(cid);
+        if (c && !seen.has(c.cardId)) {
+          seen.add(c.cardId);
+          out.push(c);
+        }
+      }
+      for (const c of span.cards) {
+        if (seen.has(c.cardId)) continue;
+        const overlaps = ep.seqRanges.some(
+          (r) => c.seqRange.start <= r.end && c.seqRange.end >= r.start,
+        );
+        if (overlaps) {
+          seen.add(c.cardId);
+          out.push(c);
+        }
+      }
+      out.sort((a, b) => a.seqRange.end - b.seqRange.end || a.seqRange.start - b.seqRange.start);
+      return out;
+    };
+
+    for (const ep of mergedEpisodes) {
+      if (ep.status !== "closed") continue;
+      const epCards = cardsForEpisode(ep);
+      const rawSummary = rawSummaryByEpisodeId.get(ep.id) ?? ep.summary;
+      if (
+        episodeHasUnresolvedTailError(epCards) ||
+        UNRESOLVED_EPISODE_SUMMARY_RE.test(rawSummary)
+      ) {
+        ep.status = "open";
+        restoreEpisodeSummary(ep);
+      }
+    }
+
     const scanDegraded =
       scan.stats.usedFallback ||
       (scan.stats.windowFailures1A ?? 0) > 0 ||
       (scan.stats.windowFailures1B ?? 0) > 0;
     const allClosed = mergedEpisodes.length > 0 && mergedEpisodes.every((e) => e.status === "closed");
-    if (scanDegraded && allClosed && activeNextSteps.length === 0) {
+    const isExplicitSinglePriorClosure =
+      mergedEpisodes.length === 1 &&
+      priorManifest.episodes.some((p) => p.id === mergedEpisodes[0]!.id) &&
+      ontology.priorEpisodeUpdates.some(
+        (u) => u.id === mergedEpisodes[0]!.id && u.status === "closed",
+      );
+    const midSessionTailActive =
+      !isExplicitSinglePriorClosure && tailShowsMidSessionActivity(span.cards);
+    if (allClosed && activeNextSteps.length === 0 && (scanDegraded || midSessionTailActive)) {
+      const tailFloor = Math.max(span.span.start, span.span.end - 15);
+      let reopenedAny = false;
       for (const ep of mergedEpisodes) {
         const maxEnd = ep.seqRanges.reduce((m, r) => Math.max(m, r.end), 0);
-        if (maxEnd >= span.span.end - 15) {
+        if (maxEnd >= tailFloor) {
           ep.status = "open";
+          restoreEpisodeSummary(ep);
+          reopenedAny = true;
         }
+      }
+      if (!reopenedAny && mergedEpisodes.length > 0) {
+        const inSpan = mergedEpisodes.filter(
+          (e) => e.seqRanges.reduce((m, r) => Math.max(m, r.end), 0) >= span.span.start,
+        );
+        const pool = inSpan.length > 0 ? inSpan : mergedEpisodes;
+        const latestEp = [...pool].sort(
+          (a, b) =>
+            b.seqRanges.reduce((m, r) => Math.max(m, r.end), 0) -
+            a.seqRanges.reduce((m, r) => Math.max(m, r.end), 0),
+        )[0]!;
+        latestEp.status = "open";
+        restoreEpisodeSummary(latestEp);
       }
     }
     // Deterministic anchor coverage backstop (ANC-BR01 corrective): Pass 2 authors episode
@@ -2258,6 +2537,12 @@ export class OntoCompactOrchestrator {
         10,
       );
     }
+    // Drop stale dependency bullets claiming a now-closed episode is concurrently open or
+    // still holding a shared resource after closure.
+    crossEpisodeDependencies = filterStaleCrossEpisodeDependencies(
+      crossEpisodeDependencies,
+      mergedEpisodes,
+    );
 
     // Active next steps: open episodes only (drop any that name a now-closed episode).
     const closedEpisodeIds = mergedEpisodes.filter((e) => e.status === "closed").map((e) => e.id);
@@ -2342,7 +2627,7 @@ export class OntoCompactOrchestrator {
         "Uncovered rule-bearing cards:",
         payload,
         "",
-        "Rules: same 4 categories (owner directives incl. reply-language preference, runtime traps, repo/harness traps incl. exact proxy/URI mechanisms, host/hardware/channel scope gates). `trigger` <= 105 chars, `reflex` <= 165 chars, `why` <= 120 chars, exact numeric `anchorSeq`.",
+        "Rules: same 4 categories (explicit user/reviewer directives, runtime/build/ABI traps, repo/harness traps incl. exact proxy/URI mechanisms, environment/host/hardware boundaries — and ONLY when evidenced, approval or multi-agent norms; NEVER invent approval gates, worktrees, or virtualenvs). `trigger` <= 105 chars, `reflex` <= 165 chars, `why` <= 120 chars, exact numeric `anchorSeq`.",
         INSTINCT_PREMISE_RULES,
         `Emit up to ${Math.min(10, Math.max(1, this.policy.maxInstincts - Math.min(mergedInstincts.length, this.policy.maxInstincts - 1)))} instincts. A recovered rule may replace a lower-value active rule.`,
         'Respond ONLY with compact valid JSON: {"instincts":[{"id":"INST-01","category":"...","scope":"user|repo/env|session","trigger":"When ...","reflex":"Do / Never ...","why":"Because ...","anchorSeq":1234,"appliesWhile":"...","recheckWhen":"...","exactRefs":["..."]}]}',
@@ -2352,7 +2637,7 @@ export class OntoCompactOrchestrator {
         provider: recoverRoute.provider,
         model: recoverRoute.model,
         system:
-          "You distill operational instincts (`Trigger -> Reflex -> Why -> anchorSeq`) for an autonomous engineering agent. Preserve concrete mechanisms, commands, URIs, versions, paths, approval/privacy gates, and numbers. Return strict compact JSON.",
+          "You distill operational instincts (`Trigger -> Reflex -> Why -> anchorSeq`) for an autonomous engineering agent. Preserve concrete mechanisms, commands, URIs, versions, paths, ABI/build constraints, and numbers. Never invent approval gates, multi-agent handles, or worktrees. Return strict compact JSON.",
         messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
         maxTokens: AUTHORING_MAX_OUTPUT_TOKENS,
         reasoningEffort: "low",
@@ -2367,8 +2652,15 @@ export class OntoCompactOrchestrator {
         const res = await coldLlm.generate(req);
         pass2InputTokens += res.usage?.inputTokens ?? estimateTextTokens(prompt);
         pass2OutputTokens += res.usage?.outputTokens ?? estimateTextTokens(res.text);
+        const recoverUsedIds = new Set<string>([
+          ...reservedInstinctIds,
+          ...mergedInstincts.map((i) => i.id),
+        ]);
         const recovered = parseInstinctsResponse(res.text, currentTurn, 9, resolveSeqTurn, seqToCard, refStats).map(
-          (i, idx) => ({ ...i, id: `INST-R-${String(idx + 1).padStart(2, "0")}` }),
+          (i, idx) => ({
+            ...i,
+            id: allocateNonCollidingInstinctId(`INST-R-${String(idx + 1).padStart(2, "0")}`, recoverUsedIds),
+          }),
         );
         if (recovered.length > 0) {
           const before = mergedInstincts.length;
@@ -2473,6 +2765,7 @@ export class OntoCompactOrchestrator {
         "Review the Pass 2 draft checkpoint and borderline card index below against the live session context.",
         "Emit ONLY a compact bounded ADDITIVE JSON delta (<= 800 tokens). You are FORBIDDEN from deleting or weakening any JEV-pinned hard constraint.",
         "If you emit an emergent instinct without a single seq anchor, omit `anchorSeq` (it will be tagged `provisional: true`).",
+        "ONLY record approval gates, multi-agent handles, or worktree dependencies when explicitly present in the session evidence — NEVER invent them.",
         INSTINCT_PREMISE_RULES,
         "",
         "## Pass 2 Draft Checkpoint",
@@ -2505,10 +2798,14 @@ export class OntoCompactOrchestrator {
       blockedPinnedConstraintMutations += parsedP3.blockedPinMutations;
 
       if (pass3Delta.emergentInstincts.length > 0) {
+        const p3UsedIds = new Set<string>([
+          ...reservedInstinctIds,
+          ...mergedInstincts.map((i) => i.id),
+        ]);
         const pass3InstinctRecords: InstinctRecord[] = pass3Delta.emergentInstincts.map(
           (e, idx) => {
             const rec: InstinctRecord = {
-              id: `INST-P3-${String(idx + 1).padStart(2, "0")}`,
+              id: allocateNonCollidingInstinctId(`INST-P3-${String(idx + 1).padStart(2, "0")}`, p3UsedIds),
               trigger: e.trigger,
               reflex: e.reflex,
               why: e.why,
@@ -2545,9 +2842,10 @@ export class OntoCompactOrchestrator {
         activeNextSteps = [...new Set([...activeNextSteps, ...p3Next.steps])].slice(0, 8);
       }
       if (pass3Delta.crossEpisodeDependencies.length > 0) {
-        crossEpisodeDependencies = [
-          ...new Set([...crossEpisodeDependencies, ...pass3Delta.crossEpisodeDependencies]),
-        ].slice(0, 10);
+        crossEpisodeDependencies = filterStaleCrossEpisodeDependencies(
+          [...new Set([...crossEpisodeDependencies, ...pass3Delta.crossEpisodeDependencies])],
+          mergedEpisodes,
+        ).slice(0, 10);
       }
     }
     const pass3LatencyMs = pass3Executed ? Date.now() - pass3Started : 0;
@@ -2934,7 +3232,7 @@ export function augmentEpisodeAnchorsFromCards(
   episodeBuckets: ReadonlyMap<string, readonly string[]>,
   cardsById: ReadonlyMap<string, StepCard>,
 ): number {
-  const DEEP_PATH_RE = /(?:^|[\s"'`(:=])(\/(?:tmp|var\/tmp|home|Users|root|mnt|opt)\/[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~@-]+){1,})/gm;
+  const DEEP_PATH_RE = /(?:^|[\s"'`(:=])(\/(?:tmp|var\/tmp|home|Users|root|mnt|opt|app|workspace|srv)\/[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~@-]+){1,})/gm;
   const BRANCH_RE = /\b(task|feature|fix|hotfix|bugfix)\/[A-Za-z0-9][A-Za-z0-9._-]{8,}\b/g;
   // Iteration-3: dashed UUIDs join the backstop classes. Thread/task/session UUIDs are
   // exactly the identifiers Pass 2 most often truncates to their hex prefix (the bf2
@@ -3072,7 +3370,7 @@ export function detectCrossEpisodePathDependencies(
       const ownerTitle = episodes.find((e) => e.id === ownerId)?.title ?? ownerId;
       const examples = [...paths].filter((p) => p !== root && p.startsWith(root)).slice(0, 2);
       const what = examples.length > 0 ? examples.join(", ") : root;
-      const line = `${dependent.title} references ${what} inside the worktree ${root} set up by "${ownerTitle}" (${ownerId}); do not remove ${root} until ${dependent.title} finishes or has its own copy.`;
+      const line = `${dependent.title} references ${what} under ${root} set up by "${ownerTitle}" (${ownerId}); do not remove ${root} until ${dependent.title} finishes or has its own copy.`;
       const key = `${dependent.id}|${root}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -3080,6 +3378,73 @@ export function detectCrossEpisodePathDependencies(
     }
   }
   return deps;
+}
+
+const FAILING_OUTPUT_RE =
+  /\b(?:FAIL(?:ED)?|AssertionError|\d+\s+(?:failing|failed)\s+tests?|tests?\s+failed|exit\s+(?:code|status)\s+[1-9]|traceback|segmentation\s+fault)\b/i;
+
+const UNRESOLVED_EPISODE_SUMMARY_RE =
+  /\b(?:\d+\s+(?:failing|failed)\s+tests?|tests?\s+(?:still\s+)?failing|unresolved\s+(?:error|bug|failure)|still\s+(?:failing|running|in\s+progress|investigating)|background\s+(?:job|process)\s+(?:still\s+)?(?:running|active|live)|not\s+yet\s+(?:implemented|created|verified|built|written))\b/i;
+
+const FINAL_COMPLETION_SIGNAL_RE =
+  /\b(?:all\s+tests?\s+pass(?:ed|ing)?|task\s+(?:is\s+)?(?:complete|done|finished)|verified\s+and\s+complete|ready\s+for\s+review|final\s+(?:answer|deliverable|summary)|task\s+done|work\s+(?:is\s+)?complete)\b/i;
+
+const ACTIVE_TOOL_NAME_RE =
+  /^(?:bash|sh|shell|exec|run_command|edit|write|patch|create_file|apply_patch|read|read_file|grep|rg|glob|find|python|gdb|objdump)$/i;
+
+/**
+ * True when an episode's chronological cards carry an error (`hasError` or errored tool/PTC
+ * output) with no subsequent error-free execution/verification card in the same episode.
+ */
+export function episodeHasUnresolvedTailError(epCards: readonly StepCard[]): boolean {
+  if (epCards.length === 0) return false;
+  let lastErrIdx = -1;
+  for (let i = 0; i < epCards.length; i++) {
+    const c = epCards[i]!;
+    const cardErr =
+      c.hasError ||
+      c.toolOutputs.some((o) => o.isError) ||
+      c.ptcDispatches.some((p) => p.isError);
+    if (cardErr) lastErrIdx = i;
+  }
+  if (lastErrIdx === -1) return false;
+  if (lastErrIdx === epCards.length - 1) return true;
+  for (let i = lastErrIdx + 1; i < epCards.length; i++) {
+    const c = epCards[i]!;
+    if (c.hasError) continue;
+    const hasCleanToolResult =
+      c.toolOutputs.some((o) => !o.isError) || c.ptcDispatches.some((p) => !p.isError);
+    if (!hasCleanToolResult) continue;
+    const combinedText = [
+      c.assistantText,
+      ...c.toolOutputs.map((o) => o.fullText),
+      ...c.ptcDispatches.map((p) => p.fullOutput),
+    ].join("\n");
+    if (!FAILING_OUTPUT_RE.test(combinedText)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * True when the tail cards of a span show active mid-session coding/build/investigation
+ * activity or unresolved errors rather than an explicitly verified completion state.
+ */
+export function tailShowsMidSessionActivity(spanCards: readonly StepCard[]): boolean {
+  if (spanCards.length === 0) return false;
+  const tail = spanCards.slice(-3);
+  const latest = tail[tail.length - 1]!;
+  if (!latest.hasError && FINAL_COMPLETION_SIGNAL_RE.test(latest.assistantText)) {
+    return false;
+  }
+  return tail.some((c) => {
+    if (c.hasError) return true;
+    if (c.toolCalls.some((t) => ACTIVE_TOOL_NAME_RE.test(t.name))) return true;
+    if (c.toolOutputs.some((o) => o.isError || FAILING_OUTPUT_RE.test(o.fullText))) return true;
+    if (c.ptcDispatches.some((p) => p.isError)) return true;
+    return false;
+  });
 }
 
 function formatBorderlineIndex(borderlineCards: readonly BorderlineCard[]): string {
