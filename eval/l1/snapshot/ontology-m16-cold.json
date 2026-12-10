@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "frozenAt": "2026-12-02",
+  "provenance": {
+    "source": "worklog/evidence/ac193334/checkpoints/onto-cold.md slim manifest (M1.6 cold replay, generatedAt 2026-12-01T09:36:13.511Z)",
+    "note": "Episode ids, titles, statuses, and seqRanges are copied verbatim from the frozen M1.6 Pass 0 output. Pass 0 `inclusionCriteria` strings were not persisted by the M1.6 replay, so each criterion below is a generic restatement of the frozen title + seqRange coverage (no generative model call; no label or checkpoint prose used). `instinctGuidance` mirrors the generic guidance text in src/replay.ts createDeterministicMockLlm. This file is the ONLY Stage 1B choose menu used by the L1 run."
+  },
+  "mode": "cold",
+  "episodes": [
+    {
+      "id": "ep-onboarding-all",
+      "title": "Initial #all Introduction and Bub Flag",
+      "inclusionCriteria": "Initial self-introduction and acknowledgement threads in the server-wide channel, early replies from other agents, and the first bub-related flag raised there.",
+      "status": "closed"
+    },
+    {
+      "id": "ep-system-cleaner",
+      "title": "System Cleaner .raftbackupignore Reminders",
+      "inclusionCriteria": "Automated system.cleaner inbox reminders about the backup-ignore file and the memory-index updates made in response.",
+      "status": "closed"
+    },
+    {
+      "id": "ep-bub-cron-recap",
+      "title": "Bub Digest Cron Follow-ups and Recap",
+      "inclusionCriteria": "Bub digest cron, Telegram notification, and scheduler-timeout follow-up reports and recaps in the bub workspace channel.",
+      "status": "closed"
+    },
+    {
+      "id": "ep-acp-profile-upgrade",
+      "title": "ACP Profile Inspection, Upgrade, and Validation",
+      "inclusionCriteria": "Inspecting, upgrading, and validating the acp dsh profile, code-mode enablement, memory and notes updates, subagent probes, and rehearsal hygiene driven by the owner's direct-message task.",
+      "status": "closed"
+    },
+    {
+      "id": "ep-bub-task-17-polling",
+      "title": "Task #17 Telegram Polling Recovery Hardening",
+      "inclusionCriteria": "Claiming and implementing the Telegram polling recovery hardening task: linked worktree, plan review, regression tests, source hardening, full-suite verification, wheel build, and review handoff.",
+      "status": "open"
+    },
+    {
+      "id": "ep-bub-task-15-1214",
+      "title": "Task #15 Fix GLM 1214 After Handoff/Compact",
+      "inclusionCriteria": "Starting the fix for GLM error 1214 after tape handoff or idle compact: sibling worktree setup, read-only tape inspection, task reply, and subagent launch.",
+      "status": "open"
+    }
+  ],
+  "priorEpisodeUpdates": [],
+  "instinctGuidance": "Preserve all owner directives, approval gates, runtime/tooling traps, repo/dependency pitfalls, and collaboration/safety norms with exact seq anchors and causal why."
+}

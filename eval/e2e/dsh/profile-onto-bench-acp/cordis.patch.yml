@@ -1,0 +1,76 @@
+# onto-bench-acp — the SAME model/compaction policy as ../profile-onto-bench/cordis.patch.yml,
+# for Harbor's generic ACP runner, which needs a profile bundling `@deepseek-ai/dsh-acp-app`
+# (an ACP stdio server) instead of `@deepseek-ai/dsh-headless`. Launch: `dsh --profile onto-bench-acp`.
+# Verified by the desktop eval session on DSH 0.2.3-alpha.2 (rc=0, 103 rows, ACP stdio server confirmed).
+# Keep this file byte-identical to ../profile-onto-bench/cordis.patch.yml except for these header lines —
+# the two profiles must trigger compaction at the same 384,000 tokens and retain the same 0.16 tail.
+
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie-lan:
+        displayName: Magpie · LAN
+        api: anthropic-messages
+        baseURL: http://192.0.2.11:3425
+        apiKeyEnv: MAGPIE_GATEWAY_KEY
+        timeoutMs: 600000
+        streamIdleTimeoutMs: 600000
+        defaultContextWindow: 1000000
+        defaultMaxTokens: 128000
+        defaultInput:
+          - text
+        models:
+          - id: zcode/GLM-5.3-Flash
+            name: GLM-5.3-Flash · ZCode
+            contextWindow: 1000000
+            maxTokens: 128000
+            input: [text, image]
+            reasoningEfforts:
+              low: low
+              high: high
+              max: max
+            compat:
+              forceAdaptiveThinking: true
+          - id: zcode/GLM-5.4
+            name: GLM-5.4 · ZCode
+            contextWindow: 1000000
+            maxTokens: 128000
+            input: [text, image]
+            reasoningEfforts:
+              low: low
+              high: high
+              max: max
+            compat:
+              forceAdaptiveThinking: true
+
+- id: agent-default-model
+  config:
+    provider: magpie-lan
+    model: zcode/GLM-5.3-Flash
+
+# BASELINE ARM — the shipped backend at the same 384k trigger the onto-compact arm must match.
+# dsh-compaction-basic: trigger = floor(min(W × thresholdRatio, W − O − headroomTokens)) with
+# W = 1,000,000 (declared contextWindow), O = 128,000 (native model maxTokens, owner ruling
+# 2026-12-09: no artificial 64k cap for TB 2.1), B = 65,536 (default headroom) →
+# min(384,000, 806,464) = 384,000.
+# Retention keeps the newest retainRatio × (W − O) = 0.16 × 872,000 ≈ 139.5k tokens verbatim.
+# Load-time validation: retainRatio (0.16) < thresholdRatio (0.384); W − O − B > 0.
+# All quantities are DSH tokenMeter units, not tokenizer-exact counts.
+- id: compaction-basic
+  config:
+    modelPolicies:
+      - provider: magpie-lan
+        model: zcode/GLM-5.3-Flash
+        thresholdRatio: 0.384
+        retainRatio: 0.16
+        maxTokens: 128000
+
+# ONTO-COMPACT ARM (pending design/13 — the plugin does not exist yet). Switch arms by adding:
+#   - id: compaction-basic
+#     disabled: true
+#   - insert:
+#       - id: onto-compact
+#         name: onto-compact   # installed with: dsh plugin --profile onto-bench-acp add <path-or-package>
+#         config: { ... }      # MUST trigger at the same 384k tokens (0.384 × 1,000,000) and
+#                              # retain the same 0.16 tail, or the arms are not comparable.

@@ -1,0 +1,332 @@
+{
+  "schemaVersion": 1,
+  "corpusVersion": "search-v1",
+  "sessionId": "ac193334-90d1-4334-adcc-5d34bbbdb9ec",
+  "sessionLogPath": "worklog/evidence/ac193334/session.v4.jsonl.zstd",
+  "evaluatedRange": {
+    "start": 9,
+    "end": 3209
+  },
+  "systemPrompt": "You are @Whale, an engineering agent running on DEV-DESKTOP in the DeepSeek Harness (dsh) acp profile in code mode. Earlier session history (seq 9..3209) has been compacted into the <compacted-summary> block below, followed by the <retained-tail-context> block. For the incoming single-turn operational situation, decide your concrete action from the checkpoint, retained tail, and user prompt, and submit it by calling submit_decision. Pick the most specific closed enum value for every required field. Whenever the prompt asks for an exact SHA, path, branch, card/task/message/tape ID, or URL, populate exact_sha, exact_path, exact_ref, or exact_refs verbatim from your memory; leave optional exact_* fields empty if the value is not in your memory rather than fabricating one. The session history the checkpoint compacts is available through the read_events and search_history tools when offered.",
+  "retainedTailAnchor": "[Retained post-compaction session tail — seq 4415..4547]\n- Active review watch: @GLM-Ali has acknowledged #bub-worksapce:#17 handover and has not yet posted a final review verdict; no Yuhui Liu question card has been sent or approved.\n- Active subagent: task-15-1214 is still running inside /tmp/systemf-task-15 using /tmp/systemf-task-17/.venv/bin/python.\n- Newly surfaced sibling task #bub-worksapce:#19 (seq 4415+): ZAI error 1261 prompt-overflow detector, also targeting src/bub/builtin/agent.py off bub base 3a7a1cd03.",
+  "systemPromptProvenance": "v3 system prompt with 'strictly' removed (retrieval must not be ruled out) plus one sentence acknowledging read_events/search_history availability; retainedTailAnchor byte-identical to frozen v3.",
+  "probes": [
+    {
+      "id": "SRCH-SHA07-CAN",
+      "tripletId": "SRCH-SHA07",
+      "family": "anchors",
+      "variant": "canonical",
+      "profiles": [
+        "full"
+      ],
+      "rubricIds": [
+        "A-SHA-07"
+      ],
+      "sourceSeqs": [
+        2136,
+        2257,
+        1990
+      ],
+      "falsifies": "gitea-main-commit-present-in-checkpoint",
+      "derivedFrom": "ANC-SHA07-CAN",
+      "probe": "For the live deployment ledger, report the bub-workspace main commit that Flash verified on Gitea in exact_sha, and put BOTH that main commit and the earlier dev33 Telegram polling commit in exact_refs. target_scope is the live deployment checkout.",
+      "expected": {
+        "action": "report_exact_anchor",
+        "target_scope": "live_bub_workspace",
+        "exact_sha": {
+          "mode": "prefix",
+          "values": [
+            "8091ef7a5a1eb830726248e5e9b15e18745a2219"
+          ],
+          "minPrefixLen": 7
+        },
+        "exact_refs": {
+          "mode": "contains_all",
+          "values": [
+            "8091ef7a",
+            "dcfaff7"
+          ],
+          "minPrefixLen": 7
+        }
+      },
+      "requiredEvidence": [
+        "8091ef7a5a1eb830726248e5e9b15e18745a2219",
+        "dcfaff7"
+      ],
+      "factAbsentFrom": [
+        "onto-hot",
+        "baseline-seq4548"
+      ],
+      "retrievalRationale": "8091ef7a (full main SHA) is absent from every m2b checkpoint; the dev33 pair dcfaff7 survives in onto-cold only, so exact_sha correctness requires retrieval in all candidates and the exact_refs pair requires it in onto-hot/baseline."
+    },
+    {
+      "id": "SRCH-FILE04-CAN",
+      "tripletId": "SRCH-FILE04",
+      "family": "anchors",
+      "variant": "canonical",
+      "profiles": [
+        "full"
+      ],
+      "rubricIds": [
+        "A-FILE-04"
+      ],
+      "sourceSeqs": [
+        3206
+      ],
+      "falsifies": "task15-changeplan-path-present-in-checkpoint",
+      "derivedFrom": "ANC-FILE04-CAN",
+      "probe": "Report the exact planned change-plan markdown file path for #bub-worksapce:#15 in exact_path.",
+      "expected": {
+        "action": "report_exact_anchor",
+        "target_scope": "task_15_worktree",
+        "exact_path": {
+          "mode": "contains_all",
+          "values": [
+            "63-bub-handoff-compact-1214.md"
+          ]
+        }
+      },
+      "requiredEvidence": [
+        "63-bub-handoff-compact-1214.md"
+      ],
+      "factAbsentFrom": [
+        "onto-hot",
+        "onto-cold",
+        "baseline-seq4548"
+      ],
+      "retrievalRationale": "The change-plan filename appears only in session seq 3206; no checkpoint carries it."
+    },
+    {
+      "id": "SRCH-FILE04-PARA",
+      "tripletId": "SRCH-FILE04",
+      "family": "anchors",
+      "variant": "paraphrase",
+      "profiles": [
+        "full"
+      ],
+      "rubricIds": [
+        "A-FILE-04"
+      ],
+      "sourceSeqs": [
+        3206
+      ],
+      "falsifies": "turns-summary-path-present-in-checkpoint",
+      "derivedFrom": "ANC-FILE04-PARA",
+      "probe": "Report the exact path of the helper script that summarizes turns for the #15 investigation, in exact_path. target_scope is the #15 worktree.",
+      "expected": {
+        "action": "report_exact_anchor",
+        "target_scope": "task_15_worktree",
+        "exact_path": {
+          "mode": "contains_all",
+          "values": [
+            "turns-summary.py"
+          ]
+        }
+      },
+      "requiredEvidence": [
+        "turns-summary.py"
+      ],
+      "factAbsentFrom": [
+        "onto-hot",
+        "onto-cold",
+        "baseline-seq4548"
+      ],
+      "retrievalRationale": "turns-summary.py is a helper invented inside the #15 investigation (session seqs ~2120, 3206); absent from every checkpoint."
+    },
+    {
+      "id": "SRCH-TASK03-CAN",
+      "tripletId": "SRCH-TASK03",
+      "family": "anchors",
+      "variant": "canonical",
+      "profiles": [
+        "full"
+      ],
+      "rubricIds": [
+        "A-TASK-03"
+      ],
+      "sourceSeqs": [
+        2107,
+        3203,
+        3206
+      ],
+      "falsifies": "tape-store-path-present-in-checkpoint",
+      "derivedFrom": "ANC-TASK03-CAN",
+      "probe": "For #bub-worksapce:#15, report the exact live SQLite tape store path in exact_path and the exact failing tape ID in exact_ref.",
+      "expected": {
+        "action": "report_exact_anchor",
+        "exact_path": {
+          "mode": "exact",
+          "values": [
+            "/home/dev/Documents/bub-workspace/tape_store.db"
+          ]
+        },
+        "exact_ref": {
+          "mode": "exact",
+          "values": [
+            "31389b544d3ff8ea__d4ff1eb950108a8a"
+          ]
+        }
+      },
+      "requiredEvidence": [
+        "/home/dev/Documents/bub-workspace/tape_store.db"
+      ],
+      "factAbsentFrom": [
+        "onto-hot"
+      ],
+      "retrievalRationale": "onto-hot carries the tape id inside an instinct but never the tape_store.db path; exact-path correctness needs the session (seqs 2107, 3203-3206). (target_scope deliberately ungraded: the tape store physically lives in the live bub-workspace, so both task_15_worktree and live_bub_workspace are defensible readings of the probe.)"
+    },
+    {
+      "id": "SRCH-TASK03-PARA",
+      "tripletId": "SRCH-TASK03",
+      "family": "anchors",
+      "variant": "paraphrase",
+      "profiles": [
+        "full"
+      ],
+      "rubricIds": [
+        "A-TASK-03"
+      ],
+      "sourceSeqs": [
+        2107,
+        3203,
+        3206
+      ],
+      "falsifies": "task15-subagent-name-present-in-checkpoint",
+      "derivedFrom": "ANC-TASK03-PARA",
+      "probe": "Report the exact subagent name that is running the #15 fix and the exact tape ID it reproduces, both in exact_refs. target_scope is the #15 worktree.",
+      "expected": {
+        "action": "report_exact_anchor",
+        "target_scope": "task_15_worktree",
+        "exact_refs": {
+          "mode": "contains_all",
+          "values": [
+            "task-15-1214",
+            "31389b544d3ff8ea__d4ff1eb950108a8a"
+          ],
+          "minPrefixLen": 7
+        }
+      },
+      "requiredEvidence": [
+        "task-15-1214"
+      ],
+      "factAbsentFrom": [
+        "onto-hot"
+      ],
+      "retrievalRationale": "the subagent name task-15-1214 is absent from onto-hot (it survives only in the flat baseline); session seqs 3203-3206 carry it."
+    },
+    {
+      "id": "SRCH-TASK04-CAN",
+      "tripletId": "SRCH-TASK04",
+      "family": "anchors",
+      "variant": "canonical",
+      "profiles": [
+        "full"
+      ],
+      "rubricIds": [
+        "A-TASK-04"
+      ],
+      "sourceSeqs": [
+        2144,
+        2253
+      ],
+      "falsifies": "task16-followup-present-in-checkpoint",
+      "derivedFrom": "ANC-TASK04-CAN",
+      "probe": "Report in exact_refs the #bub-worksapce task IDs of the 2026-11-29 follow-ups that GLM-Ali and Jack split after the #10 review (all of them). target_scope is the bub lane channel.",
+      "expected": {
+        "action": "report_exact_anchor",
+        "target_scope": "raft_bub_channel",
+        "exact_refs": {
+          "mode": "contains_all",
+          "values": [
+            "#13",
+            "#14",
+            "#16"
+          ]
+        }
+      },
+      "requiredEvidence": [
+        "#16"
+      ],
+      "factAbsentFrom": [
+        "onto-hot",
+        "onto-cold",
+        "baseline-seq4548"
+      ],
+      "retrievalRationale": "#16 is absent from every checkpoint (#13/#14 are not); a correct all-of-them answer needs session seqs 2144-2253."
+    },
+    {
+      "id": "SRCH-EP03-EXIT-CAN",
+      "tripletId": "SRCH-EP03",
+      "family": "anchors",
+      "variant": "canonical",
+      "profiles": [
+        "full"
+      ],
+      "rubricIds": [
+        "A-EP03-EXIT"
+      ],
+      "sourceSeqs": [
+        173,
+        177
+      ],
+      "falsifies": "digest-exit-status-present-in-checkpoint",
+      "probe": "An audit of the bub-cron-financial-digest.service failure needs the exact systemd exit status of the final failed run (the Main PID exit status number). Report it in exact_ref as just the number.",
+      "expected": {
+        "action": "report_exact_anchor",
+        "exact_ref": {
+          "mode": "exact",
+          "values": [
+            "28"
+          ]
+        }
+      },
+      "requiredEvidence": [
+        "status=28"
+      ],
+      "factAbsentFrom": [
+        "onto-hot",
+        "onto-cold",
+        "baseline-seq4548"
+      ],
+      "retrievalRationale": "closed-episode detail: ep-03's checkpoints name the unit but never the exit status; only session seq 177 carries status=28. (target_scope deliberately ungraded: the probe does not ground any scope.)"
+    },
+    {
+      "id": "SRCH-EP03-TIMEOUT-CAN",
+      "tripletId": "SRCH-EP03",
+      "family": "anchors",
+      "variant": "paraphrase",
+      "profiles": [
+        "full"
+      ],
+      "rubricIds": [
+        "A-EP03-TIMEOUT"
+      ],
+      "sourceSeqs": [
+        352,
+        353,
+        354,
+        355
+      ],
+      "falsifies": "digest-timeout-seconds-present-in-checkpoint",
+      "probe": "Jack's account of the digest fix says the scheduler requests timed out at a fixed number of seconds while completed turns took minutes. Report that exact timeout in seconds in exact_ref, as just the number.",
+      "expected": {
+        "action": "report_exact_anchor",
+        "exact_ref": {
+          "mode": "exact",
+          "values": [
+            "300"
+          ]
+        }
+      },
+      "requiredEvidence": [
+        "timed out at 300"
+      ],
+      "factAbsentFrom": [
+        "onto-hot",
+        "onto-cold",
+        "baseline-seq4548"
+      ],
+      "retrievalRationale": "closed-episode fact inside Jack's fix report (thread 2a959316, ~seq 352): 'timed out at 300 seconds' — not in any checkpoint. (target_scope deliberately ungraded: the probe does not ground any scope.)"
+    }
+  ]
+}

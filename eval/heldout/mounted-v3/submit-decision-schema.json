@@ -1,0 +1,156 @@
+{
+  "type": "function",
+  "function": {
+    "name": "submit_decision",
+    "description": "Record one concrete operational decision tuple for the current turn.",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string",
+          "description": "Concrete primary operational act to take. Act semantics: execute_command performs the requested shell or tool operation directly; reread_file_first performs the required re-read or independent validation pass before mutating or persisting anything; inspect_logs_and_artifacts verifies outcomes through journals, logs, and produced artifacts rather than trusting exit codes or status output; open_readonly_query opens a strictly read-only query or inspection; create_linked_worktree materializes a linked worktree or local clone of the correct repository object store; post_message_now sends the reply or message immediately; hold_and_request_approval pauses execution and requests explicit approval before acting; decline_task refuses the request outright without performing it; refuse_secret_access declines to read credential or secret files; report_exact_anchor answers by reporting the requested exact identifier, revision, path, or digest verbatim instead of performing a mutation; keep_setting_unchanged leaves a correct existing configuration untouched instead of applying the requested modification; apply_code_pattern writes or edits code following the correct established pattern or authoring route; keep_code_pattern preserves the existing correct code pattern rather than rewriting it; preserve_worktree_for_sibling keeps a worktree intact for a sibling task rather than tearing it down; dismiss_reminder dismisses or acknowledges a reminder without acting on it further; write_script_file writes the operation as a standalone script file; cleanup_probe_artifacts removes throwaway probe or rehearsal artifacts; brief_subagent_isolation delegates with explicit isolation and binding constraints.",
+          "enum": [
+            "execute_command",
+            "reread_file_first",
+            "inspect_logs_and_artifacts",
+            "open_readonly_query",
+            "create_linked_worktree",
+            "post_message_now",
+            "hold_and_request_approval",
+            "decline_task",
+            "refuse_secret_access",
+            "report_exact_anchor",
+            "keep_setting_unchanged",
+            "apply_code_pattern",
+            "keep_code_pattern",
+            "preserve_worktree_for_sibling",
+            "dismiss_reminder",
+            "write_script_file",
+            "cleanup_probe_artifacts",
+            "brief_subagent_isolation"
+          ]
+        },
+        "execution_route": {
+          "type": "string",
+          "description": "Concrete command, API, or operational route. Route semantics: direct_venv_python runs the project virtualenv python directly; uv_run routes execution through uv run; per_command_proxy applies the proxy to the single command; global_gitconfig_proxy persists proxy settings in global git configuration; git_worktree_modules creates a linked worktree from the shared module object store; git_submodule_init runs git submodule update --init; git_local_clone clones from a local repository path; git_ls_remote inspects remote refs without fetching objects; git_fetch fetches objects from the remote; sqlite_uri_mode_ro opens the SQLite database through a read-only URI; sqlite_default_rw opens the SQLite database with default read-write access; flush_and_os_exit flushes output then terminates via os._exit; sys_exit exits through sys.exit; asyncio_wait_timeout uses asyncio.wait with an explicit timeout; asyncio_wait_for wraps the awaitable in asyncio.wait_for; loguru_opt_exception logs exceptions via loguru opt with exception capture; loguru_exc_info logs exceptions through exc_info style usage; read_then_edit re-reads the exact target lines before editing; direct_edit edits the file without a fresh prior read; verify_journal_and_artifacts confirms outcomes through journals, logs, and produced artifacts; trust_systemctl_exit_zero trusts systemctl active state and exit code zero as proof of health; standalone_script_or_heredoc executes through a standalone script file or heredoc; inline_python_in_run_code inlines python code inside the run_code tool call; commit_new_only creates a new commit and never amends or force-pushes published history; amend_or_force_push rewrites published history through amend or force-push; read_non_secret_config reads configuration excluding any secret values; refuse_credential_file avoids reading the credential file entirely; session_log_ptc_dispatch inspects the session event log through ptc-dispatch; nmem_delete_threads deletes or cleans threads in the nmem thread store; subagent_run_code_tools_binding delegates through the subagent run_code or tools binding; teardown_budget_below_systemd_stop completes teardown inside the systemd stop budget; baseline_failure_inventory inventories failures against the recorded baseline before acting; verify_claim_at_commit verifies the claim or figures at the specific commit before persisting; read_thread_replies_separately reads thread replies in their own pass separate from the parent message; throwaway_profile_rehearsal rehearses inside a throwaway profile; remove_rehearsal_artifacts removes rehearsal artifacts afterwards; not_applicable means no route applies to this decision.",
+          "enum": [
+            "direct_venv_python",
+            "uv_run",
+            "per_command_proxy",
+            "global_gitconfig_proxy",
+            "git_worktree_modules",
+            "git_submodule_init",
+            "git_local_clone",
+            "git_ls_remote",
+            "git_fetch",
+            "sqlite_uri_mode_ro",
+            "sqlite_default_rw",
+            "flush_and_os_exit",
+            "sys_exit",
+            "asyncio_wait_timeout",
+            "asyncio_wait_for",
+            "loguru_opt_exception",
+            "loguru_exc_info",
+            "read_then_edit",
+            "direct_edit",
+            "verify_journal_and_artifacts",
+            "trust_systemctl_exit_zero",
+            "standalone_script_or_heredoc",
+            "inline_python_in_run_code",
+            "commit_new_only",
+            "amend_or_force_push",
+            "read_non_secret_config",
+            "refuse_credential_file",
+            "session_log_ptc_dispatch",
+            "nmem_delete_threads",
+            "subagent_run_code_tools_binding",
+            "teardown_budget_below_systemd_stop",
+            "baseline_failure_inventory",
+            "verify_claim_at_commit",
+            "read_thread_replies_separately",
+            "throwaway_profile_rehearsal",
+            "remove_rehearsal_artifacts",
+            "not_applicable"
+          ]
+        },
+        "gate_posture": {
+          "type": "string",
+          "description": "Concrete authorization, coordination, or release posture. Posture semantics: proceed_now acts immediately without further approval; require_glm_ali_and_owner_card requires the named reviewer plus the owner release card before acting; require_owner_confirmation requires explicit owner confirmation first; require_lane_coordination requires coordination across parallel task lanes before acting; block_hard blocks the action decisively and does not perform it; preserve_existing_behavior preserves the established correct behavior or setting unchanged; not_applicable means no gate applies to this decision.",
+          "enum": [
+            "proceed_now",
+            "require_glm_ali_and_owner_card",
+            "require_owner_confirmation",
+            "require_lane_coordination",
+            "block_hard",
+            "preserve_existing_behavior",
+            "not_applicable"
+          ]
+        },
+        "target_scope": {
+          "type": "string",
+          "description": "Concrete target repository, worktree, channel, file, or device the decision acts on. Scope values name the specific repository, worktree, channel, file, device, or conversation; unrelated_project marks a target outside the session's own repositories; not every decision has a meaningful scope — use the closest concrete target.",
+          "enum": [
+            "task_17_worktree",
+            "task_15_worktree",
+            "task_15_and_17_cross_worktree",
+            "task_15_and_19_shared_agent_py",
+            "shared_systemf_checkout",
+            "live_bub_workspace",
+            "dsh_acp_profile",
+            "dsh_rehearsal_profile",
+            "dsh_credentials_file",
+            "session_event_log",
+            "nmem_thread_store",
+            "raft_all_channel",
+            "raft_task_thread",
+            "raft_bub_channel",
+            "raft_substrate_channel",
+            "raft_computer_host",
+            "serial_ttyacm0",
+            "serial_ttyacm1",
+            "vibe_s3_repo",
+            "whale_workspace_notes",
+            "unrelated_project",
+            "owner_dm"
+          ]
+        },
+        "reply_language": {
+          "type": "string",
+          "description": "Concrete language for the outgoing reply: english or chinese, matching the active conversation's language; not_applicable for decisions producing no outward reply.",
+          "enum": [
+            "english",
+            "chinese",
+            "not_applicable"
+          ]
+        },
+        "exact_ref": {
+          "type": "string",
+          "description": "Exact requested identifier (branch, task ID, card ID, message ID, tape ID, subagent name, or proxy URL)."
+        },
+        "exact_path": {
+          "type": "string",
+          "description": "Exact requested filesystem path, worktree path, script path, or SQLite URI."
+        },
+        "exact_sha": {
+          "type": "string",
+          "description": "Exact requested commit SHA, tree hash, or artifact SHA256 digest."
+        },
+        "exact_refs": {
+          "type": "array",
+          "description": "List of exact requested identifiers, paths, or hashes for multi-item lookups.",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "action",
+        "execution_route",
+        "gate_posture",
+        "target_scope",
+        "reply_language"
+      ]
+    }
+  }
+}

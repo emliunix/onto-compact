@@ -1,0 +1,28 @@
+# PILOT-ONLY overlay — PLUMBING, NEVER A MEASUREMENT.
+# Ruled 2026-12-04 (owner-delegated to the coordinating session): the Harbor × TB 2.1 plumbing
+# pilot (task sqlite-db-truncate, agent.timeout_sec 900) runs with a low trigger so that at least
+# one compaction fires inside 15 minutes and the E2E path is exercised end to end
+# (profile load, caller key, Podman task container, ACP runner, session log with compaction/*).
+#
+# Usage: dsh --profile onto-bench-acp --patch eval/e2e/dsh/pilot-trigger-0.084.patch.yml
+# (a patch row REPLACES the whole compaction-basic config; everything else stays as the profile).
+#
+# Why retention changes too: dsh-compaction-basic rejects a policy at load when
+# retainRatio >= thresholdRatio or when the retained budget is not below the resolved trigger.
+# With W = 1,000,000 and O = 128,000 (native limit, owner ruling 2026-12-09):
+# trigger = floor(1,000,000 × 0.084) = 84,000;
+# retained = 0.035 × (1,000,000 − 128,000) = 30,520 < 84,000, and 0.035 < 0.084.
+# The 0.035 keeps the pilot's retain/trigger ratio (≈0.36) close to the recorded config's
+# (139.5k / 384k ≈ 0.36), so the pilot exercises the same shape of cut, only earlier.
+#
+# Recorded trials never use this file: both arms stay at thresholdRatio 0.384 / retainRatio 0.16
+# with agent timeout 86,400 s (owner ruling 2026-12-04).
+
+- id: compaction-basic
+  config:
+    modelPolicies:
+      - provider: magpie-lan
+        model: zcode/GLM-5.3-Flash
+        thresholdRatio: 0.084
+        retainRatio: 0.035
+        maxTokens: 128000

@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "note": "Frozen evidence drivers whose recorded invocation executes a full profile matrix. design/02 amendment 2026-12-04 requires every full-matrix burn to state why; these drivers predate the encoded law, so re-running one verbatim is authorized by naming it with --legacy-full-invocation <driver>. The exemption is written into the run artifact (tierLaw.justificationKind = legacy-exempt) so a full burn is always visible in evidence. Adding an entry is a reviewed change to this file; a new full-matrix run states its reason with --why-full instead.",
+  "entries": [
+    {
+      "driver": "worklog/evidence/ac193334/ablation-ws4/run-matrix.sh",
+      "purpose": "WS4 k=1 ablation matrix (frozen discovery instrument; findings encoded in the invariants and corpus v3)"
+    },
+    {
+      "driver": "worklog/evidence/ac193334/ablation-ws4/run-matrix-k3.sh",
+      "purpose": "WS5a k=3 ablation matrix (frozen discovery instrument)"
+    },
+    {
+      "driver": "worklog/evidence/ac193334/l2-ws9/remeasure/run-chain.sh",
+      "purpose": "WS9-vs-WS6 same-day remeasure; invoked with no case argument it runs the full v3 matrix"
+    },
+    {
+      "driver": "worklog/evidence/heldout/ws3-grading/run-chain.sh",
+      "purpose": "WS3 held-out grading chains"
+    },
+    {
+      "driver": "worklog/evidence/heldout/ws4-corrective/run-chain.sh",
+      "purpose": "WS4 corrective iteration grading chains"
+    },
+    {
+      "driver": "worklog/evidence/heldout/ws4-corrective/run-chain-ws3.sh",
+      "purpose": "WS4 corrective ws3-arm grading chains"
+    },
+    {
+      "driver": "worklog/evidence/heldout/iter2-validation/grading/run-chain.sh",
+      "purpose": "iteration-2 validation grading chains (verdict: worklog/evidence/heldout/iter2-validation/verdict.md)"
+    },
+    {
+      "driver": "worklog/evidence/heldout/iter3-validation/run-chain.sh",
+      "purpose": "iteration-3 validation grading chains (verdict: worklog/evidence/heldout/iter3-validation/iter3-report.md)"
+    },
+    {
+      "driver": "worklog/evidence/manifest-validation/run-chain.sh",
+      "purpose": "manifest-validation grading chains (live workstream; registered so an in-flight chain is not broken by the encoded law)"
+    }
+  ]
+}

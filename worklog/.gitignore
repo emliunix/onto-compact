@@ -1,0 +1,4 @@
+# Worklogs are dated process evidence (leaves, never law, never referenced by canon/code).
+# Keep the directory tracked via this file; all worklog content stays local.
+*
+!.gitignore

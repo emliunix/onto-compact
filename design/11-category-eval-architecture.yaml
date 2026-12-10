@@ -1,0 +1,14 @@
+schema_version: 1
+kind: document-contract
+document:
+  path: design/11-category-eval-architecture.md
+  kind: design
+  depends_on:
+    - constitution.md
+    - design/00-design-file-guide.md
+    - design/02-eval-methodology.md
+    - design/04-checkpoint-category-coverage.md
+    - docs/eval-tiers.md
+commands:
+  - uv run --group test python -m pytest -q
+evidence_level: E1

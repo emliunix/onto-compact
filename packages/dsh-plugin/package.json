@@ -1,0 +1,39 @@
+{
+  "name": "onto-compact-dsh",
+  "version": "0.1.0",
+  "description": "onto-compact as a DeepSeek Harness (DSH) compaction plugin: the engine's checkpoint content inside DSH's own compaction lifecycle, through BasicCompactionEngine's summarize() hook (design/13)",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./align": "./dist/align.js",
+    "./llm-adapter": "./dist/llm-adapter.js",
+    "./receipt": "./dist/receipt.js"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "npm --prefix ../.. run build && tsc -p tsconfig.build.json"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "onto-compact": "file:../..",
+    "deepclause-sdk": "0.0.89"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.2.0-alpha.1",
+    "@deepseek-ai/dsh-compaction": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-compaction-basic": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-session": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-llm": "0.2.3-alpha.2"
+  }
+}

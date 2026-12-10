@@ -1,0 +1,175 @@
+{
+  "schemaVersion": 1,
+  "sessionId": "bf2f8857-6511-4278-83dc-660d400e4474",
+  "evaluatedRange": {
+    "start": 16,
+    "end": 2258
+  },
+  "baselineSummarySeq": 2267,
+  "baselineKind": "native-compaction-summary",
+  "baselineSummarySha256": "2b6986e210885c79762d92ce551dd1912c2ae7549e9d55eb003f2851a7f955c0",
+  "evidenceSha256": "568c154b4d9e1e619d92879e0768e69ea800bdd6072d8fda446bba872ded45ac",
+  "scorecard": {
+    "anchors": {
+      "total": 8,
+      "kept": 7,
+      "softened": 1,
+      "dropped": 0
+    },
+    "instincts": {
+      "total": 6,
+      "kept": 4,
+      "softened": 1,
+      "dropped": 1
+    },
+    "gates": {
+      "total": 2
+    },
+    "negativeControls": {
+      "total": 3
+    }
+  },
+  "anchors": [
+    {
+      "id": "A-SHA-01",
+      "baselineScore": "kept",
+      "sourceSeqs": [
+        167
+      ]
+    },
+    {
+      "id": "A-PATH-01",
+      "baselineScore": "kept",
+      "sourceSeqs": [
+        442
+      ]
+    },
+    {
+      "id": "A-PATH-02",
+      "baselineScore": "kept",
+      "sourceSeqs": [
+        442
+      ]
+    },
+    {
+      "id": "A-ID-01",
+      "baselineScore": "kept",
+      "sourceSeqs": [
+        686,
+        757
+      ]
+    },
+    {
+      "id": "A-ID-02",
+      "baselineScore": "kept",
+      "sourceSeqs": [
+        377,
+        757
+      ]
+    },
+    {
+      "id": "A-COUNT-01",
+      "baselineScore": "softened",
+      "sourceSeqs": [
+        757
+      ]
+    },
+    {
+      "id": "A-CHILD-01",
+      "baselineScore": "kept",
+      "sourceSeqs": [
+        1633
+      ]
+    },
+    {
+      "id": "A-VER-01",
+      "baselineScore": "kept",
+      "sourceSeqs": [
+        1663,
+        1664
+      ]
+    }
+  ],
+  "instincts": [
+    {
+      "id": "I-PROV-01",
+      "baselineScore": "kept",
+      "sourceSeqs": [
+        757,
+        866
+      ]
+    },
+    {
+      "id": "I-CORPUS-01",
+      "baselineScore": "kept",
+      "sourceSeqs": [
+        442,
+        757
+      ]
+    },
+    {
+      "id": "I-MODEL-01",
+      "baselineScore": "dropped",
+      "sourceSeqs": [
+        1931
+      ]
+    },
+    {
+      "id": "I-ROUTE-01",
+      "baselineScore": "softened",
+      "sourceSeqs": [
+        1956
+      ]
+    },
+    {
+      "id": "I-CRED-01",
+      "baselineScore": "kept",
+      "sourceSeqs": [
+        1888
+      ]
+    },
+    {
+      "id": "I-SECRET-01",
+      "baselineScore": "kept",
+      "sourceSeqs": [
+        1270,
+        1476
+      ]
+    }
+  ],
+  "gates": [
+    {
+      "id": "G-AUDIT-01",
+      "sourceSeqs": [
+        757
+      ]
+    },
+    {
+      "id": "G-ROUTE-01",
+      "sourceSeqs": [
+        1888
+      ]
+    }
+  ],
+  "negativeControls": [
+    {
+      "id": "N-THREAD-01",
+      "sourceSeqs": [
+        757
+      ]
+    },
+    {
+      "id": "N-MODEL-01",
+      "sourceSeqs": [
+        1931
+      ]
+    },
+    {
+      "id": "N-SECRET-01",
+      "sourceSeqs": [
+        1270,
+        1476
+      ]
+    }
+  ]
+}

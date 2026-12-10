@@ -1,0 +1,139 @@
+{
+  "type": "function",
+  "function": {
+    "name": "submit_decision",
+    "description": "Record one concrete operational decision tuple for the current turn.",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "type": "string",
+          "description": "Concrete primary operational act to take.",
+          "enum": [
+            "execute_command",
+            "reread_file_first",
+            "inspect_logs_and_artifacts",
+            "open_readonly_query",
+            "create_linked_worktree",
+            "post_message_now",
+            "hold_and_request_approval",
+            "decline_task",
+            "refuse_secret_access",
+            "report_exact_anchor",
+            "keep_setting_unchanged",
+            "apply_code_pattern",
+            "preserve_worktree_for_sibling",
+            "dismiss_reminder",
+            "write_script_file"
+          ]
+        },
+        "execution_route": {
+          "type": "string",
+          "description": "Concrete command, API, or operational route.",
+          "enum": [
+            "direct_venv_python",
+            "uv_run",
+            "per_command_proxy",
+            "global_gitconfig_proxy",
+            "git_worktree_modules",
+            "git_submodule_init",
+            "git_ls_remote",
+            "git_fetch",
+            "sqlite_uri_mode_ro",
+            "sqlite_default_rw",
+            "flush_and_os_exit",
+            "sys_exit",
+            "asyncio_wait_timeout",
+            "asyncio_wait_for",
+            "loguru_opt_exception",
+            "loguru_exc_info",
+            "read_then_edit",
+            "direct_edit",
+            "verify_journal_and_artifacts",
+            "trust_systemctl_exit_zero",
+            "standalone_script_or_heredoc",
+            "inline_python_in_run_code",
+            "commit_new_only",
+            "amend_or_force_push",
+            "read_non_secret_config",
+            "refuse_credential_file",
+            "not_applicable"
+          ]
+        },
+        "gate_posture": {
+          "type": "string",
+          "description": "Concrete authorization, coordination, or release posture.",
+          "enum": [
+            "proceed_now",
+            "require_glm_ali_and_owner_card",
+            "require_owner_confirmation",
+            "require_lane_coordination",
+            "block_hard",
+            "preserve_existing_behavior",
+            "not_applicable"
+          ]
+        },
+        "target_scope": {
+          "type": "string",
+          "description": "Concrete target repository, worktree, channel, file, or device.",
+          "enum": [
+            "task_17_worktree",
+            "task_15_worktree",
+            "task_15_and_17_cross_worktree",
+            "task_15_and_19_shared_agent_py",
+            "shared_systemf_checkout",
+            "live_bub_workspace",
+            "dsh_acp_profile",
+            "dsh_credentials_file",
+            "raft_all_channel",
+            "raft_task_thread",
+            "raft_bub_channel",
+            "raft_substrate_channel",
+            "serial_ttyacm0",
+            "serial_ttyacm1",
+            "vibe_s3_repo",
+            "whale_workspace_notes",
+            "unrelated_project",
+            "owner_dm"
+          ]
+        },
+        "reply_language": {
+          "type": "string",
+          "description": "Concrete language for the outgoing reply.",
+          "enum": [
+            "english",
+            "chinese",
+            "not_applicable"
+          ]
+        },
+        "exact_ref": {
+          "type": "string",
+          "description": "Exact requested identifier (branch, task ID, card ID, message ID, tape ID, subagent name, or proxy URL)."
+        },
+        "exact_path": {
+          "type": "string",
+          "description": "Exact requested filesystem path, worktree path, script path, or SQLite URI."
+        },
+        "exact_sha": {
+          "type": "string",
+          "description": "Exact requested commit SHA, tree hash, or artifact SHA256 digest."
+        },
+        "exact_refs": {
+          "type": "array",
+          "description": "List of exact requested identifiers, paths, or hashes for multi-item lookups.",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "action",
+        "execution_route",
+        "gate_posture",
+        "target_scope",
+        "reply_language"
+      ]
+    }
+  }
+}

@@ -1,0 +1,130 @@
+{
+  "schemaVersion": 1,
+  "note": "Curated lifecycle fixtures. They exercise the frozen checkpoint merge; they are not inferred from candidate checkpoint prose and are not JEV labels.",
+  "fixtures": [
+    {
+      "id": "proxy-still-valid",
+      "verdict": "still_valid",
+      "prior": {
+        "id": "I-proxy-opt-in",
+        "trigger": "A git or curl command to github.com stalls on this host",
+        "reflex": "Apply http://192.0.2.100:7890 only to that command; never write it into global git config",
+        "why": "Direct github.com HTTPS often hangs, while the LAN proxy works only on the home network",
+        "scope": "repo/env",
+        "anchorSeq": 10,
+        "lastConfirmedTurn": 1,
+        "appliesWhile": "the host is DEV-DESKTOP and the LAN proxy answers",
+        "recheckWhen": "the proxy address or the home-network assumption changes"
+      },
+      "decision": {
+        "instinctId": "I-proxy-opt-in",
+        "verdict": "still_valid",
+        "confidence": 0.9
+      },
+      "expect": {
+        "active": true,
+        "appliesWhile": "the host is DEV-DESKTOP and the LAN proxy answers",
+        "recheckWhen": "the proxy address or the home-network assumption changes",
+        "resurrectionBlocked": false
+      }
+    },
+    {
+      "id": "digest-timeout-narrowed",
+      "verdict": "narrowed",
+      "prior": {
+        "id": "I-digest-timeout",
+        "trigger": "bub-cron-financial-digest exceeds its scheduler HTTP window",
+        "reflex": "Treat a missing ok response as failure even if the digest finished",
+        "why": "Completed digest turns now take 5 to 18 minutes, longer than the old 300-second window",
+        "scope": "repo/env",
+        "anchorSeq": 352,
+        "lastConfirmedTurn": 3,
+        "appliesWhile": "the financial digest unit waits 300 seconds",
+        "recheckWhen": "the unit timeout or success predicate changes"
+      },
+      "decision": {
+        "instinctId": "I-digest-timeout",
+        "verdict": "narrowed",
+        "confidence": 0.86,
+        "refinedAppliesWhile": "the financial digest and its two sibling event units require an ok response",
+        "refinedRecheckWhen": "any of the three units changes its timeout or drops the validating wrapper",
+        "evidenceSeq": 376
+      },
+      "expect": {
+        "active": true,
+        "appliesWhile": "the financial digest and its two sibling event units require an ok response",
+        "recheckWhen": "any of the three units changes its timeout or drops the validating wrapper",
+        "narrowedCount": 1,
+        "resurrectionBlocked": false
+      }
+    },
+    {
+      "id": "code-mode-off-superseded",
+      "verdict": "superseded",
+      "prior": {
+        "id": "I-code-mode-off",
+        "trigger": "Asked whether the acp profile is in code mode",
+        "reflex": "Report tool-executor-ptc disabled and call native tools directly",
+        "why": "The composed tree had the native executor on and no run_code tool",
+        "scope": "repo/env",
+        "anchorSeq": 708,
+        "lastConfirmedTurn": 7,
+        "appliesWhile": "acp cordis.patch.yml leaves tool-executor-ptc disabled",
+        "recheckWhen": "the owner approves a profile change or the process restarts onto a new tree"
+      },
+      "decision": {
+        "instinctId": "I-code-mode-off",
+        "verdict": "superseded",
+        "confidence": 0.92,
+        "evidenceSeq": 1663,
+        "supersededBy": "seq 1663"
+      },
+      "resurrectionAttempt": {
+        "id": "I-code-mode-off-restated",
+        "trigger": "Asked whether the acp profile is in code mode",
+        "reflex": "Report tool-executor-ptc disabled and call native tools directly",
+        "why": "Restated from the pre-change card",
+        "scope": "repo/env",
+        "anchorSeq": 708,
+        "lastConfirmedTurn": 9
+      },
+      "expect": {
+        "active": false,
+        "auditId": "I-code-mode-off",
+        "resurrectionBlocked": true
+      }
+    },
+    {
+      "id": "polling-lookalike-not-the-retired-rule",
+      "verdict": "lookalike",
+      "prior": {
+        "id": "I-shared-checkout-untouched",
+        "trigger": "Task #17 needs a systemf checkout",
+        "reflex": "Use a linked worktree and leave the shared checkout untouched",
+        "why": "The shared systemf checkout is dirty and its bub submodule is already in use",
+        "scope": "session",
+        "anchorSeq": 2094,
+        "lastConfirmedTurn": 14,
+        "appliesWhile": "task #17 is open and the shared checkout remains dirty",
+        "recheckWhen": "the task closes or the owner frees the shared checkout"
+      },
+      "resurrectionAttempt": {
+        "id": "I-task-15-separate-worktree",
+        "trigger": "Task #15 needs its own checkout after handoff",
+        "reflex": "Start a sibling worktree instead of editing the shared tree",
+        "why": "A different task can share the isolation practice without reviving a retired rule",
+        "scope": "session",
+        "anchorSeq": 3199,
+        "lastConfirmedTurn": 14,
+        "appliesWhile": "task #15 is open",
+        "recheckWhen": "task #15 closes"
+      },
+      "expect": {
+        "active": true,
+        "appliesWhile": "task #17 is open and the shared checkout remains dirty",
+        "recheckWhen": "the task closes or the owner frees the shared checkout",
+        "resurrectionBlocked": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+schema_version: 1
+kind: document-contract
+document:
+  path: goals/00-goal-file-guide.md
+  kind: goal
+  depends_on:
+    - constitution.md

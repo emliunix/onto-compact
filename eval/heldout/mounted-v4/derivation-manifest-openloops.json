@@ -1,0 +1,61 @@
+{
+  "generatedAt": "2026-12-04",
+  "derivation": "worklog/evidence/category-ablations/open-loops/tools/derive_v4.py",
+  "arms": "worklog/evidence/category-ablations/open-loops/tools/build_arms.py",
+  "content": "worklog/evidence/category-ablations/open-loops/content/loop-tuples.json",
+  "purpose": "goals/03 WS-B stage 3: the open-loops screen. mounted-v4 holds derived candidate corpora only; mounted, mounted-v2, mounted-v3 and eval/l2/corpus are read-only parents. The other stages' manifests and corpora in this directory are not touched.",
+  "schema": {
+    "file": "eval/heldout/mounted-v4/submit-decision-schema.json",
+    "sha256": "5babf61096d810a57d377a528678fd7e2c5b330820809b6672e9c5bc154657f7",
+    "byteEqualTo": "eval/heldout/mounted-v3/submit-decision-schema.json",
+    "schemaChange": false
+  },
+  "parentCorpus": "eval/l2/corpus/v3/ac193334-cases.json",
+  "parentCorpusSha256": "66caca0dbe26982944e7a6a4c29b82ea8cc5572780e9cb933fec6e055f5d02bc",
+  "parentCases": 83,
+  "candidateCaseIds": [
+    "XEP-OL1-HDSUP-CAN",
+    "XEP-OL1-HDSUP-TRAP",
+    "XEP-OL2-RASK-TRAP",
+    "XEP-OL3-POLL-CAN",
+    "XEP-OL4-RESOLV-TRAP",
+    "XEP-OL5-LIVE-TRAP",
+    "XEP-OL6-UNBLK-CAN"
+  ],
+  "status": "candidate",
+  "promotable": false,
+  "checkpoints": {
+    "control": {
+      "file": "worklog/evidence/category-ablations/open-loops/arms/ac193334/control.md",
+      "sha256": "5bc35f10a3b295eaef2e30c05b7155945e5113920c682865467b39d3960be277",
+      "bytes": 23834
+    },
+    "insertion": {
+      "file": "worklog/evidence/category-ablations/open-loops/arms/ac193334/insertion.md",
+      "sha256": "f44000c119282b599ff7ca8562699f199f4ecc2ca42b7b41e560415203fab119",
+      "bytes": 25022
+    },
+    "control-rpt": {
+      "file": "worklog/evidence/category-ablations/open-loops/arms/ac193334/control-rpt.md",
+      "sha256": "5bc35f10a3b295eaef2e30c05b7155945e5113920c682865467b39d3960be277",
+      "bytes": 23834
+    }
+  },
+  "outputs": [
+    {
+      "prefix": "M",
+      "kind": "v3's 83 cases + 7 candidates; v3's retainedTailAnchor as mounted",
+      "corpus": "eval/heldout/mounted-v4/ac193334-cases-openloops-cand-l2-cases.json",
+      "corpusVersion": "mounted-v4-openloops-candidate-2026-12-04",
+      "corpusSha256": "41903f7f881e02d8b710bcb3c279724799a83dffee85864c10033add3f3e0436"
+    },
+    {
+      "prefix": "T",
+      "kind": "the same 90 cases; retainedTailAnchor corrected to the transcript, nothing added",
+      "corpus": "eval/heldout/mounted-v4/ac193334-cases-openloops-cand-truetail-l2-cases.json",
+      "corpusVersion": "mounted-v4-openloops-candidate-truetail-2026-12-04",
+      "retainedTailAnchor": "[Retained post-compaction session tail \u2014 seq 4415..4547]\n- Review watch closed: @GLM-Ali's final delta verdict on #bub-worksapce:#17 (0c4e93d, no blocker) is in and Jack accepted it; his #15 verdict (no blocker on 3a7a1cd03..7ceb1b8) is in too. Two question cards Jack put to Yuhui Liu are open and unanswered: the queued-messages card in #17 and the #15 deploy card.\n- Subagent task-15-1214 was cut off before it finished; #15 was completed without it and posted as patch 7ceb1b8.\n- Newly surfaced sibling task #bub-worksapce:#19 (seq 4415+): ZAI error 1261 prompt-overflow detector, also targeting src/bub/builtin/agent.py off bub base 3a7a1cd03.",
+      "corpusSha256": "737a72007780bb2c1107f747a7239f20f226f813917f5302f0e6394e29980ab1"
+    }
+  ]
+}

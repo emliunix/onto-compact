@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.env.doc-verify
+.doc-verify-cache/
+__pycache__/
+.pytest_cache/
+.venv/
+worklog/evidence/
+node_modules/
+dist/
+
+.doc-verify-engine/

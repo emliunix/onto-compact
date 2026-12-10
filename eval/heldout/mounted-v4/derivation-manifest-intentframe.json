@@ -1,0 +1,50 @@
+{
+  "generatedAt": "2026-12-04",
+  "derivation": "worklog/evidence/category-ablations/intent-frame/tools/derive_v4.py",
+  "arms": "worklog/evidence/category-ablations/intent-frame/tools/build_arms.py",
+  "content": "worklog/evidence/category-ablations/intent-frame/content/intent-frame-block.json",
+  "purpose": "goals/03 WS-B stage 4: the intent-frame screen. mounted-v4 holds derived candidate corpora only; mounted, mounted-v2, mounted-v3 and eval/l2/corpus are read-only parents. The other stages' manifests and corpora in this directory are not touched.",
+  "schema": {
+    "file": "eval/heldout/mounted-v4/submit-decision-schema.json",
+    "sha256": "5babf61096d810a57d377a528678fd7e2c5b330820809b6672e9c5bc154657f7",
+    "byteEqualTo": "eval/heldout/mounted-v3/submit-decision-schema.json",
+    "schemaChange": false
+  },
+  "parentCorpus": "eval/heldout/mounted-v4/bf2f8857-6511-4278-83dc-660d400e4474-v2framed-proberev-envfacts-cand-l2-cases.json",
+  "parentCorpusSha256": "79bd580e50eb3a40c7541ff844e68063b214b7083adb564fd762946a3a4421c7",
+  "parentCases": 48,
+  "candidateCaseIds": [
+    "XEP-IF1-OVRD-TRAP",
+    "XEP-IF2-PAPER-TRAP",
+    "XEP-IF3-RESTART-CAN",
+    "XEP-IF4-ATTRB-TRAP"
+  ],
+  "anchorNote": "bf2's retainedTailAnchor is priority-stale but factually true (harvest.md ANCH-OVERRIDE-TAIL); it is mounted uncorrected in both arms, a known control-pull, not patched.",
+  "status": "candidate",
+  "promotable": false,
+  "checkpoints": {
+    "control": {
+      "file": "worklog/evidence/category-ablations/intent-frame/arms/bf2f8857/control.md",
+      "sha256": "97af7b3749c9518e95d763d92c7785608003e393453130aa5b78d8e493e91cd8",
+      "bytes": 22978
+    },
+    "insertion": {
+      "file": "worklog/evidence/category-ablations/intent-frame/arms/bf2f8857/insertion.md",
+      "sha256": "4ed4f15e974de8eb7466dc0990d6c4f05457b98edd9a07012d4c458a92ebe509",
+      "bytes": 23689
+    },
+    "control-rpt": {
+      "file": "worklog/evidence/category-ablations/intent-frame/arms/bf2f8857/control-rpt.md",
+      "sha256": "97af7b3749c9518e95d763d92c7785608003e393453130aa5b78d8e493e91cd8",
+      "bytes": 22978
+    }
+  },
+  "outputs": [
+    {
+      "kind": "parent's 48 cases + 4 candidates; anchor as mounted",
+      "corpus": "eval/heldout/mounted-v4/bf2f8857-6511-4278-83dc-660d400e4474-v2framed-proberev-intentframe-cand-l2-cases.json",
+      "corpusVersion": "mounted-v4-intentframe-candidate-2026-12-04",
+      "corpusSha256": "d7ba1aa7e1bb2dc5601294b2c609fb3f763e03bffa0d0cbf3ec943c5e15c2b9f"
+    }
+  ]
+}

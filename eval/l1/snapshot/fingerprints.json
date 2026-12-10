@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "frozenTree": "eval/l1/snapshot",
+  "purpose": "Fingerprint of the recovered M1.6 projector, scanner, checkpoint, tokens, env, types, and cold ontology. L1 must refuse to score if any hash changes.",
+  "files": [
+    {
+      "path": "ontology-m16-cold.json",
+      "bytes": 2892,
+      "sha256": "94eb93b82e9e0f2c8f1de9911275fd11df9d14eaec0e2817517ba44fc0d83482"
+    },
+    {
+      "path": "src/checkpoint.ts",
+      "bytes": 66027,
+      "sha256": "682d07ac8057b868c2ba035ec0e1db4fd839168516d34d36019ecdc642e6373a"
+    },
+    {
+      "path": "src/env.ts",
+      "bytes": 6684,
+      "sha256": "107a894c62032b163a44047a122a94661e1273d584bda7c357c1457f3eedb60a"
+    },
+    {
+      "path": "src/jev-scanner.ts",
+      "bytes": 51313,
+      "sha256": "46e7d823493cff1b12f10b9854a6d2f77cfdcd96d6ccaa33d80b2dc91afa8d17"
+    },
+    {
+      "path": "src/projector.ts",
+      "bytes": 46108,
+      "sha256": "6c9ba761d2498e3a7610ec0d7c64c4773be02b6198c279d0a1e04d9a45149d03"
+    },
+    {
+      "path": "src/tokens.ts",
+      "bytes": 9150,
+      "sha256": "ecc2a61ae9590d3b746a8fcb7d5b2015f52540fbdf09395f58b1999d7e16f73e"
+    },
+    {
+      "path": "src/types.ts",
+      "bytes": 23097,
+      "sha256": "a5855795fe4c4caf5f0eb4c0e00891650b74b1300789bb309ca555ee6afbc1a1"
+    }
+  ]
+}

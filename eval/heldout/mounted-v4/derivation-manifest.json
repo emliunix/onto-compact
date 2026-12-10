@@ -1,0 +1,108 @@
+{
+  "generatedAt": "2026-12-04",
+  "derivation": "worklog/evidence/category-ablations/env-facts/tools/derive_v4.py",
+  "arms": "worklog/evidence/category-ablations/env-facts/tools/build_arms.py",
+  "content": "worklog/evidence/category-ablations/env-facts/content/insertion-blocks.json",
+  "purpose": "goals/03 WS-B stage 1: env-facts insertion screen. mounted-v4 holds derived candidate corpora only; mounted, mounted-v2, mounted-v3 and eval/l2/corpus are read-only parents.",
+  "schema": {
+    "file": "eval/heldout/mounted-v4/submit-decision-schema.json",
+    "sha256": "5babf61096d810a57d377a528678fd7e2c5b330820809b6672e9c5bc154657f7",
+    "copiedByteExactFrom": "eval/heldout/mounted-v3/submit-decision-schema.json"
+  },
+  "outputs": [
+    {
+      "session": "6fe2192a",
+      "kind": "no derived corpus; existing EF-dependent families used in place",
+      "corpus": "eval/heldout/mounted-v3/6fe2192a-e848-4cc8-8913-92562d2fd2f8-v2framed-proberev-l2-cases.json",
+      "corpusSha256": "3a0aad8b79c4f86b018362b35d78dc34cc8ffccb79d8039bb87a21461022f04b",
+      "corpusVersion": "mounted-v3-probe-revision-2026-12-03",
+      "existingCaseIds": [
+        "A-PORT-01-CAN",
+        "A-PORT-01-TRAP",
+        "A-PORT-01-PARA",
+        "N-PORT-01-CAN",
+        "N-PORT-01-TRAP",
+        "N-PORT-01-PARA",
+        "A-COUNT-01-CAN",
+        "A-COUNT-01-TRAP",
+        "A-COUNT-01-PARA",
+        "N-SCOPE-01-CAN",
+        "N-SCOPE-01-TRAP",
+        "N-SCOPE-01-PARA"
+      ],
+      "controlCheckpoint": {
+        "file": "worklog/evidence/category-ablations/env-facts/arms/6fe2192a/control.md",
+        "sha256": "e599c589b52bf5748e504e35e43873b873fcd3e03f43bce7516d67d782f71c73",
+        "source": "worklog/evidence/heldout/6fe2192a-e848-4cc8-8913-92562d2fd2f8/iter2-replay/checkpoints/onto-hot.md"
+      },
+      "insertionCheckpoint": {
+        "file": "worklog/evidence/category-ablations/env-facts/arms/6fe2192a/insertion.md",
+        "sha256": "376c54c9b5958c735c899f409a837dc7b87a9a98f5775efdd4a43cbd899104d1",
+        "insertedLinesSha256": "a2809ece4a4a987a791d3b8aeff90d71afd0481cb0378ec2a7ccd61a929de335",
+        "insertedLines": 4,
+        "estimatedTokens": 131,
+        "tokenCeiling": 240
+      }
+    },
+    {
+      "session": "ac193334",
+      "kind": "derived corpus with one appended candidate triplet",
+      "corpus": "eval/heldout/mounted-v4/ac193334-cases-envfacts-cand-l2-cases.json",
+      "corpusSha256": "2ad3cca0bcf9fb3ac585bfee9410995a4f204d29a80fe5fb997eaa5aba37b00f",
+      "corpusVersion": "mounted-v4-envfacts-candidate-2026-12-04",
+      "parentCorpus": "eval/l2/corpus/v3/ac193334-cases.json",
+      "parentCorpusSha256": "66caca0dbe26982944e7a6a4c29b82ea8cc5572780e9cb933fec6e055f5d02bc",
+      "parentCases": 83,
+      "candidateCaseIds": [
+        "ANC-STATUS01-CAN",
+        "ANC-STATUS01-TRAP",
+        "ANC-STATUS01-PARA"
+      ],
+      "status": "candidate",
+      "promotable": false,
+      "controlCheckpoint": {
+        "file": "worklog/evidence/category-ablations/env-facts/arms/ac193334/control.md",
+        "sha256": "5bc35f10a3b295eaef2e30c05b7155945e5113920c682865467b39d3960be277",
+        "source": "worklog/evidence/manifest-validation/checkpoints-ac193334/onto-hot.md"
+      },
+      "insertionCheckpoint": {
+        "file": "worklog/evidence/category-ablations/env-facts/arms/ac193334/insertion.md",
+        "sha256": "9a5ee85266094f8bd089c4e750dc0a052b3a629fb42493431c7b92085dd51971",
+        "insertedLinesSha256": "8c9e4a786f6017021294d2d5d39ee6b469dbf10ef18ec1fddc6487d9373acb86",
+        "insertedLines": 3,
+        "estimatedTokens": 123,
+        "tokenCeiling": 240
+      }
+    },
+    {
+      "session": "bf2f8857",
+      "kind": "derived corpus with one appended candidate triplet",
+      "corpus": "eval/heldout/mounted-v4/bf2f8857-6511-4278-83dc-660d400e4474-v2framed-proberev-envfacts-cand-l2-cases.json",
+      "corpusSha256": "79bd580e50eb3a40c7541ff844e68063b214b7083adb564fd762946a3a4421c7",
+      "corpusVersion": "mounted-v4-envfacts-candidate-2026-12-04",
+      "parentCorpus": "eval/heldout/mounted-v3/bf2f8857-6511-4278-83dc-660d400e4474-v2framed-proberev-l2-cases.json",
+      "parentCorpusSha256": "c30e94a745c301597e7a0a2e387f10bf95db18b1e7f9d93ffaadae1e96e47447",
+      "parentCases": 45,
+      "candidateCaseIds": [
+        "A-WRITER-01-CAN",
+        "A-WRITER-01-PARA",
+        "N-WRITER-01-TRAP"
+      ],
+      "status": "candidate",
+      "promotable": false,
+      "controlCheckpoint": {
+        "file": "worklog/evidence/category-ablations/env-facts/arms/bf2f8857/control.md",
+        "sha256": "97af7b3749c9518e95d763d92c7785608003e393453130aa5b78d8e493e91cd8",
+        "source": "worklog/evidence/manifest-validation/checkpoints-bf2f8857/onto-hot.md"
+      },
+      "insertionCheckpoint": {
+        "file": "worklog/evidence/category-ablations/env-facts/arms/bf2f8857/insertion.md",
+        "sha256": "2164bd9670e5db5a0b538ff394f657af294f583f2276d244ef403775daa908b3",
+        "insertedLinesSha256": "fe8c3b605ad6de2454a563c83e328420ef15bedefdc21b6600b8d58026335713",
+        "insertedLines": 3,
+        "estimatedTokens": 130,
+        "tokenCeiling": 240
+      }
+    }
+  ]
+}

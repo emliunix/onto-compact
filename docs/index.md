@@ -1,0 +1,19 @@
+# onto-compact — document index
+
+One hop from question to owning file.
+
+## Document index
+
+| Question | File |
+|---|---|
+| How do I verify anything? | `AGENTS.md` § Verify |
+| What is the system? | `docs/architecture.md` |
+| What does package X export? | `docs/modules/<pkg>/contract.md` |
+| What properties does X claim? | `docs/modules/<pkg>/properties.md` + `verification.md` |
+| How is compaction quality verified? | `docs/eval-tiers.md` |
+| Which models play which roles? | `docs/models-use.md` |
+| How do module docs move with code? | project-skeleton skill § Module docs: design → module docs → code |
+| Why does something exist? | `design/NN-*.md` |
+| What is in flight? | `goals/NN-*.md` |
+| What happened on a day? | `worklog/` (never law) |
+| Commitments and falsifiers | `constitution.md` |

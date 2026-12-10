@@ -1,0 +1,516 @@
+{
+ "schemaVersion": 1,
+ "purpose": "Recorded violation counts for the constitutional checkpoint invariants (design/03-checkpoint-output-contract.md). m2b and ws6 are frozen pre-constitution evidence: their counts are recorded, never judged. ws6 is the first constitution-governed generation, so its per-invariant maxima are the ratchet ceiling for every later generation. Re-scanned 2026-12-03 under the WS0-resolved INV-02 (per-episode narrative allowance, anchors-as-addressing, verdictless-episode detection) and again under the iteration-3 INV-04 amendment (the refs: parenthetical counts as addressing handles, not boilerplate prose \u2014 contract evolution recorded in design/03): all recorded counts are the current scanner's exact output over the frozen evidence.",
+ "generatedBy": "tests/checkpoint_invariant_scan.py",
+ "generations": {
+  "m2b": {
+   "baseline-seq4548": {
+    "INV-01": 0,
+    "INV-02": 23,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-cold": {
+    "INV-01": 1,
+    "INV-02": 3,
+    "INV-03": 5,
+    "INV-04": 5,
+    "INV-05": 0,
+    "INV-06": 3
+   },
+   "onto-hot": {
+    "INV-01": 1,
+    "INV-02": 4,
+    "INV-03": 8,
+    "INV-04": 7,
+    "INV-05": 0,
+    "INV-06": 1
+   }
+  },
+  "ws6": {
+   "baseline-seq4548": {
+    "INV-01": 0,
+    "INV-02": 23,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-cold": {
+    "INV-01": 1,
+    "INV-02": 0,
+    "INV-03": 7,
+    "INV-04": 2,
+    "INV-05": 0,
+    "INV-06": 5
+   },
+   "onto-hot": {
+    "INV-01": 1,
+    "INV-02": 1,
+    "INV-03": 11,
+    "INV-04": 1,
+    "INV-05": 0,
+    "INV-06": 3
+   }
+  },
+  "ws9": {
+   "baseline-seq4548": {
+    "INV-01": 0,
+    "INV-02": 23,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-cold": {
+    "INV-01": 0,
+    "INV-02": 0,
+    "INV-03": 2,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 0,
+    "INV-02": 0,
+    "INV-03": 9,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  },
+  "heldout-6fe2192a-ws1": {
+   "onto-cold": {
+    "INV-01": 0,
+    "INV-02": 2,
+    "INV-03": 11,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 0,
+    "INV-02": 0,
+    "INV-03": 10,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  },
+  "heldout-bf2f8857-ws1": {
+   "baseline-seq2267": {
+    "INV-01": 0,
+    "INV-02": 47,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-cold": {
+    "INV-01": 0,
+    "INV-02": 4,
+    "INV-03": 14,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 0,
+    "INV-02": 0,
+    "INV-03": 17,
+    "INV-04": 1,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  },
+  "ws10": {
+   "baseline-seq4548": {
+    "INV-01": 0,
+    "INV-02": 23,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-cold": {
+    "INV-01": 0,
+    "INV-02": 1,
+    "INV-03": 4,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 0,
+    "INV-02": 1,
+    "INV-03": 2,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  },
+  "heldout-bf2f8857-ws2": {
+   "baseline-seq2267": {
+    "INV-01": 0,
+    "INV-02": 47,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-cold": {
+    "INV-01": 0,
+    "INV-02": 4,
+    "INV-03": 11,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 0,
+    "INV-02": 0,
+    "INV-03": 14,
+    "INV-04": 1,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  },
+  "ws11": {
+   "baseline-seq4548": {
+    "INV-01": 0,
+    "INV-02": 23,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-cold": {
+    "INV-01": 0,
+    "INV-02": 0,
+    "INV-03": 2,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 1,
+    "INV-02": 0,
+    "INV-03": 6,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  },
+  "ws12": {
+   "baseline-seq4548": {
+    "INV-01": 0,
+    "INV-02": 23,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-cold": {
+    "INV-01": 1,
+    "INV-02": 0,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 0,
+    "INV-02": 0,
+    "INV-03": 8,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  },
+  "heldout-bf2f8857-ws3": {
+   "baseline-seq2267": {
+    "INV-01": 0,
+    "INV-02": 47,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-cold": {
+    "INV-01": 0,
+    "INV-02": 6,
+    "INV-03": 11,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 0,
+    "INV-02": 0,
+    "INV-03": 11,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  },
+  "iter2": {
+   "baseline-seq4548": {
+    "INV-01": 0,
+    "INV-02": 23,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-cold": {
+    "INV-01": 0,
+    "INV-02": 1,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 1,
+    "INV-02": 0,
+    "INV-03": 3,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  },
+  "heldout-bf2f8857-iter2": {
+   "baseline-seq2267": {
+    "INV-01": 0,
+    "INV-02": 47,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-cold": {
+    "INV-01": 0,
+    "INV-02": 5,
+    "INV-03": 4,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 0,
+    "INV-02": 7,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  },
+  "heldout-6fe2192a-iter2": {
+   "onto-cold": {
+    "INV-01": 0,
+    "INV-02": 1,
+    "INV-03": 3,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 0,
+    "INV-02": 0,
+    "INV-03": 4,
+    "INV-04": 13,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  },
+  "iter3": {
+   "baseline-seq4548": {
+    "INV-01": 0,
+    "INV-02": 23,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-cold": {
+    "INV-01": 0,
+    "INV-02": 1,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 1,
+    "INV-02": 1,
+    "INV-03": 0,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  },
+  "heldout-bf2f8857-iter3": {
+   "baseline-seq2267": {
+    "INV-01": 0,
+    "INV-02": 47,
+    "INV-03": 1,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-cold": {
+    "INV-01": 0,
+    "INV-02": 0,
+    "INV-03": 4,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 0,
+    "INV-02": 5,
+    "INV-03": 4,
+    "INV-04": 1,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  },
+  "itermf": {
+   "onto-cold": {
+    "INV-01": 0,
+    "INV-02": 0,
+    "INV-03": 2,
+    "INV-04": 2,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 0,
+    "INV-02": 1,
+    "INV-03": 2,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  },
+  "heldout-bf2f8857-itermf": {
+   "onto-cold": {
+    "INV-01": 0,
+    "INV-02": 5,
+    "INV-03": 3,
+    "INV-04": 0,
+    "INV-05": 0,
+    "INV-06": 0
+   },
+   "onto-hot": {
+    "INV-01": 0,
+    "INV-02": 8,
+    "INV-03": 2,
+    "INV-04": 5,
+    "INV-05": 0,
+    "INV-06": 0
+   }
+  }
+ },
+ "ratchetCeiling": {
+  "INV-01": 1,
+  "INV-02": 23,
+  "INV-03": 11,
+  "INV-04": 2,
+  "INV-05": 0,
+  "INV-06": 5
+ },
+ "heldoutNote": "Heldout generations (goals/02 WS2, 2026-12-03) are one-off transfer evidence, not pipeline generations: exact counts are recorded here for provenance and scanner-honesty verification, but they are NOT folded into the ratchet ceiling \u2014 the ceiling remains the ws6 maxima over ac193334 pipeline generations only. Ratcheting transfer evidence would smuggle session-shape difficulty into a pipeline gate; per-generation transfer comparison is the WS3 verdict matrix job.",
+ "manifestAmendment": {
+  "cutover": "2026-12-04",
+  "rule": "INV-05 flipped from 'manifest share <= verdict content share' to 'manifest ABSENT from checkpoint text' (design/03 amendment 'the manifest leaves the checkpoint'). The retired share measure priced a tax that no longer exists: the manifest now leaves as a plugin:onto-compact/manifest journal record (live) or a sibling <checkpoint>.manifest.json (bench). Pre-amendment generations legitimately embed the slim manifest block, so they are recorded here as legacy and their INV-05 count is 0 BY CLASS, not by measurement. Every generation NOT listed below is post-amendment and is judged fail-closed: an embedded block counts one INV-05 violation.",
+  "legacyGenerations": [
+   "heldout-6fe2192a-iter2",
+   "heldout-6fe2192a-ws1",
+   "heldout-bf2f8857-iter2",
+   "heldout-bf2f8857-iter3",
+   "heldout-bf2f8857-ws1",
+   "heldout-bf2f8857-ws2",
+   "heldout-bf2f8857-ws3",
+   "iter2",
+   "iter3",
+   "m2",
+   "m2b",
+   "ws10",
+   "ws11",
+   "ws12",
+   "ws6",
+   "ws9"
+  ],
+  "legacyManifestCheckpoints": {
+   "heldout-6fe2192a-iter2": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "heldout-6fe2192a-ws1": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "heldout-bf2f8857-iter2": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "heldout-bf2f8857-iter3": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "heldout-bf2f8857-ws1": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "heldout-bf2f8857-ws2": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "heldout-bf2f8857-ws3": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "iter2": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "iter3": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "m2": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "m2b": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "ws10": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "ws11": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "ws12": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "ws6": [
+    "onto-cold",
+    "onto-hot"
+   ],
+   "ws9": [
+    "onto-cold",
+    "onto-hot"
+   ]
+  },
+  "note": "legacyManifestCheckpoints records exactly which frozen checkpoints carry an embedded block, so drift in either the evidence or the scanner is caught by tests/test_checkpoint_invariants.py::test_recorded_legacy_manifest_state_matches_scanner. A post-amendment checkpoint must additionally carry its sibling manifest file; that check is separate from INV-05 so the invariant stays a single measurement."
+ },
+ "manifestValidationNote": "itermf / heldout-bf2f8857-itermf are the manifest-free pipeline replays of 2026-12-04 (head 5b9fa5c), recorded from the discoverable generation VIEWS worklog/evidence/ac193334/checkpoints-itermf and worklog/evidence/heldout/bf2f8857-6511-4278-83dc-660d400e4474/itermf-replay, which link the onto-cold / onto-hot dumps plus their sibling .manifest.json artifacts from worklog/evidence/manifest-validation/. Both are post-amendment generations: INV-05 is manifest-absent (0) and every checkpoint carries a sibling manifest. The native DSH baseline dumps (baseline-seq4548 / baseline-seq2267) are deliberately NOT part of these recorded generations: tests/test_checkpoint_invariants.py::test_post_amendment_checkpoints_carry_a_sibling_manifest requires a sibling manifest for every .md in a post-amendment generation, and a native baseline has none by construction \u2014 a gate blind spot, reported in worklog/evidence/manifest-validation/verdict.md, not patched here. The baselines' own exact scan counts are recorded in worklog/evidence/manifest-validation/invariants-mf.json."
+}

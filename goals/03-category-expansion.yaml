@@ -1,0 +1,19 @@
+schema_version: 1
+kind: document-contract
+document:
+  path: goals/03-category-expansion.md
+  kind: goal
+  depends_on:
+    - constitution.md
+    - design/01-onto-compact.md
+    - design/02-eval-methodology.md
+    - design/03-checkpoint-output-contract.md
+    - design/04-checkpoint-category-coverage.md
+    - design/05-checkpoint-budget-distribution.md
+    - docs/eval-tiers.md
+    - goals/00-goal-file-guide.md
+    - goals/01-rubric-calibration.md
+    - goals/02-generalization-promotion.md
+commands:
+  - uv run --group test python -m pytest -q
+evidence_level: E1

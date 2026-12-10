@@ -1,0 +1,13 @@
+[project]
+name = "onto-compact"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+test = ["pytest"]
+
+[tool.pytest.ini_options]
+addopts = "--import-mode=importlib"
+pythonpath = [".", "src"]
+testpaths = ["tests"]

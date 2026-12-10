@@ -1,0 +1,83 @@
+# onto-bench — DSH profile for the Terminal-Bench E2E run (design/02 L3 gate, un-deferred 2026-12-04).
+#
+# A patch row REPLACES the whole config of the row it targets (DSH docs/architecture.md:25), so the
+# provider row below deliberately carries exactly one route — a bench profile needs no model catalog.
+#
+# Consumer (owner ruling 2026-12-04): zcode/GLM-5.3-Flash. Compaction trigger: 384,000 tokens.
+# Magpie runs on the local gateway host (dev-laptop.local = 192.0.2.11), bound to *:3425.
+# Loopback callers are trusted; LAN callers authenticate with a magpie caller key passed as
+# MAGPIE_GATEWAY_KEY (measured 2026-12-04: LAN /v1/models -> 401 without it, loopback -> 200).
+#
+# Protocol mirrors the owner's production route for this model (headless profile: magpie-anthropic,
+# anthropic-messages). Per owner ruling 2026-12-09, TB 2.1 trials do NOT artificially cap output
+# at 64k — both models keep their native 128,000 wire output limit.
+
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      magpie-lan:
+        displayName: Magpie · LAN
+        api: anthropic-messages
+        baseURL: http://192.0.2.11:3425
+        apiKeyEnv: MAGPIE_GATEWAY_KEY
+        timeoutMs: 600000
+        streamIdleTimeoutMs: 600000
+        defaultContextWindow: 1000000
+        defaultMaxTokens: 128000
+        defaultInput:
+          - text
+        models:
+          - id: zcode/GLM-5.3-Flash
+            name: GLM-5.3-Flash · ZCode
+            contextWindow: 1000000
+            maxTokens: 128000
+            input: [text, image]
+            reasoningEfforts:
+              low: low
+              high: high
+              max: max
+            compat:
+              forceAdaptiveThinking: true
+          - id: zcode/GLM-5.4
+            name: GLM-5.4 · ZCode
+            contextWindow: 1000000
+            maxTokens: 128000
+            input: [text, image]
+            reasoningEfforts:
+              low: low
+              high: high
+              max: max
+            compat:
+              forceAdaptiveThinking: true
+
+- id: agent-default-model
+  config:
+    provider: magpie-lan
+    model: zcode/GLM-5.3-Flash
+
+# BASELINE ARM — the shipped backend at the same 384k trigger the onto-compact arm must match.
+# dsh-compaction-basic: trigger = floor(min(W × thresholdRatio, W − O − headroomTokens)) with
+# W = 1,000,000 (declared contextWindow), O = 128,000 (native model maxTokens, owner ruling
+# 2026-12-09: no artificial 64k cap for TB 2.1), B = 65,536 (default headroom) →
+# min(384,000, 806,464) = 384,000.
+# Retention keeps the newest retainRatio × (W − O) = 0.16 × 872,000 ≈ 139.5k tokens verbatim.
+# Load-time validation: retainRatio (0.16) < thresholdRatio (0.384); W − O − B > 0.
+# All quantities are DSH tokenMeter units, not tokenizer-exact counts.
+- id: compaction-basic
+  config:
+    modelPolicies:
+      - provider: magpie-lan
+        model: zcode/GLM-5.3-Flash
+        thresholdRatio: 0.384
+        retainRatio: 0.16
+        maxTokens: 128000
+
+# ONTO-COMPACT ARM (pending design/13 — the plugin does not exist yet). Switch arms by adding:
+#   - id: compaction-basic
+#     disabled: true
+#   - insert:
+#       - id: onto-compact
+#         name: onto-compact   # installed with: dsh plugin --profile onto-bench add <path-or-package>
+#         config: { ... }      # MUST trigger at the same 384k tokens (0.384 × 1,000,000) and
+#                              # retain the same 0.16 tail, or the arms are not comparable.

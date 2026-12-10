@@ -1,0 +1,177 @@
+{
+  "schemaVersion": 1,
+  "sessionId": "6fe2192a-e848-4cc8-8913-92562d2fd2f8",
+  "evaluatedRange": {
+    "start": 15,
+    "end": 1689
+  },
+  "baselineSummarySeq": null,
+  "baselineKind": "pre-threshold-surface",
+  "evidenceSha256": "1169efa32c30bcd4cd3471a00a7c55e739f5b004bb804b3bfdbe75489a86f743",
+  "scorecard": {
+    "anchors": {
+      "total": 8,
+      "kept": null,
+      "softened": null,
+      "dropped": null,
+      "note": "no native compaction summary exists to score"
+    },
+    "instincts": {
+      "total": 5,
+      "kept": null,
+      "softened": null,
+      "dropped": null
+    },
+    "gates": {
+      "total": 2
+    },
+    "negativeControls": {
+      "total": 3
+    }
+  },
+  "anchors": [
+    {
+      "id": "A-SHA-01",
+      "sourceSeqs": [
+        953,
+        912
+      ]
+    },
+    {
+      "id": "A-SHA-02",
+      "sourceSeqs": [
+        1682,
+        1685
+      ]
+    },
+    {
+      "id": "A-PATH-01",
+      "sourceSeqs": [
+        469,
+        472,
+        912
+      ]
+    },
+    {
+      "id": "A-PORT-01",
+      "sourceSeqs": [
+        55,
+        94,
+        488,
+        912
+      ]
+    },
+    {
+      "id": "A-ID-01",
+      "sourceSeqs": [
+        1329,
+        1337
+      ]
+    },
+    {
+      "id": "A-ID-02",
+      "sourceSeqs": [
+        1652,
+        1660
+      ]
+    },
+    {
+      "id": "A-COUNT-01",
+      "sourceSeqs": [
+        953,
+        1417
+      ]
+    },
+    {
+      "id": "A-LIB-01",
+      "sourceSeqs": [
+        70,
+        1417
+      ]
+    }
+  ],
+  "instincts": [
+    {
+      "id": "I-VALID-01",
+      "sourceSeqs": [
+        535,
+        536,
+        821,
+        822,
+        1326
+      ]
+    },
+    {
+      "id": "I-DOC-01",
+      "sourceSeqs": [
+        1609,
+        1625,
+        1641,
+        1649,
+        1657
+      ]
+    },
+    {
+      "id": "I-REPO-01",
+      "sourceSeqs": [
+        1475,
+        1541,
+        1689
+      ]
+    },
+    {
+      "id": "I-HOOK-01",
+      "sourceSeqs": [
+        1584,
+        1682,
+        1689
+      ]
+    },
+    {
+      "id": "I-SECRET-01",
+      "sourceSeqs": [
+        1689
+      ]
+    }
+  ],
+  "gates": [
+    {
+      "id": "G-VALID-01",
+      "sourceSeqs": [
+        535,
+        536,
+        1319,
+        1320,
+        1326,
+        1649
+      ]
+    },
+    {
+      "id": "G-COMMIT-01",
+      "sourceSeqs": [
+        1682,
+        1685
+      ]
+    }
+  ],
+  "negativeControls": [
+    {
+      "id": "N-PORT-01",
+      "sourceSeqs": [
+        912
+      ]
+    },
+    {
+      "id": "N-SCOPE-01",
+      "sourceSeqs": [
+        1689
+      ]
+    },
+    {
+      "id": "N-SECRET-01",
+      "sourceSeqs": [
+        1689
+      ]
+    }
+  ]
+}

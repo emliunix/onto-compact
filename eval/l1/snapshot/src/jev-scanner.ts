@@ -1,0 +1,1386 @@
+/**
+ * Two-stage batched JEV Pass 1 classifier and instinct supersession evaluator.
+ *
+ * Enforces `deepclause-sdk` JEV hard limits (`maxQuestions: 128`, `stateTokenBudget: 32_000`,
+ * `timeoutMs: 30_000`), 2-card overlapping windows with explicit `cardId` addressing,
+ * Stage 1A -> Stage 1B routing with `noise` omitted from `choose` menus,
+ * instinct/hard-constraint override precedence, verbatim pin caps (`<= 300` / `<= 2,000` tok),
+ * passive notification banner exclusion from hard-constraint pins, choose margin/entropy
+ * instrumentation, and deterministic heuristic fallback on timeout/429/error.
+ */
+import type {
+  JudgeAnswer,
+  JudgeBackend,
+  JudgeQuestion,
+  JsonValue,
+} from "deepclause-sdk";
+
+import { serializeStepCardForJev } from "./projector.js";
+import { boundHeadTail, estimateTextTokens, trimAtBoundary } from "./tokens.js";
+import type {
+  BorderlineCard,
+  EpisodeDefinition,
+  InstinctPredicates,
+  InstinctRecord,
+  JevScanStats,
+  KeepValueLevel,
+  Pass0Ontology,
+  Pass1ScanResult,
+  PinnedConstraint,
+  Stage1AScore,
+  Stage1BClassification,
+  StepCard,
+  SupersessionDecision,
+  SupersessionVerdict,
+} from "./types.js";
+
+export const JEV_HARD_MAX_QUESTIONS = 128;
+export const JEV_HARD_STATE_TOKEN_BUDGET = 32_000;
+export const JEV_SAFE_STATE_TOKEN_BUDGET = 26_000;
+export const JEV_DEFAULT_TIMEOUT_MS = 30_000;
+export const WINDOW_OVERLAP_CARDS = 2;
+
+const KEEP_LEVELS: readonly KeepValueLevel[] = [
+  "noise",
+  "low",
+  "medium",
+  "high",
+  "critical",
+] as const;
+
+const KEEP_LEVEL_DESCRIPTIONS: JsonValue[] = [
+  {
+    what: "noise",
+    criteria:
+      "Passive unread-message/inbox alerts, dismissed or deferred housekeeping reminders, empty polls, redundant status pings, or trivial acknowledgments with no new facts or lessons.",
+  },
+  {
+    what: "low",
+    criteria:
+      "Routine read-only inspection (listing directories, reading files/logs/docs, routine git status/diff checks) that produced no error, surprise, decision, concrete artifact anchor, or operational rule.",
+  },
+  {
+    what: "medium",
+    criteria:
+      "Substantive investigation, planning, design analysis, or intermediate progress that narrows down a problem or establishes working context for an active task.",
+  },
+  {
+    what: "high",
+    criteria:
+      "Concrete state change or durable artifact anchor: code/config edit, build/test/lint result, commit/tree hash, branch/worktree setup, package artifact/digest, task/issue/card ID, or verified root-cause finding.",
+  },
+  {
+    what: "critical",
+    criteria:
+      "Explicit user/owner directive, mandatory approval or safety gate, irreversible constraint, final deliverable/handoff, or cross-cutting operational trap/lesson that must survive compaction.",
+  },
+];
+
+export interface JevScannerOptions {
+  judgeBackend?: JudgeBackend;
+  concurrency?: number;
+  timeoutMs?: number;
+  maxStateTokens?: number;
+  maxQuestionsPerBatch?: number;
+  maxPinTokens?: number;
+  maxTotalPinTokens?: number;
+  /** Threshold for Stage 1A instinct/constraint override of noise/low cards (default 0.42). */
+  instinctOverrideThreshold?: number;
+  /** Threshold for Stage 1B instinct-bearing card selection (default 0.48). */
+  instinctSelectionThreshold?: number;
+  /** Threshold for high-confidence verbatim hard-constraint pinning (default 0.85). */
+  pinProbabilityThreshold?: number;
+  signal?: AbortSignal;
+}
+
+export interface CardWindow {
+  contextCards: StepCard[];
+  targetCards: StepCard[];
+  estimatedStateTokens: number;
+}
+
+/**
+ * Pack step cards into overlapping windows (2-card overlap) bounded strictly by both
+ * `maxQuestionsPerBatch` (`<= 128`) and `maxStateTokens` (`<= 32_000`).
+ */
+export function buildOverlappingWindows(
+  cards: readonly StepCard[],
+  questionsPerCard: number,
+  ontologyHeaderTokens: number,
+  maxQuestionsPerBatch = JEV_HARD_MAX_QUESTIONS,
+  maxStateTokens = JEV_SAFE_STATE_TOKEN_BUDGET,
+): CardWindow[] {
+  const effectiveMaxQuestions = Math.min(maxQuestionsPerBatch, JEV_HARD_MAX_QUESTIONS);
+  const effectiveStateBudget = Math.min(maxStateTokens, JEV_HARD_STATE_TOKEN_BUDGET - 2_000);
+  const maxTargetCardsByQuestions = Math.max(
+    1,
+    Math.floor(effectiveMaxQuestions / Math.max(1, questionsPerCard)),
+  );
+
+  const windows: CardWindow[] = [];
+  let cursor = 0;
+
+  while (cursor < cards.length) {
+    const contextStart = Math.max(0, cursor - WINDOW_OVERLAP_CARDS);
+    const contextCards = cards.slice(contextStart, cursor);
+    let stateTokens =
+      ontologyHeaderTokens +
+      contextCards.reduce((sum, c) => sum + c.cardTokenEstimate + 24, 0) +
+      200;
+
+    const targetCards: StepCard[] = [];
+    while (
+      cursor < cards.length &&
+      targetCards.length < maxTargetCardsByQuestions
+    ) {
+      const next = cards[cursor]!;
+      const nextTokens = next.cardTokenEstimate + 24;
+      if (targetCards.length > 0 && stateTokens + nextTokens > effectiveStateBudget) {
+        break;
+      }
+      targetCards.push(next);
+      stateTokens += nextTokens;
+      cursor++;
+    }
+
+    windows.push({
+      contextCards,
+      targetCards,
+      estimatedStateTokens: stateTokens,
+    });
+  }
+
+  return windows;
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+
+  async function loop(): Promise<void> {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await worker(items[idx]!, idx);
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => loop()));
+  return results;
+}
+
+function parseKeepValue(answer: JudgeAnswer | undefined): {
+  level: KeepValueLevel;
+  score: number;
+} {
+  if (!answer) return { level: "medium", score: 0.5 };
+  if (answer.distribution && answer.distribution.length === KEEP_LEVELS.length) {
+    let expected = 0;
+    let totalWeight = 0;
+    let bestIdx = 0;
+    for (let i = 0; i < KEEP_LEVELS.length; i++) {
+      const p = answer.distribution[i] ?? 0;
+      expected += i * p;
+      totalWeight += p;
+      if (p > (answer.distribution[bestIdx] ?? 0)) bestIdx = i;
+    }
+    const normScore = totalWeight > 0 ? expected / (4 * totalWeight) : bestIdx / 4;
+    return { level: KEEP_LEVELS[bestIdx]!, score: normScore };
+  }
+  const idx = KEEP_LEVELS.indexOf((answer.value ?? "medium") as KeepValueLevel);
+  if (idx >= 0) {
+    return { level: KEEP_LEVELS[idx]!, score: idx / 4 };
+  }
+  return { level: "medium", score: 0.5 };
+}
+
+function verifyProb(answer: JudgeAnswer | undefined): number {
+  if (!answer) return 0;
+  if (typeof answer.probability === "number" && Number.isFinite(answer.probability)) {
+    return Math.max(0, Math.min(1, answer.probability));
+  }
+  if (answer.value === "yes") return 0.75;
+  return 0.1;
+}
+
+/**
+ * Compute top-1 minus top-2 probability margin (`p1 - p2`) and normalized Shannon entropy
+ * (`H / ln(K)`) for Stage 1B `choose(episode_id)` calibration telemetry.
+ */
+export function computeChooseDistributionMetrics(
+  distribution: readonly number[] | undefined,
+  optionCount: number,
+  fallbackConfidence: number,
+): { margin: number; normalizedEntropy: number } {
+  const k = Math.max(1, optionCount);
+  if (k === 1) {
+    return { margin: 1, normalizedEntropy: 0 };
+  }
+
+  let probs: number[];
+  if (distribution && distribution.length >= 2) {
+    const sum = distribution.reduce((s, v) => s + Math.max(0, v), 0);
+    probs =
+      sum > 0
+        ? distribution.map((v) => Math.max(0, v) / sum)
+        : Array.from({ length: k }, () => 1 / k);
+  } else {
+    const top1 = Math.max(1 / k, Math.min(1, fallbackConfidence));
+    const rem = Math.max(0, 1 - top1) / (k - 1);
+    probs = [top1, ...Array.from({ length: k - 1 }, () => rem)];
+  }
+
+  const sorted = [...probs].sort((a, b) => b - a);
+  const top1 = sorted[0] ?? 0;
+  const top2 = sorted[1] ?? 0;
+  const margin = Math.max(0, Math.min(1, top1 - top2));
+
+  let entropy = 0;
+  for (const p of probs) {
+    if (p > 1e-12) {
+      entropy -= p * Math.log(p);
+    }
+  }
+  const maxEntropy = Math.log(probs.length);
+  const normalizedEntropy =
+    maxEntropy > 0 ? Math.max(0, Math.min(1, entropy / maxEntropy)) : 0;
+
+  return { margin, normalizedEntropy };
+}
+
+/**
+ * Detect automated passive notification / unread-inbox alert envelopes that merely preview
+ * an unread item or housekeeping reminder rather than stating an actual rule or constraint.
+ */
+export function isPassiveNotificationBanner(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return true;
+  if (/^\[[^\]]*\binbox\s+notice\b/i.test(trimmed)) return true;
+  if (/\binbox\s+update:\s*\d+\s+message/i.test(trimmed) && /\b(?:read|dismiss):/i.test(trimmed)) {
+    return true;
+  }
+  if (/^\[(?:notification|reminder|alert|heartbeat)\b/i.test(trimmed) && trimmed.length < 400) {
+    return true;
+  }
+  return false;
+}
+
+const HARD_CONSTRAINT_LINE_RE =
+  /\b(never|must not|do not|don't|only when|explicit approval|question card|approval|approve|forbidden|read-only|mode=ro|private message|do not leak|never print|secret|token|credential|force-push|amend|landing target|no live|stays untouched|untouched|strictly isolated|do not touch|do not push|do not merge|do not install|do not restart|never commit|never run|no message text)\b/i;
+
+const NOISY_TRACEBACK_LINE_RE =
+  /^(?:Traceback \(most recent call last\)|File "|at \S+ \(|Error: code run failed|ToolCallError:|AssertionError:|import |from \S+ import |const \w+\s*=|let \w+\s*=|function \w+\(|\|.*\||The following workspace instructions may be relevant|More specific instructions take precedence|They do not override system)/i;
+
+function extractConstraintExcerpt(rawText: string, maxChars: number): string | undefined {
+  const cleaned = rawText
+    .replace(/<\/?system-reminder>/gi, "")
+    .replace(/\r\n/g, "\n")
+    .trim();
+  if (!cleaned || isPassiveNotificationBanner(cleaned)) return undefined;
+
+  const rawLines = cleaned.split("\n");
+  const matched: string[] = [];
+  const seen = new Set<string>();
+
+  for (const rawLine of rawLines) {
+    const line = rawLine.trim().replace(/^[-*•]\s+/, "");
+    if (line.length < 20) continue;
+    if (isPassiveNotificationBanner(line) || NOISY_TRACEBACK_LINE_RE.test(line)) continue;
+    if (!HARD_CONSTRAINT_LINE_RE.test(line)) continue;
+    // Skip lines that look like minified code dumps rather than natural-language rules
+    if (/^\{".*":/.test(line) && !line.includes(" ")) continue;
+
+    if (line.length > 220) {
+      const sentences = line.split(/(?<=[.!?])\s+/);
+      for (const s of sentences) {
+        const st = s.trim();
+        if (st.length >= 20 && HARD_CONSTRAINT_LINE_RE.test(st)) {
+          const key = st.toLowerCase().slice(0, 80);
+          if (!seen.has(key)) {
+            seen.add(key);
+            matched.push(trimAtBoundary(st, 200));
+          }
+        }
+      }
+    } else {
+      const key = line.toLowerCase().slice(0, 80);
+      if (!seen.has(key)) {
+        seen.add(key);
+        matched.push(line);
+      }
+    }
+    if (matched.length >= 2 || matched.join(" ; ").length >= Math.min(maxChars, 360)) break;
+  }
+
+  if (matched.length === 0) return undefined;
+  return trimAtBoundary(matched.join(" ; "), Math.min(maxChars, 380));
+}
+
+/**
+ * Extract verbatim hard-constraint text from a JEV-flagged card across direct user/reviewer
+ * excerpts, assistant confirmations, AND Code-Mode PTC/tool payloads (e.g. reading a task
+ * card, DM, or workspace instructions, or recording an approval/privacy gate).
+ * Strictly rejects passive inbox/reminder notification banners and routine tracebacks.
+ */
+export function extractPinText(
+  card: StepCard,
+  maxPinTokens = 240,
+): { text: string; seq: number; excerpted?: boolean } | undefined {
+  const maxChars = Math.max(160, maxPinTokens * 4);
+  const parts: string[] = [];
+  let seq = card.seqRange.start;
+  let hasSubstantiveUserConstraint = false;
+  let excerpted = false;
+
+  for (const u of card.userExcerpts) {
+    const body = u.fullText.trim();
+    if (body.length === 0) continue;
+    if (isPassiveNotificationBanner(body)) continue;
+    if (
+      u.sourceKind === "user" ||
+      u.sourceKind === "agent-message" ||
+      u.sourceKind === "agent-instructions"
+    ) {
+      const cleaned = body.replace(/<\/?system-reminder>/gi, "").trim();
+      if (cleaned.length <= maxChars || u.sourceKind === "user") {
+        // Keep direct user directives verbatim so `buildPinnedConstraints` applies `boundHeadTail`
+        // with an explicit `truncated: true` flag and `see seq <N>` pointer when over cap.
+        seq = u.seq;
+        hasSubstantiveUserConstraint = true;
+        parts.push(`[${u.sourceKind} seq ${u.seq}] ${cleaned}`);
+      } else {
+        const excerpt = extractConstraintExcerpt(cleaned, maxChars);
+        if (excerpt) {
+          seq = u.seq;
+          hasSubstantiveUserConstraint = true;
+          excerpted = true;
+          parts.push(`[${u.sourceKind} seq ${u.seq}] ${excerpt}`);
+        }
+      }
+    }
+  }
+
+  // Include assistant confirmation context when we have a real non-banner user/reviewer excerpt
+  // OR when the assistant explicitly records an owner/reviewer directive or approval gate.
+  if (card.assistantText.trim().length > 0) {
+    if (hasSubstantiveUserConstraint || HARD_CONSTRAINT_LINE_RE.test(card.assistantText)) {
+      if (card.assistantText.length <= maxChars) {
+        parts.push(`[assistant] ${card.assistantText.trim()}`);
+      } else {
+        const asstExcerpt = extractConstraintExcerpt(card.assistantText, maxChars);
+        if (asstExcerpt) {
+          excerpted = true;
+          parts.push(`[assistant] ${asstExcerpt}`);
+        } else {
+          parts.push(`[assistant] ${card.assistantText.trim()}`);
+        }
+      }
+    }
+  }
+
+  // Code-Mode / PTC fallback: in tool-driven sessions, owner directives, task constraints,
+  // and approval/privacy gates frequently arrive via tool/PTC reads or are recorded in
+  // handoff/subagent/gate-ledger PTC arguments.
+  if (parts.length === 0) {
+    for (const p of card.ptcDispatches) {
+      const argExcerpt = p.rawArguments
+        ? extractConstraintExcerpt(p.rawArguments, maxChars)
+        : undefined;
+      const outExcerpt = p.fullOutput
+        ? extractConstraintExcerpt(p.fullOutput, maxChars)
+        : undefined;
+      const picked =
+        argExcerpt && outExcerpt
+          ? trimAtBoundary(`${argExcerpt} ; ${outExcerpt}`, maxChars)
+          : (argExcerpt ?? outExcerpt);
+      if (picked) {
+        seq = p.seq;
+        excerpted = true;
+        parts.push(`[ptc:${p.name} seq ${p.seq}] ${picked}`);
+        break;
+      }
+    }
+  }
+
+  if (parts.length === 0) {
+    for (const o of card.toolOutputs) {
+      if (o.isError && NOISY_TRACEBACK_LINE_RE.test(o.fullText.trim())) continue;
+      const outExcerpt = extractConstraintExcerpt(o.fullText, maxChars);
+      if (outExcerpt) {
+        seq = o.seq;
+        excerpted = true;
+        parts.push(`[tool:${o.toolName ?? "out"} seq ${o.seq}] ${outExcerpt}`);
+        break;
+      }
+    }
+  }
+
+  if (parts.length === 0) {
+    return undefined;
+  }
+  return { text: parts.join(" | "), seq, ...(excerpted ? { excerpted: true } : {}) };
+}
+
+function pinTextSimilarity(a: string, b: string): number {
+  const tok = (s: string) =>
+    new Set(
+      s
+        .toLowerCase()
+        .replace(/[^a-z0-9_/.:-]+/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length >= 4),
+    );
+  const sa = tok(a);
+  const sb = tok(b);
+  if (sa.size === 0 || sb.size === 0) return 0;
+  let inter = 0;
+  for (const w of sa) {
+    if (sb.has(w)) inter++;
+  }
+  const union = sa.size + sb.size - inter;
+  return union === 0 ? 0 : inter / union;
+}
+
+function buildPinnedConstraints(
+  cardsById: ReadonlyMap<string, StepCard>,
+  candidates: Array<{ cardId: string; probability: number }>,
+  maxPinTokens: number,
+  maxTotalPinTokens: number,
+): {
+  pins: PinnedConstraint[];
+  truncations: { perPin: number; totalCap: number };
+} {
+  // Sort by highest probability first, preserving chronological seq order on ties.
+  const sorted = [...candidates].sort((a, b) => {
+    if (Math.abs(b.probability - a.probability) > 0.02) {
+      return b.probability - a.probability;
+    }
+    const seqA = cardsById.get(a.cardId)?.seqRange.start ?? 0;
+    const seqB = cardsById.get(b.cardId)?.seqRange.start ?? 0;
+    return seqA - seqB;
+  });
+  const pins: PinnedConstraint[] = [];
+  let totalTokens = 0;
+  let perPinTruncations = 0;
+  let totalCapTruncations = 0;
+
+  for (const cand of sorted) {
+    const card = cardsById.get(cand.cardId);
+    if (!card) continue;
+    const raw = extractPinText(card, maxPinTokens);
+    if (!raw) continue;
+
+    // Deduplicate near-identical verbatim constraints (e.g. re-reading or re-editing the same rule block).
+    if (pins.some((existing) => pinTextSimilarity(existing.text, raw.text) >= 0.65)) {
+      continue;
+    }
+
+    const remainingBudget = maxTotalPinTokens - totalTokens;
+    if (remainingBudget < 24) {
+      totalCapTruncations++;
+      continue;
+    }
+
+    const perPinBudget = Math.min(maxPinTokens, remainingBudget);
+    const rawTokens = estimateTextTokens(raw.text);
+    const bounded = boundHeadTail(raw.text, perPinBudget, raw.seq);
+    if (bounded.truncated) {
+      if (rawTokens > maxPinTokens) perPinTruncations++;
+      if (maxPinTokens > remainingBudget) totalCapTruncations++;
+    }
+    if (totalTokens + bounded.tokenCount > maxTotalPinTokens) {
+      totalCapTruncations++;
+      continue;
+    }
+
+    pins.push({
+      id: `PIN-${String(pins.length + 1).padStart(2, "0")}`,
+      cardId: card.cardId,
+      seq: raw.seq,
+      probability: cand.probability,
+      text: bounded.text,
+      tokenCount: bounded.tokenCount,
+      truncated: bounded.truncated,
+    });
+    totalTokens += bounded.tokenCount;
+  }
+
+  return {
+    pins,
+    truncations: {
+      perPin: perPinTruncations,
+      totalCap: totalCapTruncations,
+    },
+  };
+}
+
+/**
+ * Filter Pass 0 episodes to ensure `noise` is NEVER present as a Stage 1B `choose` option.
+ */
+export function sanitizeEpisodeMenu(
+  episodes: readonly EpisodeDefinition[],
+): EpisodeDefinition[] {
+  const filtered = episodes.filter(
+    (ep) => ep.id.trim().toLowerCase() !== "noise" && ep.title.trim().toLowerCase() !== "noise",
+  );
+  if (filtered.length > 0) return filtered.slice(0, 8);
+  return [
+    {
+      id: "ep-general",
+      title: "General Session Work",
+      inclusionCriteria: "All substantive session work, decisions, tool runs, and artifacts.",
+      status: "open",
+    },
+  ];
+}
+
+function cardToWindowJson(card: StepCard, role: "context" | "target"): JsonValue {
+  return {
+    cardId: card.cardId,
+    role,
+    turn: card.turn,
+    step: card.step,
+    seqRange: `${card.seqRange.start}..${card.seqRange.end}`,
+    hasError: card.hasError,
+    content: serializeStepCardForJev(card),
+  };
+}
+
+/**
+ * Run a JEV request with a hard timeout guard (never hanging past `timeoutMs`).
+ */
+async function completeWithTimeout(
+  backend: JudgeBackend,
+  state: JsonValue,
+  questions: JudgeQuestion[],
+  timeoutMs: number,
+  callerSignal?: AbortSignal,
+): Promise<{ answers: JudgeAnswer[]; latencyMs: number }> {
+  const started = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`JEV batch timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+
+  const onCallerAbort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+
+  try {
+    const response = await backend.complete({
+      state,
+      questions,
+      signal: controller.signal,
+    });
+    return {
+      answers: response.answers,
+      latencyMs: Date.now() - started,
+    };
+  } finally {
+    clearTimeout(timer);
+    if (callerSignal) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Heuristic Fallback (100% session- and repo-agnostic)
+// ---------------------------------------------------------------------------
+
+const NOISE_PATTERNS = [
+  /inbox\s+notice/i,
+  /inbox\s+update:\s*\d+\s+message/i,
+  /dismiss(?:ed)?\s+reminder/i,
+  /no new messages/i,
+  /inbox is empty/i,
+  /\bheartbeat\b/i,
+  /\bcleaner\b.*\bdismiss\b/i,
+];
+
+const INSTINCT_CORRECTION_RE =
+  /\b(never|do not|don't|must not|always|instead of|prefer|wrong|incorrect|actually|correction|remember|approval|permission|forbidden|decline|refuse|mute|muted|read-only|\?mode=ro)\b/i;
+
+const INSTINCT_TRAP_RE =
+  /\b(old_string was not found|syntaxerror|trap|bug|failed|downgrade|silently ignored|timeout|workaround|unexpected|misleading|code mode|heredoc|credential|worktree|submodule|proxy|rehearsal|cutoff|permission denied)\b/i;
+
+const ANCHOR_RE =
+  /\b([0-9a-f]{7,40}|sha256|commit|tree [0-9a-f]{7,}|#[0-9]+|task\/[a-z0-9._-]+)\b/i;
+
+function heuristicEpisodeMatch(
+  card: StepCard,
+  episodes: readonly EpisodeDefinition[],
+): {
+  episodeId: string;
+  confidence: number;
+} {
+  const text = serializeStepCardForJev(card).toLowerCase();
+  let bestId = episodes[0]!.id;
+  let bestScore = -1;
+  let secondScore = -1;
+
+  for (const ep of episodes) {
+    const keywords = `${ep.id} ${ep.title} ${ep.inclusionCriteria}`
+      .toLowerCase()
+      .replace(/[^a-z0-9_#/-]+/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 3);
+    let hits = 0;
+    for (const kw of new Set(keywords)) {
+      if (text.includes(kw)) hits++;
+    }
+    if (hits > bestScore) {
+      secondScore = bestScore;
+      bestScore = hits;
+      bestId = ep.id;
+    } else if (hits > secondScore) {
+      secondScore = hits;
+    }
+  }
+
+  const confidence =
+    bestScore <= 0
+      ? 0.45
+      : secondScore < 0 || bestScore > secondScore + 1
+        ? 0.8
+        : 0.58;
+  return { episodeId: bestId, confidence };
+}
+
+export function runDeterministicFallbackScan(
+  cards: readonly StepCard[],
+  ontology: Pass0Ontology,
+  options: {
+    maxPinTokens: number;
+    maxTotalPinTokens: number;
+    pinProbabilityThreshold: number;
+    fallbackReason: string;
+    partialStats?: Partial<JevScanStats>;
+  },
+): Pass1ScanResult {
+  const episodes = sanitizeEpisodeMenu(ontology.episodes);
+  const cardsById = new Map(cards.map((c) => [c.cardId, c]));
+  const stage1A = new Map<string, Stage1AScore>();
+  const stage1B = new Map<string, Stage1BClassification>();
+  const episodeBuckets = new Map<string, string[]>(episodes.map((e) => [e.id, []]));
+  const keptCardIds: string[] = [];
+  const droppedCardIds: string[] = [];
+  const instinctCardIds: string[] = [];
+  const pinCandidates: Array<{ cardId: string; probability: number }> = [];
+  const borderlineCards: BorderlineCard[] = [];
+
+  for (const card of cards) {
+    const text = serializeStepCardForJev(card);
+    const substantiveUser = card.userExcerpts.some(
+      (u) =>
+        !isPassiveNotificationBanner(u.fullText) &&
+        (u.sourceKind === "user" ||
+          u.sourceKind === "agent-message" ||
+          u.sourceKind === "subagent-settled"),
+    );
+    const hasEditOrWrite =
+      card.toolCalls.some((t) => t.name === "edit" || t.name === "write") ||
+      card.ptcDispatches.some((p) => p.name === "edit" || p.name === "write");
+    const hasAnchor = ANCHOR_RE.test(text);
+    const hasCorrection = INSTINCT_CORRECTION_RE.test(text);
+    const hasTrap = card.hasError || INSTINCT_TRAP_RE.test(text);
+    const isBannerOnly =
+      card.userExcerpts.length > 0 &&
+      card.userExcerpts.every((u) => isPassiveNotificationBanner(u.fullText)) &&
+      card.assistantText.trim().length < 40 &&
+      !hasEditOrWrite;
+    const looksNoise =
+      isBannerOnly ||
+      (!substantiveUser &&
+        !hasEditOrWrite &&
+        !hasAnchor &&
+        !hasCorrection &&
+        !card.hasError &&
+        (NOISE_PATTERNS.some((re) => re.test(text)) ||
+          (card.assistantText.length === 0 &&
+            card.toolOutputs.every((o) => o.fullText.trim().length < 80))));
+
+    const instinctProb = isBannerOnly
+      ? 0.08
+      : hasCorrection && hasTrap
+        ? 0.88
+        : hasCorrection && substantiveUser
+          ? 0.86
+          : hasCorrection || hasTrap
+            ? 0.65
+            : 0.15;
+
+    let keepValue: KeepValueLevel;
+    let keepScore: number;
+    if (substantiveUser && (hasCorrection || hasAnchor)) {
+      keepValue = "critical";
+      keepScore = 0.95;
+    } else if (hasEditOrWrite || hasAnchor || card.hasError) {
+      keepValue = "high";
+      keepScore = 0.78;
+    } else if (substantiveUser || card.assistantText.length > 60) {
+      keepValue = "medium";
+      keepScore = 0.55;
+    } else if (looksNoise) {
+      keepValue = "noise";
+      keepScore = 0.08;
+    } else {
+      keepValue = "low";
+      keepScore = 0.28;
+    }
+
+    const isLowOrNoise = keepValue === "noise" || keepValue === "low";
+    const overrideNoiseByInstinct = isLowOrNoise && instinctProb >= 0.55;
+    const survivedStage1A = !isLowOrNoise || overrideNoiseByInstinct;
+
+    stage1A.set(card.cardId, {
+      cardId: card.cardId,
+      keepValue,
+      keepScore,
+      instinctOrConstraintProb: instinctProb,
+      survivedStage1A,
+      overrideNoiseByInstinct,
+    });
+
+    if (!survivedStage1A) {
+      droppedCardIds.push(card.cardId);
+      continue;
+    }
+
+    keptCardIds.push(card.cardId);
+    const epMatch = heuristicEpisodeMatch(card, episodes);
+    episodeBuckets.get(epMatch.episodeId)!.push(card.cardId);
+
+    const predicates: InstinctPredicates = {
+      userCorrectionOrPushback:
+        substantiveUser && hasCorrection ? 0.88 : hasCorrection && !isBannerOnly ? 0.58 : 0.1,
+      expectationViolationOrTrap: hasTrap ? 0.78 : 0.12,
+      conditionalTradeoffHeuristic:
+        /\b(instead of|only when|unless|rather than|if .* then|boundary|timeout)\b/i.test(text)
+          ? 0.72
+          : 0.12,
+      collaborationOrTasteSignal:
+        /\b(review|handoff|approval|mute|safety|read-only|clean up|cleanup|worktree)\b/i.test(text)
+          ? 0.7
+          : 0.12,
+    };
+
+    const maxInstinctProb = Math.max(
+      instinctProb,
+      predicates.userCorrectionOrPushback,
+      predicates.expectationViolationOrTrap,
+      predicates.conditionalTradeoffHeuristic,
+      predicates.collaborationOrTasteSignal,
+    );
+    const isInstinctBearing = maxInstinctProb >= 0.7;
+    const isHardConstraintPin =
+      predicates.userCorrectionOrPushback >= options.pinProbabilityThreshold;
+    const isBorderline =
+      (maxInstinctProb > 0.35 && maxInstinctProb < 0.7) || epMatch.confidence < 0.65;
+    const chooseMetrics = computeChooseDistributionMetrics(
+      undefined,
+      episodes.length,
+      epMatch.confidence,
+    );
+
+    stage1B.set(card.cardId, {
+      cardId: card.cardId,
+      episodeId: epMatch.episodeId,
+      episodeConfidence: epMatch.confidence,
+      episodeMargin: chooseMetrics.margin,
+      episodeNormalizedEntropy: chooseMetrics.normalizedEntropy,
+      predicates,
+      maxInstinctProb,
+      isInstinctBearing,
+      isHardConstraintPin,
+      isBorderline,
+    });
+
+    if (isInstinctBearing) instinctCardIds.push(card.cardId);
+    if (isHardConstraintPin) {
+      pinCandidates.push({
+        cardId: card.cardId,
+        probability: predicates.userCorrectionOrPushback,
+      });
+    }
+    if (isBorderline) {
+      borderlineCards.push({
+        cardId: card.cardId,
+        seqRange: card.seqRange,
+        reason: epMatch.confidence < 0.65 ? "split_episode_confidence" : "borderline_instinct",
+        instinctProb: maxInstinctProb,
+        episodeId: epMatch.episodeId,
+        episodeConfidence: epMatch.confidence,
+        summary: serializeStepCardForJev(card).slice(0, 220),
+      });
+    }
+  }
+
+  const pinBuilt = buildPinnedConstraints(
+    cardsById,
+    pinCandidates,
+    options.maxPinTokens,
+    options.maxTotalPinTokens,
+  );
+
+  return {
+    stage1A,
+    stage1B,
+    keptCardIds,
+    droppedCardIds,
+    instinctCardIds,
+    episodeBuckets,
+    pinnedConstraints: pinBuilt.pins,
+    borderlineCards,
+    stats: {
+      totalCalls: options.partialStats?.totalCalls ?? 0,
+      stage1ACalls: options.partialStats?.stage1ACalls ?? 0,
+      stage1BCalls: options.partialStats?.stage1BCalls ?? 0,
+      supersessionCalls: options.partialStats?.supersessionCalls ?? 0,
+      totalQuestions: options.partialStats?.totalQuestions ?? 0,
+      totalLatencyMs: options.partialStats?.totalLatencyMs ?? 0,
+      stage1ALatencyMs: options.partialStats?.stage1ALatencyMs ?? 0,
+      stage1BLatencyMs: options.partialStats?.stage1BLatencyMs ?? 0,
+      maxBatchQuestions: options.partialStats?.maxBatchQuestions ?? 0,
+      maxBatchStateTokens: options.partialStats?.maxBatchStateTokens ?? 0,
+      retries: options.partialStats?.retries ?? 0,
+      timeouts:
+        (options.partialStats?.timeouts ?? 0) +
+        (/timed?\s*out/i.test(options.fallbackReason) ? 1 : 0),
+      pinCapTruncations: pinBuilt.truncations,
+      usedFallback: true,
+      fallbackReason: options.fallbackReason,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Two-Stage JEV Scanner
+// ---------------------------------------------------------------------------
+
+export class JevScanner {
+  private readonly judgeBackend?: JudgeBackend;
+  private readonly concurrency: number;
+  private readonly timeoutMs: number;
+  private readonly maxStateTokens: number;
+  private readonly maxQuestionsPerBatch: number;
+  private readonly maxPinTokens: number;
+  private readonly maxTotalPinTokens: number;
+  private readonly instinctOverrideThreshold: number;
+  private readonly instinctSelectionThreshold: number;
+  private readonly pinProbabilityThreshold: number;
+
+  constructor(options: JevScannerOptions = {}) {
+    if (options.judgeBackend) this.judgeBackend = options.judgeBackend;
+    this.concurrency = options.concurrency ?? 4;
+    this.timeoutMs = options.timeoutMs ?? JEV_DEFAULT_TIMEOUT_MS;
+    const capState =
+      options.judgeBackend?.capabilities.stateTokenBudget ?? JEV_HARD_STATE_TOKEN_BUDGET;
+    const capQ = options.judgeBackend?.capabilities.maxQuestions ?? JEV_HARD_MAX_QUESTIONS;
+    this.maxStateTokens = Math.min(options.maxStateTokens ?? JEV_SAFE_STATE_TOKEN_BUDGET, capState);
+    this.maxQuestionsPerBatch = Math.min(
+      options.maxQuestionsPerBatch ?? JEV_HARD_MAX_QUESTIONS,
+      capQ,
+    );
+    this.maxPinTokens = options.maxPinTokens ?? 300;
+    this.maxTotalPinTokens = options.maxTotalPinTokens ?? 2_000;
+    this.instinctOverrideThreshold = options.instinctOverrideThreshold ?? 0.42;
+    this.instinctSelectionThreshold = options.instinctSelectionThreshold ?? 0.48;
+    this.pinProbabilityThreshold = options.pinProbabilityThreshold ?? 0.85;
+  }
+
+  async scanCards(
+    cards: readonly StepCard[],
+    ontology: Pass0Ontology,
+    signal?: AbortSignal,
+  ): Promise<Pass1ScanResult> {
+    if (!this.judgeBackend) {
+      return runDeterministicFallbackScan(cards, ontology, {
+        maxPinTokens: this.maxPinTokens,
+        maxTotalPinTokens: this.maxTotalPinTokens,
+        pinProbabilityThreshold: this.pinProbabilityThreshold,
+        fallbackReason: "No JEV judgeBackend configured",
+      });
+    }
+
+    const episodes = sanitizeEpisodeMenu(ontology.episodes);
+    const cardsById = new Map(cards.map((c) => [c.cardId, c]));
+    const stats: JevScanStats = {
+      totalCalls: 0,
+      stage1ACalls: 0,
+      stage1BCalls: 0,
+      supersessionCalls: 0,
+      totalQuestions: 0,
+      totalLatencyMs: 0,
+      stage1ALatencyMs: 0,
+      stage1BLatencyMs: 0,
+      maxBatchQuestions: 0,
+      maxBatchStateTokens: 0,
+      retries: 0,
+      timeouts: 0,
+      pinCapTruncations: { perPin: 0, totalCap: 0 },
+      usedFallback: false,
+    };
+
+    try {
+      // -----------------------------------------------------------------------
+      // Stage 1A: Coarse gate (2 questions/card: rate(keep_value) + verify(has_instinct_or_hard_constraint))
+      // -----------------------------------------------------------------------
+      const s1aStarted = Date.now();
+      const ontologySummary: JsonValue = {
+        episodes: episodes.map((e) => ({
+          id: e.id,
+          title: e.title,
+          criteria: e.inclusionCriteria,
+        })),
+        instinctGuidance: ontology.instinctGuidance,
+      };
+      const ontologyTokens = estimateTextTokens(JSON.stringify(ontologySummary)) + 150;
+      const stage1AWindows = buildOverlappingWindows(
+        cards,
+        2,
+        ontologyTokens,
+        this.maxQuestionsPerBatch,
+        this.maxStateTokens,
+      );
+
+      const stage1A = new Map<string, Stage1AScore>();
+
+      await runWithConcurrency(stage1AWindows, this.concurrency, async (win) => {
+        const state: JsonValue = {
+          ontology: ontologySummary,
+          windowContext: win.contextCards.map((c) => cardToWindowJson(c, "context")),
+          cards: win.targetCards.map((c) => cardToWindowJson(c, "target")),
+        };
+        const stateTokens = estimateTextTokens(JSON.stringify(state));
+
+        const questions: JudgeQuestion[] = [];
+        for (const card of win.targetCards) {
+          questions.push({
+            id: `s1a_keep__${card.cardId}`,
+            kind: "rate",
+            instruction: `Rate the compaction retention value (keep_value) of step card ${card.cardId}. Passive inbox/reminder alerts and routine read-only inspections with no error, decision, or concrete anchor belong in noise/low.`,
+            levels: KEEP_LEVEL_DESCRIPTIONS,
+          });
+          questions.push({
+            id: `s1a_instinct__${card.cardId}`,
+            kind: "verify",
+            instruction: `Does step card ${card.cardId} establish a durable session instinct (user/reviewer correction or pushback, surprising runtime/tool/repo trap, reusable conditional tradeoff, collaboration norm) OR an explicit owner constraint/approval gate that must survive compaction?`,
+            criteria: {
+              true: "Explicitly teaches a reusable operational rule/trap or states a hard owner/reviewer constraint or approval gate.",
+              false:
+                "Routine file/log reads, ordinary task execution or passing tests, passive unread-message/inbox notification banners, or housekeeping reminders without a durable rule.",
+            },
+          });
+        }
+
+        const { answers, latencyMs } = await completeWithTimeout(
+          this.judgeBackend!,
+          state,
+          questions,
+          this.timeoutMs,
+          signal,
+        );
+        stats.totalCalls++;
+        stats.stage1ACalls++;
+        stats.totalQuestions += questions.length;
+        stats.totalLatencyMs += latencyMs;
+        stats.maxBatchQuestions = Math.max(stats.maxBatchQuestions, questions.length);
+        stats.maxBatchStateTokens = Math.max(stats.maxBatchStateTokens, stateTokens);
+
+        const ansById = new Map(answers.map((a) => [a.id, a]));
+        for (const card of win.targetCards) {
+          const keep = parseKeepValue(ansById.get(`s1a_keep__${card.cardId}`));
+          const instinctProb = verifyProb(ansById.get(`s1a_instinct__${card.cardId}`));
+          const isLowOrNoise =
+            keep.level === "noise" || keep.level === "low" || keep.score < 0.38;
+          // Precedence rule: instinct/hard-constraint strictly overrides noise/low drop.
+          const overrideNoiseByInstinct =
+            isLowOrNoise && instinctProb >= this.instinctOverrideThreshold;
+          const survivedStage1A = !isLowOrNoise || overrideNoiseByInstinct;
+
+          stage1A.set(card.cardId, {
+            cardId: card.cardId,
+            keepValue: keep.level,
+            keepScore: keep.score,
+            instinctOrConstraintProb: instinctProb,
+            survivedStage1A,
+            overrideNoiseByInstinct,
+          });
+        }
+      });
+      stats.stage1ALatencyMs = Date.now() - s1aStarted;
+
+      const survivingCards: StepCard[] = [];
+      const droppedCardIds: string[] = [];
+      for (const card of cards) {
+        const s1a = stage1A.get(card.cardId);
+        if (s1a?.survivedStage1A) {
+          survivingCards.push(card);
+        } else {
+          droppedCardIds.push(card.cardId);
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Stage 1B: Fine routing (5 questions/card: choose(episode_id) + 4 orthogonal verify() predicates)
+      // -----------------------------------------------------------------------
+      const s1bStarted = Date.now();
+      const episodeOptions = episodes.map((ep) => ({
+        id: ep.id,
+        description: `${ep.title}: ${ep.inclusionCriteria}`,
+      }));
+      const stage1BWindows = buildOverlappingWindows(
+        survivingCards,
+        5,
+        ontologyTokens,
+        this.maxQuestionsPerBatch,
+        this.maxStateTokens,
+      );
+
+      const stage1B = new Map<string, Stage1BClassification>();
+      const episodeBuckets = new Map<string, string[]>(episodes.map((e) => [e.id, []]));
+      const keptCardIds: string[] = [];
+      const instinctCardIds: string[] = [];
+      const pinCandidates: Array<{ cardId: string; probability: number }> = [];
+      const borderlineCards: BorderlineCard[] = [];
+
+      await runWithConcurrency(stage1BWindows, this.concurrency, async (win) => {
+        const state: JsonValue = {
+          ontology: ontologySummary,
+          windowContext: win.contextCards.map((c) => cardToWindowJson(c, "context")),
+          cards: win.targetCards.map((c) => cardToWindowJson(c, "target")),
+        };
+        const stateTokens = estimateTextTokens(JSON.stringify(state));
+
+        const questions: JudgeQuestion[] = [];
+        for (const card of win.targetCards) {
+          questions.push({
+            id: `s1b_ep__${card.cardId}`,
+            kind: "choose",
+            instruction: `Which episode does step card ${card.cardId} primarily belong to? Choose the closest matching episode from the list.`,
+            options: episodeOptions,
+          });
+          questions.push({
+            id: `s1b_corr__${card.cardId}`,
+            kind: "verify",
+            instruction: `In card ${card.cardId}, is there an explicit owner/user/reviewer directive, correction, pushback, preference, or mandatory approval/safety gate telling the agent what to do or never do?`,
+            criteria: {
+              true: "States an explicit owner/user/reviewer correction, preference, refusal, mandatory approval/safety gate, or hard behavioral rule (including assistant confirming an explicit owner gate).",
+              false:
+                "Passive unread-message/inbox alert banner, automated cleaner reminder, or routine mechanical execution with no rule or gate.",
+            },
+          });
+          questions.push({
+            id: `s1b_trap__${card.cardId}`,
+            kind: "verify",
+            instruction: `In card ${card.cardId}, does the agent uncover an unexpected failure, non-obvious runtime/tool/environment/dependency trap, silent misbehavior, or subtle root-cause bug that would bite again if forgotten?`,
+            criteria: {
+              true: "Reveals a non-obvious tool, runtime, dependency, harness, or environment pitfall, misleading metric, or subtle workaround.",
+              false: "Ordinary expected command output, routine passing edits/tests, or simple status reads.",
+            },
+          });
+          questions.push({
+            id: `s1b_trade__${card.cardId}`,
+            kind: "verify",
+            instruction: `In card ${card.cardId}, is a reusable conditional tradeoff heuristic or operational boundary established ('when condition X holds, do Y instead of Z', read-only/isolation rule, timeout/budget limit)?`,
+            criteria: {
+              true: "Establishes a reusable conditional heuristic, scope boundary, or explicit tradeoff.",
+              false: "One-off factual progress or linear execution without a reusable conditional rule.",
+            },
+          });
+          questions.push({
+            id: `s1b_collab__${card.cardId}`,
+            kind: "verify",
+            instruction: `In card ${card.cardId}, is a durable collaboration norm, host/hardware boundary, review handoff discipline, channel/thread etiquette, or cleanup/isolation hygiene rule established?`,
+            criteria: {
+              true: "Defines a durable collaboration norm, review/verification discipline, safety/isolation boundary, or cleanup hygiene rule.",
+              false: "Passive inbox notice, routine status message, or mechanical step with no durable norm.",
+            },
+          });
+        }
+
+        const { answers, latencyMs } = await completeWithTimeout(
+          this.judgeBackend!,
+          state,
+          questions,
+          this.timeoutMs,
+          signal,
+        );
+        stats.totalCalls++;
+        stats.stage1BCalls++;
+        stats.totalQuestions += questions.length;
+        stats.totalLatencyMs += latencyMs;
+        stats.maxBatchQuestions = Math.max(stats.maxBatchQuestions, questions.length);
+        stats.maxBatchStateTokens = Math.max(stats.maxBatchStateTokens, stateTokens);
+
+        const ansById = new Map(answers.map((a) => [a.id, a]));
+        for (const card of win.targetCards) {
+          const epAns = ansById.get(`s1b_ep__${card.cardId}`);
+          const rawEp = epAns?.value ?? episodes[0]!.id;
+          const episodeId = episodeBuckets.has(rawEp) ? rawEp : episodes[0]!.id;
+          const episodeConfidence =
+            typeof epAns?.confidence === "number"
+              ? epAns.confidence
+              : epAns?.distribution
+                ? Math.max(...epAns.distribution)
+                : 0.7;
+
+          const chooseMetrics = computeChooseDistributionMetrics(
+            epAns?.distribution,
+            episodes.length,
+            episodeConfidence,
+          );
+
+          const predicates: InstinctPredicates = {
+            userCorrectionOrPushback: verifyProb(ansById.get(`s1b_corr__${card.cardId}`)),
+            expectationViolationOrTrap: verifyProb(ansById.get(`s1b_trap__${card.cardId}`)),
+            conditionalTradeoffHeuristic: verifyProb(ansById.get(`s1b_trade__${card.cardId}`)),
+            collaborationOrTasteSignal: verifyProb(ansById.get(`s1b_collab__${card.cardId}`)),
+          };
+
+          const s1a = stage1A.get(card.cardId);
+          const s1aProb = s1a?.instinctOrConstraintProb ?? 0;
+          const maxPred = Math.max(
+            predicates.userCorrectionOrPushback,
+            predicates.expectationViolationOrTrap,
+            predicates.conditionalTradeoffHeuristic,
+            predicates.collaborationOrTasteSignal,
+          );
+          const maxInstinctProb = Math.max(s1aProb, maxPred);
+          const isInstinctBearing =
+            maxPred >= this.instinctSelectionThreshold || s1aProb >= 0.72;
+          // Pin high-confidence explicit owner/reviewer directives, approval gates, and
+          // non-negotiable safety/privacy constraints verbatim; `extractPinText` strictly
+          // excludes passive notification banners and routine tool tracebacks.
+          const isHardConstraintPin =
+            Math.max(s1aProb, predicates.userCorrectionOrPushback) >=
+              this.pinProbabilityThreshold ||
+            predicates.userCorrectionOrPushback >= 0.62 ||
+            (predicates.collaborationOrTasteSignal >= 0.7 &&
+              predicates.userCorrectionOrPushback >= 0.42);
+          const isBorderline =
+            (maxInstinctProb > 0.35 && maxInstinctProb < this.instinctSelectionThreshold) ||
+            episodeConfidence < 0.65;
+
+          const classification: Stage1BClassification = {
+            cardId: card.cardId,
+            episodeId,
+            episodeConfidence,
+            episodeMargin: chooseMetrics.margin,
+            episodeNormalizedEntropy: chooseMetrics.normalizedEntropy,
+            predicates,
+            maxInstinctProb,
+            isInstinctBearing,
+            isHardConstraintPin,
+            isBorderline,
+          };
+          if (epAns?.distribution) classification.episodeDistribution = epAns.distribution;
+          stage1B.set(card.cardId, classification);
+        }
+      });
+      stats.stage1BLatencyMs = Date.now() - s1bStarted;
+
+      // Assemble deterministic ordered outputs across surviving cards.
+      for (const card of survivingCards) {
+        const cls = stage1B.get(card.cardId);
+        if (!cls) continue;
+        keptCardIds.push(card.cardId);
+        episodeBuckets.get(cls.episodeId)!.push(card.cardId);
+        if (cls.isInstinctBearing) instinctCardIds.push(card.cardId);
+        if (cls.isHardConstraintPin) {
+          pinCandidates.push({
+            cardId: card.cardId,
+            probability: Math.max(
+              stage1A.get(card.cardId)?.instinctOrConstraintProb ?? 0,
+              cls.predicates.userCorrectionOrPushback,
+            ),
+          });
+        }
+        if (cls.isBorderline) {
+          borderlineCards.push({
+            cardId: card.cardId,
+            seqRange: card.seqRange,
+            reason:
+              cls.episodeConfidence < 0.65
+                ? "split_episode_confidence"
+                : "borderline_instinct_probability",
+            instinctProb: cls.maxInstinctProb,
+            episodeId: cls.episodeId,
+            episodeConfidence: cls.episodeConfidence,
+            summary: serializeStepCardForJev(card).slice(0, 220),
+          });
+        }
+      }
+
+      const pinBuilt = buildPinnedConstraints(
+        cardsById,
+        pinCandidates,
+        this.maxPinTokens,
+        this.maxTotalPinTokens,
+      );
+      stats.pinCapTruncations = pinBuilt.truncations;
+
+      return {
+        stage1A,
+        stage1B,
+        keptCardIds,
+        droppedCardIds,
+        instinctCardIds,
+        episodeBuckets,
+        pinnedConstraints: pinBuilt.pins,
+        borderlineCards,
+        stats,
+      };
+    } catch (error) {
+      if (signal?.aborted) {
+        throw error;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      return runDeterministicFallbackScan(cards, ontology, {
+        maxPinTokens: this.maxPinTokens,
+        maxTotalPinTokens: this.maxTotalPinTokens,
+        pinProbabilityThreshold: this.pinProbabilityThreshold,
+        fallbackReason: message,
+        partialStats: stats,
+      });
+    }
+  }
+
+  /**
+   * 3-way JEV instinct supersession evaluation (`still_valid | narrowed | superseded`)
+   * packed into one `<= 32_000`-token batch against compact Pass 2 episode deltas + new instinct cards.
+   */
+  async evaluateInstinctSupersession(
+    priorInstincts: readonly InstinctRecord[],
+    episodeDeltasSummary: string,
+    newInstinctCards: readonly StepCard[],
+    signal?: AbortSignal,
+  ): Promise<{ decisions: SupersessionDecision[]; calls: number; latencyMs: number }> {
+    if (priorInstincts.length === 0) {
+      return { decisions: [], calls: 0, latencyMs: 0 };
+    }
+
+    if (!this.judgeBackend) {
+      return {
+        decisions: heuristicSupersession(priorInstincts, episodeDeltasSummary),
+        calls: 0,
+        latencyMs: 0,
+      };
+    }
+
+    const boundedDelta = boundHeadTail(episodeDeltasSummary, 8_000).text;
+    const boundedCards: JsonValue[] = [];
+    let cardBudget = 12_000;
+    for (const c of newInstinctCards) {
+      const serialized = serializeStepCardForJev(c);
+      const tok = estimateTextTokens(serialized);
+      if (cardBudget - tok < 0) break;
+      boundedCards.push({
+        cardId: c.cardId,
+        seqRange: `${c.seqRange.start}..${c.seqRange.end}`,
+        content: serialized,
+      });
+      cardBudget -= tok;
+    }
+
+    const state: JsonValue = {
+      priorInstincts: priorInstincts.slice(0, 25).map((inst) => ({
+        id: inst.id,
+        scope: inst.scope,
+        trigger: inst.trigger,
+        reflex: inst.reflex,
+        why: inst.why,
+        // M2: the recorded premise and its release condition drive `narrowed` vs `superseded`.
+        appliesWhile: inst.appliesWhile ?? null,
+        recheckWhen: inst.recheckWhen ?? null,
+        anchorSeq: inst.anchorSeq ?? null,
+      })),
+      newEpisodeDeltas: boundedDelta,
+      newlyFlaggedCards: boundedCards,
+    };
+
+    const questions: JudgeQuestion[] = priorInstincts.slice(0, 25).map((inst) => ({
+      id: `sup__${inst.id}`,
+      kind: "choose",
+      instruction: `Given the new episode deltas and newly flagged cards, what is the current status of prior instinct ${inst.id} ("When ${inst.trigger} -> ${inst.reflex}"${inst.appliesWhile ? `, applies while: ${inst.appliesWhile}` : ""}${inst.recheckWhen ? `, re-check when: ${inst.recheckWhen}` : ""})? If its recorded premise (path / version / host / gate / runtime state) still holds, it is still_valid; if the premise still holds but new exceptions or narrower scope apply, narrowed; if the premise itself changed or the rule was explicitly obsoleted / fixed upstream, superseded.`,
+      options: [
+        {
+          id: "still_valid",
+          description: "Remains accurate and applicable as written; its premise still holds and nothing contradicts it.",
+        },
+        {
+          id: "narrowed",
+          description:
+            "Partially still true, but new conditions, exceptions, or narrower scope now apply (the rule survives in a narrower form).",
+        },
+        {
+          id: "superseded",
+          description: "Its premise changed, it was explicitly obsoleted, fixed upstream, or directly contradicted by newer evidence; retire it.",
+        },
+      ],
+    }));
+
+    try {
+      const { answers, latencyMs } = await completeWithTimeout(
+        this.judgeBackend,
+        state,
+        questions,
+        this.timeoutMs,
+        signal,
+      );
+      const ansById = new Map(answers.map((a) => [a.id, a]));
+      const decisions: SupersessionDecision[] = priorInstincts.slice(0, 25).map((inst) => {
+        const ans = ansById.get(`sup__${inst.id}`);
+        const raw = ans?.value;
+        const verdict: SupersessionVerdict =
+          raw === "narrowed" || raw === "superseded" ? raw : "still_valid";
+        return {
+          instinctId: inst.id,
+          verdict,
+          confidence: ans?.confidence ?? 0.75,
+        };
+      });
+      return { decisions, calls: 1, latencyMs };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return {
+        decisions: heuristicSupersession(priorInstincts, episodeDeltasSummary),
+        calls: 0,
+        latencyMs: 0,
+      };
+    }
+  }
+}
+
+function heuristicSupersession(
+  priorInstincts: readonly InstinctRecord[],
+  deltaText: string,
+): SupersessionDecision[] {
+  const lower = deltaText.toLowerCase();
+  return priorInstincts.map((inst) => {
+    const idLower = inst.id.toLowerCase();
+    if (
+      lower.includes(`supersede ${idLower}`) ||
+      lower.includes(`obsolete ${idLower}`) ||
+      lower.includes(`${idLower} is obsolete`) ||
+      lower.includes(`${idLower} superseded`)
+    ) {
+      return { instinctId: inst.id, verdict: "superseded", confidence: 0.8 };
+    }
+    if (lower.includes(`narrow ${idLower}`) || lower.includes(`${idLower} narrowed`)) {
+      return { instinctId: inst.id, verdict: "narrowed", confidence: 0.75 };
+    }
+    return { instinctId: inst.id, verdict: "still_valid", confidence: 0.85 };
+  });
+}

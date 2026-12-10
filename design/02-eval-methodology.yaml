@@ -1,0 +1,13 @@
+schema_version: 1
+kind: document-contract
+document:
+  path: design/02-eval-methodology.md
+  kind: design
+  depends_on:
+    - constitution.md
+    - docs/architecture.md
+    - design/00-design-file-guide.md
+    - design/01-onto-compact.md
+commands:
+  - uv run --group test python -m pytest -q
+evidence_level: E1

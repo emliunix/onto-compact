@@ -1,0 +1,33 @@
+# ARM 1 (PRIMARY TREATMENT — SAME-MODEL DEFAULT, design/14)
+# `onto-compact-dsh` is the ONLY mounted engine (`compaction-basic` disabled to prevent
+# dual `agent/pre-step` pressure listeners). `models` is intentionally omitted so every LLM
+# category (T2 prefix, T3 summary, T4 reasoning) defaults to the active session model
+# (`zcode/GLM-5.3-Flash`). Stage 1 JEV runs fail-closed in `typesafe` mode; `authorConcurrency: 1`
+# prevents provider burst rate limits (ZCode 1302).
+# Install first:
+#   dsh plugin --profile onto-bench-acp add <abs path to packages/dsh-plugin>
+# Usage: dsh --profile onto-bench-acp --patch eval/e2e/dsh/arms/treatment-default.patch.yml
+- id: compaction-basic
+  disabled: true
+- insert:
+    - id: onto-compact
+      name: onto-compact-dsh
+      config:
+        modelPolicies:
+          - provider: magpie-lan
+            model: zcode/GLM-5.3-Flash
+            thresholdRatio: 0.384
+            retainRatio: 0.16
+            maxTokens: 128000
+        jev:
+          mode: typesafe
+          apiKeyEnv: TYPESAFE_API_KEY
+        authorConcurrency: 1
+        categories:
+          intent: false
+          deadEnd: false
+          openLoops: false
+          envFacts: false
+          lexicon: false
+        maxContentTokens: 6000
+        diagnosticsDir: /dsh-home/onto-compact/diagnostics

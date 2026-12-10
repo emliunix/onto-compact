@@ -1,0 +1,84 @@
+# core — model
+
+> The concepts the package rests on and the state it carries.
+
+`core` models a compacted DSH session as a two-track checkpoint built by a four-stage cache-lifecycle-aware pipeline. It carries no state between calls: an orchestrator holds only policy, LLM clients, clock and JEV scanner; everything flows through `compact(span, options)`.
+
+## Projection (`ProjectedSpan`, `StepCard`)
+
+A recorded DSH v4 log projects into one `StepCard` per `(turn, step)`: `seqRange`, user/inbox excerpts, assistant text (reasoning stripped), tool calls and PTC sub-calls with full arguments and outputs. Serialization appends a `[rules: …]` hint whenever the bounded preview hid a line matching `CONSTRAINT_CUE_RE`; `cardTokenEstimate` prices it.
+
+## Two-track checkpoint ontology
+
+- **Episodes** (`EpisodeRecord`): `id`, `title`, `status ∈ {open, closed}`, summary, verbatim anchors, lossless `seqRanges`, `lastUpdatedTurn`. Pass 0 drives transitions; closed episodes decay to stubs — long ones keep one line, a small one (`isSmallClosedEpisode`) up to four, its stub being the checkpoint's only resident of that decision.
+  - **Anchors are keyword-optimized addressing**: the exact string a reader would type into a history keyword search — task ids, deep file/worktree paths, host names, distinctive literals — never a bare seq number. Wherever capped, strict parents sort behind their deeper children.
+- **Instincts** (`InstinctRecord`): `trigger → reflex → why`, `scope ∈ {session, repo/env, user}`, `anchorSeq` (or `provisional`), `lastConfirmedTurn`, `category`, plus the lifecycle fields: `appliesWhile` (≤ 140 chars; the premise the rule depends on — path, version, owner gate, host, runtime state; absent means unscoped), `recheckWhen` (≤ 120 chars), `exactRefs` (up to three verbatim literals from the anchored card, verified against its payload), and the audit metadata `narrowedCount`, `evidenceSeqs`.
+- **Pinned constraints** (`PinnedConstraint`): verbatim JEV-flagged hard constraints (`p ≥ 0.85`), immutable across Pass 2 / Pass 3. `scope ∈ {global, episode}`: owner / privacy / safety vocabulary keeps a pin `global`; approval cards and subagent briefs are `episode`-scoped, render only while open, and demote to out-of-band audit when closed or expired.
+- **Superseded audit** (`SupersededInstinctAudit`): retired instincts kept (bounded) in the out-of-band manifest only, so retirement stays traceable by `seq`.
+
+## Evaluation vocabulary (corpus, stimulus, fixture)
+
+- **Corpus** — the measuring instrument (probes, `submit_decision` schema, locks under `eval/l2/corpus/`); `tests/test_spine_integrity.py` fails when a checkpoint body appears there.
+- **Stimulus** — the measured artifact: a checkpoint body, full or ablated, mounted as the frozen prefix; lives under `worklog/evidence/`, never in the corpus.
+- **Fixture** — a stimulus pinned into a locked harness setup; treating ablated checkpoints as corpus inverts the measurement.
+
+## Serialization (content-only text, out-of-band `schemaVersion: 2` manifest)
+
+The Markdown body is the only place prose lives and the only thing the reader sees. An instinct line is `- ID [scope; seq N]: When T -> R (Why: W) (Applies while: …) (Re-check when: …; premise dead → rule inert) (refs: a | b)` — the release clause carries its consequence inline, rendered sugar that parses back losslessly, and labeled parentheticals strip with balanced-paren checks so prose parentheses round-trip. Long digests collapse to 12-char prefixes at ingress; `~/x` expands to the evidenced home prefix in anchors and instinct text, never in verbatim pins; a bare UUID prefix expands to the evidenced full UUID when unambiguous and not independently evidenced, and anchor lists dedupe longest-form-wins.
+
+The round-trip metadata (ids, scope, anchors, turns, pin scoping, superseded audit) is not in the text: it leaves as the out-of-band artifact — a `plugin:onto-compact/manifest` journal record live, the sibling `<checkpoint>.manifest.json` in the bench. Episode `title`/`seqRanges` live only in the header line. Parsing prefers the artifact, then a legacy embedded block, then wraps manifest-less text as one legacy episode; it never throws.
+
+## Budget allocation (`serializeCheckpoint` trim order)
+
+`maxCheckpointTokens` prices reader-facing content only; the manifest is out-of-band. The allocation is data — `CATEGORY_BUDGET_TABLE` carries each category's ceiling at the content-only cap, evidence grade, residency and design/03 yield position, and `resolveCategoryBudget(overrides, cap)` merges caller overrides — and so is the ladder: `TRIM_HIERARCHY` names each row, the categories it spends and its yield position. Resident rows keep the measured order: closed-episode narrative decays to stubs, lifecycle boilerplate compresses then eliminates in full before any core, open narrative and verbose pins follow, severity-ranked eviction removes whole instincts, core truncation last; audit metadata has no trim step because it is out-of-band, and cores, headers and pin directives are the last residents.
+
+Experiment lanes render under their own heading after the episode section and carry their own trim rows; a flag-off lane is neither trimmed, rendered, parsed, nor carried into the manifest. `policy.enforceCategoryCeilings` (off by default) fires a row whose category exceeds its ceiling; `policy.measureCategorySpend` attaches the per-category spend, the unlabeled remainder as `structural`.
+
+## Category ontologies (design/04 lanes, out-of-band)
+
+Five session-level ontologies ride the manifest, each folded forward from the prior compaction so supersession and resolution accumulate:
+
+- **Intent frame** (`IntentFrame`): the current intent plus a bounded lineage (≤ 8) of superseded versions; every `superseded-by` edge carries the seq of the restatement that created it, and a stale restatement never displaces a newer intent.
+- **Scar tuples** (`ScarTuple`): `approach → whyDead`, a failure class, and both carrying costs (tuple bytes vs promoted-instinct bytes). Admitted on ONE occurrence — no recurrence gate, the defining structural difference from instincts — and deduped by approach keeping the earliest death.
+- **Open loops** (`OpenLoop`): the `awaiting → blocked → answered/expired` state machine with counterparty typing; a resolution must postdate its open, expiry is never invented, and a resolved loop leaves the budget. Residents render ordered by counterparty class, then age.
+- **Env facts** (`EnvFact`): `subject → value` with observed-at seqs and a verification handle (the re-check command). A changed value creates a conflict edge; only conflict-bearing facts render, each with its handle.
+- **Lexicon** (`LexiconEntry`): `term → referent` with its coining seq; the handle-riding audit excludes a term whose referent an existing anchor or instinct already carries — the cheapest lane because most of its machinery is shared with env-facts extraction.
+
+The dead-end form is undecided by design/07 and parameterized as `policy.deadEndForm`: `scar-section` renders its own lane, `instinct-lane` promotes scars as cheap second-lane instinct lines without lifecycle boilerplate, `relaxed-recurrence` promotes them as full instinct lines; all three render the same harvested tuples, so the experiment needs no fourth arm.
+
+## Instinct lifecycle (`mergeAndEnforceInstinctCap`)
+
+The prior active set reconciles with the new one in this order:
+
+1. **Supersession** (JEV 3-way, premise-aware): `still_valid` keeps the record untouched; `narrowed` refines core and premise fields in place, increments `narrowedCount`, moves the old anchor into `evidenceSeqs`; `superseded` retires it into a bounded audit entry.
+2. **Resurrection guard**: a candidate anchored on a retired rule's own card — or on older evidence with a near-identical trigger — is dropped and counted; a genuine replacement from the newer card passes.
+3. **Consolidation**: scope-keyed. `extractScopeKeys` lifts host / path / task / episode keys from trigger and `appliesWhile` (paths relate by containment). Conflicting keys never merge and reject a proposed group; shared keys merge at combined similarity 0.30 with the incompatible-action veto; unscoped pairs keep the surface rule. An LLM partition applies only as an exact partition with compatible reflexes, and `mergeInstinctPair` unions evidence seqs and verified refs.
+4. **Capacity** (`maxInstincts`): eviction is by `instinctSeverityScore` — provisional first, then lowest composite of scope, hard-constraint vocabulary, anchoring, premise/refs, pin provenance, open-episode activity, multi-evidence, recency, uniqueness; closed-only evidence demoted unless durable; chunk order never decides. One bounded recovery call may replace a lower-value survivor.
+
+**Literal preservation**: distinctive literals — multi-segment paths, dashed UUIDs, env-var names, `*.local` hosts, `file:` URIs — survive end-to-end. A backstop attaches session-recurring literals standing verbatim in an instinct's own evidence cards to its `exactRefs` (`literalsAugmented`), and the episode backstop unions recurring cross-card deep paths and task-branch tokens into shallow anchors; merges copy the loser's missing literals into the winner's refs, a literal's sole carrier scores up at eviction, and a literal still lost is salvaged into the anchors covering its seq (`literalsSalvaged`).
+
+## Deterministic applicability (`evaluateInstinctApplicability`)
+
+A coarse pre-filter: for each premise identifier kind (path, version, host, task, env) the situation mentions, the premise must contain a matching value; unmentioned kinds are unconstrained; a premise with no identifiers always applies.
+
+## Pipeline (`OntoCompactOrchestrator.compact`)
+
+- **Pass 0** — ontology: Hot uses the wire-identical live prefix on the session model; Cold uses a turn outline on the cheap model.
+- **Pass 1** — two-stage batched JEV (`1A` coarse gate, `1B` episode routing + four instinct predicates), with instinct-overrides-noise precedence, optional `failClosed` strict mode (throws on missing backend or any JEV error), and provider-reported `JudgeUsage` accumulation into `JevScanStats.usage` and `jevCalibration.usage`. Window packing prices JSON-serialization inflation; a failing window degrades only its own cards unless `failClosed` is set (`windowFailures1A`/`1B` + first cause in the receipt); zero successful requests across scheduled windows (a non-empty scan) reports `usedFallback`, while a legitimate zero-card scan schedules zero windows and is a clean no-op (`usedFallback: false`). Category predicates register additively and reach the `1B` wire only while their lane flag is on — one question per card, one packing slot, one `categoryPredicates` key; a prefix shadowing a resident question or a duplicate id throws.
+- **Pass 2** — Hot: one prefix-reusing synthesis whose spotlight lists every flagged seq, highest-value first; aborts after `hotPass2TimeoutMs`; a cap-truncated response is salvaged deterministically — closed elements kept, brackets re-balanced, nothing invented. Cold, including that fallback: episode summaries (`T3`: `pass2-episode`) + per-chunk instinct distillation (`T4`: `pass2-instinct`), optional consolidation (`T4`: `pass2-consolidate`) inside `hotFallbackWorkBudgetMs`, a severity-ranked cap, one bounded recovery pass (`T4`: `pass2-recover`) for uncovered high-value cards, and optional category authoring (`T3`: `pass2-categories`). Every LLM call maps exhaustively via `classifyLlmPurpose` to `T2` (prefix-reusing), `T3` (compact summarization), or `T4` (compact structural reasoning), resolves its `{ provider, model }` from `policy.categoryModels` (defaulting omitted tiers to the session/cold route), and respects `authorConcurrency` via an abort-safe semaphore across cold calls.
+
+  Authoring is calibrated to what survives in the output budget: self-sufficient cores with the disambiguating condition folded inline, `appliesWhile` / `recheckWhen` one short clause apiece, scope in the core as an addressable token (path, host, `#channel`/`#task`, `dm:@`/`task:@`, `/dev` node, `.service` unit; a universal rule declares `scope:everywhere`), and closed episodes as one-line decision pointers. Every error fallback records its cause in `hotPass2Detail`.
+- **Pass 2 categories** — when any lane flag is on, one bounded extra call on the cold model authors category records over the deterministic evidence pool; the parse checks every load-bearing field against the cited card and drops failures into the receipt, the fold merges into the prior ontology, and lane content renders through the WS-C0 plumbing inside each lane's ceiling. Verification-only: the prompt never names the audit vocabulary, and at default policy no call is made and no receipt field appears.
+- **Continuity guard** — closure is model-authored; scan fallback or window loss + all episodes closed + zero surviving next steps forces tail-reaching episodes back open.
+- **Pin scoping / dependencies / next steps** — pins are scoped after episodes merge; an open episode referencing a path inside a sibling's ephemeral worktree root yields a cross-episode dependency; next steps bound to closed episodes drop.
+- **Pass 3** — optional additive hot delta only when Hot Pass 2 fell back, Pass 2 work is inside `hotFallbackWorkBudgetMs`, and TTL headroom remains.
+- **Ingress lint** — before serialization every surviving instinct line passes two deterministic extraction-only lints, stated as claims in P-core-32 / P-core-50 / P-core-51. The INV-03 scope lint repairs scopeless lines ONLY by extraction (`scope:everywhere` folds in from authored universality prose or a schema declaration), never inventing a scope; residuals reach the receipt. The evidence-fidelity lint runs first: a mis-cited anchor re-anchors ONLY onto evidence items carrying a verbatim core literal — extraction, never a guess — and an unsupported causal `why` clause is replaced ONLY by a verbatim extraction or dropped outright. Both lints treat evidence outside the span as unverifiable lineage and never mutate it.
+- **Receipt** — `CompactionDiagnosticReceipt` with the `instinctLifecycle` block (consolidation, supersession, evictions, premise/ref and card coverage, pin scoping, recovery, salvage, scope lint, literal augmentation).
+
+## Output budget and truncation telemetry
+
+A truncation-caused failure is pure experiment waste. Every Pass 0 / Pass 2 authoring call uses the full 64k output cap (`AUTHORING_MAX_OUTPUT_TOKENS`), the replay floor is 64k, and `hotPass2TimeoutMs` scales with it; only the additive Pass 3 delta keeps its 800-token cap. Every authoring response is metered into `funnel.llmOutputTelemetry`; `finish_reason=length` or output ≥ 85% of the cap counts `truncationRiskCount`. The L2 probe runner mirrors this.
+
+## Cache lifecycle
+
+`selectCompactionPlan` maps idle time and token pressure to `hot-burst`, `pre-ttl-idle`, `cold-wake`, or `context-overflow`, choosing Hot (prefix reuse) or Cold (cheap summarizer). The default pair is `zcode/GLM-5.4` + `zcode/GLM-5.3-Flash`; the gemini pair is an opt-in override. `buildHotPrefixRequest` refuses any pruned node (`HotPrefixIntegrityError`) and mirrors `requestHeader.config`; the receipt flags `wirePrefixDriftAlert` when a predicted-warm call reads below 80% cache.

@@ -1,0 +1,14 @@
+schema_version: 1
+kind: document-contract
+document:
+  path: design/13-dsh-plugin.md
+  kind: design
+  depends_on:
+    - constitution.md
+    - design/00-design-file-guide.md
+    - design/01-onto-compact.md
+    - design/02-eval-methodology.md
+    - design/03-checkpoint-output-contract.md
+commands:
+  - uv run --group test python -m pytest -q
+evidence_level: E1

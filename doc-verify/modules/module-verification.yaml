@@ -1,0 +1,38 @@
+# doc-verify:module-verification - a package's checks: every claimed property is paired with the
+# check that witnesses it and that check's limit, as current law. Queries every section at every
+# depth, so a title-plus-table page is checked. Extends references.
+# A date, "round N" or "we tried" / "then changed" is a structural NO-GO; a literal date or phrase
+# inside a code span or fenced block is a format example and is skipped.
+# A worked example and counterexample: doc-verify/lib/examples/module-verification{,-bad}.md.
+schema_version: 2
+kind: verification-module
+module: home.module-verification
+extends: [doc-verify:references]
+oracles:
+  pairs_every_property(D, S):
+    ask: Every property id of the form P-<package>-NN this package claims is either named here with the check that witnesses it and that check's limit, or the section honestly names the gap. No claimed property is silently missing its check, and nothing here is a round number, a "we tried", a dated decision or a progress note.
+    evidence: core.body(D, S)
+    threshold: 0.5
+    max_bytes: 48000
+  current_not_history(D, S):
+    ask: This states the checks as they are now, not how they came to be, not a round number, not "we tried", not a dated decision or a progress note.
+    evidence: core.body(D, S)
+    threshold: 0.5
+    max_bytes: 36000
+rules:
+  sections(D, S): core.section(D, S, _)
+constraints:
+  module-verification-pairs:
+    forall: core.meta(D, kind, 'module-verification'), sections(D, S)
+    require: pairs_every_property(D, S)
+    severity: error
+    profiles: [promotion]
+    message: "{D} leaves a claimed property without its witnessing check, or carries history"
+    repair: "Pair every P-<pkg>-NN property with the check that witnesses it, and its limit; move dated history to the worklog."
+  module-verification-is-current:
+    forall: core.meta(D, kind, 'module-verification'), sections(D, S)
+    require: current_not_history(D, S)
+    severity: error
+    profiles: [promotion]
+    message: "{S} in {D} narrates history instead of stating current law"
+    repair: "State what is true now; the decision trail belongs in a design or the worklog."

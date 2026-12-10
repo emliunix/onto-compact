@@ -1,0 +1,25 @@
+{
+  "name": "onto-compact",
+  "version": "0.1.0",
+  "description": "JEV-backed, two-track (Episodes + Instincts), cache-lifecycle-aware compaction engine and offline replay bench for DeepSeek Harness (DSH)",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "replay": "npm run build && node dist/replay.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "deepclause-sdk": "0.0.89"
+  },
+  "devDependencies": {
+    "@types/node": "^24.5.2",
+    "typescript": "^5.9.2",
+    "vitest": "^3.2.4"
+  }
+}

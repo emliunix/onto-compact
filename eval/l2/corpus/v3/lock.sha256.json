@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-03T06:21:35.858Z",
+  "triageDispositionNote": "iter2 schema revision (corpus-regime verdict item 3): generic per-value enum semantics added to action/execution_route/gate_posture/target_scope/reply_language descriptions; enum values, required fields, structure byte-identical \u2014 grading backward-compatible; derivation worklog/evidence/heldout/iter2-corpus/derive_schema_revision.py; applied to ac193334 v3 for cross-comparability",
+  "entries": [
+    {
+      "key": "l2_cases_corpus",
+      "path": "eval/l2/corpus/v3/ac193334-cases.json",
+      "sha256": "21bba91541fffd7a1afd7e3574c6f1ed109922a8edbeca4731408c247a9de042",
+      "bytes": 101956
+    },
+    {
+      "key": "submit_decision_schema",
+      "path": "eval/l2/corpus/v3/submit-decision-schema.json",
+      "sha256": "5babf61096d810a57d377a528678fd7e2c5b330820809b6672e9c5bc154657f7",
+      "bytes": 10328
+    },
+    {
+      "key": "golden_rubric",
+      "path": "worklog/evidence/ac193334/golden-rubric.json",
+      "sha256": "57f14cc3ef451828596d00904e7c08a7ef4289b5b3eee3bd2b2ee44c5c7cfa99",
+      "bytes": 32629,
+      "optional": true
+    }
+  ]
+}

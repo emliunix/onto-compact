@@ -1,0 +1,204 @@
+{
+  "$comment": "Design-vs-implementation policy baseline for gate G2 (design_policy_drift). Each entry records what design/01 and design/02 commit to, how binding that commitment is, and where the implementation's default lives. `binding` is one of: exact (a hard number / hard upper bound the design states), range (an 'e.g., a-b' range), example (illustrative; any substitution must still be recorded), unstated (field named by the design with no number). This file is the single place a design amendment should be mirrored; it is NOT law and does not assert the design number is correct — only that the two documents disagree or agree.",
+  "baselineVersion": 1,
+  "sources": {
+    "design": ["design/01-onto-compact.md", "design/02-eval-methodology.md"],
+    "contract": ["docs/modules/core/contract.md", "docs/modules/core/model.md"],
+    "implementation": {
+      "engineDefault": "src/orchestrator.ts#DEFAULT_POLICY",
+      "scannerDefaults": "src/jev-scanner.ts#JevScanner.constructor + extractPinText",
+      "replayOverrides": "src/replay.ts#policyOverrides"
+    }
+  },
+  "fields": [
+    {
+      "field": "maxInstincts",
+      "binding": "exact",
+      "design": { "value": 25, "quote": "capped at `maxInstincts` (default `25`)", "ref": "design/01 §Model/Instinct track" },
+      "impl": { "engineDefault": 25 },
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "maxCheckpointTokens",
+      "binding": "exact",
+      "design": { "value": 6000, "quote": "exceeds a `<= 6k`-token checkpoint budget", "ref": "design/01 §Verification; design/02 §L3" },
+      "impl": { "engineDefault": 6000 },
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "maxPass3OutputTokens",
+      "binding": "exact",
+      "design": { "value": 800, "quote": "constrained to an additive `<= 800`-token delta", "ref": "design/01 §Model/Pass 3" },
+      "impl": { "engineDefault": 800 },
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "maxPinTokens",
+      "binding": "exact",
+      "design": { "value": 300, "relation": "<=", "quote": "pinned verbatim subject to a **per-pin cap (`<= 300` tokens)**", "ref": "design/01 §Model/Pass 1 routing; design/02 §L0 'allows verbatim pins past `300` tokens per pin'" },
+      "impl": { "engineDefault": 130, "scannerDefault": 300, "extractPinTextDefault": 240 },
+      "note": "Three different numbers govern the same concept on three code paths. The only test (tests/jev-scanner.test.ts) asserts the scanner default (300), while production compaction through OntoCompactOrchestrator passes DEFAULT_POLICY.maxPinTokens (130) into the scanner, and extractPinText's own parameter default is 240. Each number satisfies the design upper bound, but the paths disagree, so the gate is REQUIRED rather than an intentionalOverrides entry. This is an undocumented tightening of the mechanism that carries IMMUTABLE owner directives, not a bench-layer override.",
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "maxTotalPinTokens",
+      "binding": "exact",
+      "design": { "value": 2000, "relation": "<=", "quote": "**total-pin cap (`<= 2,000` tokens)**", "ref": "design/01 §Model/Pass 1 routing; design/02 §L0 'or `2,000` total tokens'" },
+      "impl": { "engineDefault": 550, "scannerDefault": 2000 },
+      "note": "Same cross-path pattern as maxPinTokens: DEFAULT_POLICY uses 550 and the scanner default remains 2000. Both satisfy <= 2000, and there is no intentionalOverrides entry. The disagreement is REQUIRED. 550 is 3.6x tighter than the design cap. design/02 §Generalization case (a) 'pin-cap stress (10,000-token owner directive ... within the <= 6k checkpoint cap)' was never written as a test, so the effective 130/550 budget has no adversarial witness.",
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "jevHardMaxQuestions",
+      "binding": "exact",
+      "design": { "value": 128, "quote": "JEV's hard limits (`maxQuestions: 128`, ...)", "ref": "design/01 §Model/Pass 1" },
+      "impl": { "constant": "JEV_HARD_MAX_QUESTIONS", "constantValue": 128 },
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "jevStateTokenBudget",
+      "binding": "exact",
+      "design": { "value": 32000, "quote": "`stateTokenBudget: 32_000`", "ref": "design/01 §Model/Pass 1" },
+      "impl": { "constant": "JEV_HARD_STATE_TOKEN_BUDGET", "constantValue": 32000 },
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "jevTimeoutMs",
+      "binding": "exact",
+      "design": { "value": 30000, "quote": "`timeoutMs: 30_000`", "ref": "design/01 §Model/Pass 1" },
+      "impl": { "constant": "JEV_DEFAULT_TIMEOUT_MS", "constantValue": 30000 },
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "windowOverlapCards",
+      "binding": "exact",
+      "design": { "value": 2, "quote": "2-card overlap between adjacent windows", "ref": "design/01 §Model/Pass 1" },
+      "impl": { "constant": "WINDOW_OVERLAP_CARDS", "constantValue": 2 },
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "pinProbabilityThreshold",
+      "binding": "exact",
+      "design": { "value": 0.85, "quote": "High-confidence hard constraints / owner directives (`p >= 0.85`) are pinned verbatim", "ref": "design/01 §Model/Pass 1 routing" },
+      "impl": { "scannerDefault": 0.85 },
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "activeRetainTokens",
+      "binding": "range",
+      "design": { "min": 24000, "max": 32000, "quote": "run hot-cache mode using `activeRetainTokens` (e.g., `24k–32k`)", "ref": "design/01 §Cache-lifecycle triggers / Hot burst" },
+      "impl": { "engineDefault": 28000 },
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "idleRetainTokens",
+      "binding": "range",
+      "design": { "min": 8000, "max": 12000, "quote": "runs hot-cache mode with tight `idleRetainTokens` (e.g., `8k–12k`)", "ref": "design/01 §Cache-lifecycle triggers / Pre-TTL idle" },
+      "impl": { "engineDefault": 10000 },
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "idleFloorTokens",
+      "binding": "range",
+      "design": { "min": 60000, "max": 80000, "quote": "above `idleFloorTokens` (e.g., `60k–80k`)", "ref": "design/01 §Cache-lifecycle triggers / Pre-TTL idle" },
+      "impl": { "engineDefault": 60000 },
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "surfaceBudgetActiveTokens",
+      "binding": "exact",
+      "design": { "value": 40000, "relation": "<=", "quote": "exceeds total post-compaction surface budgets (`<= 18k` idle / `<= 40k` active)", "ref": "design/01 §Verification; design/02 §L3" },
+      "impl": { "derived": "activeRetainTokens + maxCheckpointTokens" },
+      "note": "Derived invariant: the default retain budget plus the default checkpoint cap must not exceed the design's active surface budget.",
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "surfaceBudgetIdleTokens",
+      "binding": "exact",
+      "design": { "value": 18000, "relation": "<=", "quote": "(`<= 18k` idle / `<= 40k` active)", "ref": "design/01 §Verification; design/02 §L3" },
+      "impl": { "derived": "idleRetainTokens + maxCheckpointTokens" },
+      "owningMilestoneIfDrifted": "M2 engine"
+    },
+    {
+      "field": "coldSummarizer",
+      "binding": "example",
+      "design": { "examples": ["GLM-5.3-Flash", "deepseek-flash"], "quote": "Runs in parallel on `coldSummarizer` (e.g., `GLM-5.3-Flash` or `deepseek-flash`)", "ref": "design/01 §Model/Pass 2 / Cold-cache mode" },
+      "impl": { "engineDefault": { "provider": "magpie", "model": "auto/gemini-4-hydrogen" } },
+      "note": "The engine default routes cold compaction through an `auto/` provider-side router to a Gemini Hydrogen model — neither a flash-class model nor a fixed route. The replay CLI overrides it with the same value (src/replay.ts --cold-model default), so the replay bench has never exercised a design-named cold model. Owner policy decision required: amend design/01 to name the production cold route, or change DEFAULT_POLICY. constitution §3 commits to 'cheap model when cache is expired'.",
+      "owningMilestoneIfDrifted": "M2 engine (owner policy ruling)"
+    },
+    {
+      "field": "cacheTtlMs",
+      "binding": "unstated",
+      "design": { "observedPhysics": "ZCode cache stays ~99.7% warm at 51m and expires by 180m", "ref": "design/01 §Problem/3 Cache-lifecycle blindness" },
+      "impl": { "engineDefault": 7200000 },
+      "note": "Design names the field in the policy tuple but fixes no value. The implementation's 120-minute TTL is a conservative reading of 'expires by 180m' (so pre-TTL idle = 105m–120m, cold wake >= 120m). Plausible, but the chosen number and its derivation live only in code.",
+      "owningMilestoneIfDrifted": "M2 engine (design amendment)"
+    },
+    {
+      "field": "idleLeadMs",
+      "binding": "unstated",
+      "design": { "ref": "design/01 §Cache-lifecycle triggers policy tuple" },
+      "impl": { "engineDefault": 900000 },
+      "owningMilestoneIfDrifted": "M2 engine (design amendment)"
+    },
+    {
+      "field": "hotPass2SafetyMarginMs",
+      "binding": "unstated",
+      "design": { "ref": "design/01 §Model/Pass 2 hot TTL guard" },
+      "impl": { "engineDefault": 180000 },
+      "owningMilestoneIfDrifted": "M2 engine (design amendment)"
+    },
+    {
+      "field": "pass3SafetyMarginMs",
+      "binding": "unstated",
+      "design": { "ref": "design/01 §Model/Pass 3" },
+      "impl": { "engineDefault": 120000 },
+      "owningMilestoneIfDrifted": "M2 engine (design amendment)"
+    },
+    {
+      "field": "pressureTokens",
+      "binding": "unstated",
+      "design": { "ref": "design/01 §Cache-lifecycle triggers policy tuple" },
+      "impl": { "engineDefault": 160000 },
+      "owningMilestoneIfDrifted": "M2 engine (design amendment)"
+    },
+    {
+      "field": "coldWakeTimeoutMs",
+      "binding": "unstated",
+      "design": { "ref": "design/01 §Cache-lifecycle triggers policy tuple; design/02 §L0 fallback window" },
+      "impl": { "engineDefault": 45000 },
+      "owningMilestoneIfDrifted": "M2 engine (design amendment)"
+    },
+    {
+      "field": "provider",
+      "binding": "example",
+      "design": { "examples": ["magpie-anthropic"], "quote": "a live probe against `magpie-anthropic/zcode/GLM-5.4`", "ref": "design/01 §Verification hot-cache wire parity" },
+      "impl": { "engineDefault": "magpie-anthropic" },
+      "note": "The design cites this provider only as a probe target; the engine makes it the hard default. Environment-specific (a personal gateway) and baked into src/ rather than injected by the DSH plugin config seam that does not yet exist.",
+      "owningMilestoneIfDrifted": "M3 DSH plugin seam"
+    },
+    {
+      "field": "model",
+      "binding": "example",
+      "design": { "examples": ["zcode/GLM-5.4"], "quote": "a live probe against `magpie-anthropic/zcode/GLM-5.4`", "ref": "design/01 §Verification hot-cache wire parity" },
+      "impl": { "engineDefault": "zcode/GLM-5.4", "replayOverride": "auto/gemini-4-neon" },
+      "note": "The replay bench overrides the primary model to a Gemini Neon route, so the design's named primary (GLM-5.4) is not what the bench's default configuration exercises. The replay CLI records what it sent, so this is a configured override, not a hidden drift — but the replay report must be read knowing the default differs from the design probe target.",
+      "owningMilestoneIfDrifted": "M2 eval track"
+    }
+  ],
+  "intentionalOverrides": [
+    {
+      "field": "coldSummarizer.model",
+      "where": "src/replay.ts",
+      "how": "CLI --cold-model (default auto/gemini-4-hydrogen) merged via policyOverrides",
+      "classification": "configured override at the bench layer; intentional. The drift to adjudicate is in DEFAULT_POLICY itself, which a DSH plugin would inherit unchanged."
+    },
+    {
+      "field": "model",
+      "where": "src/replay.ts",
+      "how": "CLI --primary-model (default auto/gemini-4-neon) merged via policyOverrides",
+      "classification": "configured override at the bench layer; intentional and recorded in replay receipts."
+    }
+  ]
+}

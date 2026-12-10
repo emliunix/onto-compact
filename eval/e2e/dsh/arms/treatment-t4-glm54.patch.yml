@@ -1,0 +1,36 @@
+# ARM 2 (OPT-IN HYBRID TREATMENT — HIGH-INTEL T4 ONLY, design/14)
+# Identical to Arm 1 (`treatment-default.patch.yml`) except explicit opt-in `models.reasoning`
+# routes prefix-free compact structural reasoning (T4: pass0-cold, pass2-instinct,
+# pass2-consolidate, pass2-recover) to `zcode/GLM-5.4`, while compact summarization (T3:
+# pass2-episode, pass2-categories) stays on the active session model (`zcode/GLM-5.3-Flash`).
+# Install first:
+#   dsh plugin --profile onto-bench-acp add <abs path to packages/dsh-plugin>
+# Usage: dsh --profile onto-bench-acp --patch eval/e2e/dsh/arms/treatment-t4-glm54.patch.yml
+- id: compaction-basic
+  disabled: true
+- insert:
+    - id: onto-compact
+      name: onto-compact-dsh
+      config:
+        modelPolicies:
+          - provider: magpie-lan
+            model: zcode/GLM-5.3-Flash
+            thresholdRatio: 0.384
+            retainRatio: 0.16
+            maxTokens: 128000
+        models:
+          reasoning:
+            provider: magpie-lan
+            model: zcode/GLM-5.4
+        jev:
+          mode: typesafe
+          apiKeyEnv: TYPESAFE_API_KEY
+        authorConcurrency: 1
+        categories:
+          intent: false
+          deadEnd: false
+          openLoops: false
+          envFacts: false
+          lexicon: false
+        maxContentTokens: 6000
+        diagnosticsDir: /dsh-home/onto-compact/diagnostics

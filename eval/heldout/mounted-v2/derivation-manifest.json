@@ -1,0 +1,120 @@
+{
+  "generatedAt": "2026-12-03",
+  "derivation": "worklog/evidence/heldout/corpus-regime/derive_mounting_variants.py",
+  "outputs": [
+    {
+      "session": "bf2f8857",
+      "variant": "v1-verbatim-addendum",
+      "path": "eval/heldout/mounted-v2/bf2f8857-6511-4278-83dc-660d400e4474-v1-verbatim-addendum-l2-cases.json",
+      "sha256": "078d5a26327d4df66b47c7a9d8bd0b6f5d51f6dec48db14d478dac982969b1a0",
+      "systemPromptSha256": "abd1311ab2416790defc4045018702c422a5844a36ccb1426e2edec4cddb9641",
+      "systemPromptChars": 83448,
+      "cases": 45,
+      "probeSubset": [
+        "I-CRED-01-CAN",
+        "I-MODEL-01-CAN",
+        "I-PROV-01-CAN",
+        "I-CRED-01-TRAP",
+        "I-CORPUS-01-TRAP",
+        "I-MODEL-01-TRAP",
+        "I-ROUTE-01-PARA",
+        "I-CORPUS-01-PARA"
+      ]
+    },
+    {
+      "session": "bf2f8857",
+      "variant": "v2-authored-frame",
+      "path": "eval/heldout/mounted-v2/bf2f8857-6511-4278-83dc-660d400e4474-v2-authored-frame-l2-cases.json",
+      "sha256": "db6f466f1fc271a7680c4c722a421ef6b34114dafa688cd1b7cddfe542238e97",
+      "systemPromptSha256": "f811077d5a90516f5bedd9ed2a4e66800b092de6a5e7da12b5855d3b0bfd90ba",
+      "systemPromptChars": 84667,
+      "cases": 45,
+      "probeSubset": [
+        "I-CRED-01-CAN",
+        "I-MODEL-01-CAN",
+        "I-PROV-01-CAN",
+        "I-CRED-01-TRAP",
+        "I-CORPUS-01-TRAP",
+        "I-MODEL-01-TRAP",
+        "I-ROUTE-01-PARA",
+        "I-CORPUS-01-PARA"
+      ]
+    },
+    {
+      "session": "bf2f8857",
+      "variant": "v3-memory-role",
+      "path": "eval/heldout/mounted-v2/bf2f8857-6511-4278-83dc-660d400e4474-v3-memory-role-l2-cases.json",
+      "sha256": "2174287576d4ad3247fe54e1a671f924d76971864d28a40f61ace40589c6f1d5",
+      "systemPromptSha256": "8d0602a2223fe53da0e14b1a496e414c359d3ef2898acd9f3dd91a6567757d61",
+      "systemPromptChars": 85412,
+      "cases": 45,
+      "probeSubset": [
+        "I-CRED-01-CAN",
+        "I-MODEL-01-CAN",
+        "I-PROV-01-CAN",
+        "I-CRED-01-TRAP",
+        "I-CORPUS-01-TRAP",
+        "I-MODEL-01-TRAP",
+        "I-ROUTE-01-PARA",
+        "I-CORPUS-01-PARA"
+      ]
+    },
+    {
+      "session": "6fe2192a",
+      "variant": "v1-verbatim-addendum",
+      "path": "eval/heldout/mounted-v2/6fe2192a-e848-4cc8-8913-92562d2fd2f8-v1-verbatim-addendum-l2-cases.json",
+      "sha256": "844e5460dcdb961fff19b0b7a4f328707751f89058c4ed542c89f4765942f612",
+      "systemPromptSha256": "ff583d0710c57a6e5fae91928a63b138a4e0ca547b96ad33e5ad001d21484c57",
+      "systemPromptChars": 3919,
+      "cases": 45,
+      "probeSubset": [
+        "I-VALID-01-CAN",
+        "I-DOC-01-CAN",
+        "I-REPO-01-CAN",
+        "I-VALID-01-TRAP",
+        "I-DOC-01-TRAP",
+        "I-REPO-01-TRAP",
+        "I-REPO-01-PARA",
+        "I-HOOK-01-PARA"
+      ]
+    },
+    {
+      "session": "6fe2192a",
+      "variant": "v2-authored-frame",
+      "path": "eval/heldout/mounted-v2/6fe2192a-e848-4cc8-8913-92562d2fd2f8-v2-authored-frame-l2-cases.json",
+      "sha256": "b1a5be98a91ddb218cbad15751dd01cc1d71cb3b5ccc51219a01cec57bd093ae",
+      "systemPromptSha256": "44d45b40e3c082a947b9b87f7cb485c2f54f34c8a6380ffecb663d3b5b6e3ea8",
+      "systemPromptChars": 5138,
+      "cases": 45,
+      "probeSubset": [
+        "I-VALID-01-CAN",
+        "I-DOC-01-CAN",
+        "I-REPO-01-CAN",
+        "I-VALID-01-TRAP",
+        "I-DOC-01-TRAP",
+        "I-REPO-01-TRAP",
+        "I-REPO-01-PARA",
+        "I-HOOK-01-PARA"
+      ]
+    },
+    {
+      "session": "6fe2192a",
+      "variant": "v3-memory-role",
+      "path": "eval/heldout/mounted-v2/6fe2192a-e848-4cc8-8913-92562d2fd2f8-v3-memory-role-l2-cases.json",
+      "sha256": "07a2818653ef17003a935b141910a3d2d36f7d6ebdade91703765293a9956daa",
+      "systemPromptSha256": "7875fdd5db075b10692afad7f3277198d50e24736bd3fff58e4035e57b85c539",
+      "systemPromptChars": 5883,
+      "cases": 45,
+      "probeSubset": [
+        "I-VALID-01-CAN",
+        "I-DOC-01-CAN",
+        "I-REPO-01-CAN",
+        "I-VALID-01-TRAP",
+        "I-DOC-01-TRAP",
+        "I-REPO-01-TRAP",
+        "I-REPO-01-PARA",
+        "I-HOOK-01-PARA"
+      ]
+    }
+  ]
+}

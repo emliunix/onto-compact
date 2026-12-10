@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "archetype": "interactive-web-tui-coding",
+  "sessionId": "6fe2192a-e848-4cc8-8913-92562d2fd2f8",
+  "recordingFormatVersion": 4,
+  "recordingSha256": "033972f1ba8b7f5d328f86b94816cb703117f3641be5bc077891e995f54086da",
+  "recordingBytes": 1281061,
+  "source": {
+    "host": "local",
+    "inventory": "worklog/evidence/heldout/candidate-inventory.local.json",
+    "path": "/Users/dev/.dsh/sessions/--Users-dev-Documents-magpie--/6fe2192a-e848-4cc8-8913-92562d2fd2f8/session.v4.jsonl.zstd"
+  },
+  "cwd": "/Users/dev/Documents/magpie",
+  "delegationDepth": 0,
+  "parentSession": null,
+  "agentPreset": "standard",
+  "isSeeded": false,
+  "runtime": {
+    "kind": "dsh-tui",
+    "installedPackage": "@deepseek-ai/dsh",
+    "installedVersion": "0.2.2-rc.5",
+    "versionEvidence": "current local dsh binary; the recording has no runtime-version event",
+    "profilePackage": "@deepseek-harness-tui/dsh-tui",
+    "profileVersion": "0.20.1",
+    "provider": "deepseek-official",
+    "model": "deepseek-flash",
+    "reasoningEffort": "max",
+    "contextWindow": 1048576,
+    "selectionSeq": 9
+  },
+  "toolSurface": {
+    "directToolCalls": 257,
+    "ptcDispatchCount": 0,
+    "runCodeShare": 0.0,
+    "requestHeaderToolCount": 28,
+    "requestHeaderExcludesRunCode": true,
+    "requestHeaderSeq": 22
+  },
+  "evaluatedRange": {
+    "start": 15,
+    "end": 1689
+  },
+  "evaluatedRangeBasis": "native surface span: system/message through the last surface event; no native compaction exists",
+  "baseline": {
+    "kind": "pre-threshold-surface",
+    "nativeCompactionSummarySeq": null,
+    "reason": "deepseek-flash context window is 1048576; the largest observed inputTokens value is 26451, so the session never emitted compaction/start or compaction/summary"
+  },
+  "counts": {
+    "events": 1692,
+    "maxSeq": 1691,
+    "turns": 6,
+    "steps": 169,
+    "humanTurns": 6,
+    "humanTurnCharsMedian": 70,
+    "humanTurnsLe120Chars": 4,
+    "surfaceSeqs": 449,
+    "cards": 169,
+    "turnOutlineEntries": 6,
+    "shadowedRouteTokens": 303871,
+    "cardTokenEstimate": 39294,
+    "cardsWithErrors": 35,
+    "directTools": {
+      "bash": 210,
+      "edit": 30,
+      "write": 3,
+      "subagent": 3,
+      "todo_write": 3,
+      "skill": 2,
+      "list_agents": 4,
+      "present": 1,
+      "job_kill": 1
+    }
+  },
+  "childSessions": [
+    "c8a94250-2fc9-4b02-bc23-2ffcefd2c5b3",
+    "6419060d-41d2-4938-bec2-fa69a1f6be3f",
+    "40695cf1-4cfa-4a98-97ea-25a16fc52290"
+  ],
+  "wakeTimeline": [],
+  "cacheTelemetry": {
+    "available": true,
+    "assistantUsageSamples": 169,
+    "note": "cacheReadTokens is reported, but ratios are not a wake boundary: assistant calls are 0.9 hours apart at most"
+  },
+  "projector": {
+    "compatibleSurfaceOps": true,
+    "surfaceOpDictCount": 0,
+    "implementation": "dist/projector.js projectSessionSpan"
+  }
+}

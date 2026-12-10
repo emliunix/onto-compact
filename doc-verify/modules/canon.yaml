@@ -1,0 +1,38 @@
+# Canon type modules (design 10, task #11): the typed docs/ canon.
+# architecture.md and index.md are project-level types; each docs/modules/<pkg>/
+# directory holds contract / model / properties / verification, checked by the engine's
+# doc-verify:module-* libraries (project-skeleton § Module docs). Shape rules are
+# deterministic (heading names); the content-class question is the current_not_history oracle.
+schema_version: 2
+kind: verification-module
+module: project.canon
+extends: [doc-verify:references]
+oracles:
+  current_not_history(D, S):
+    ask: This section states the current contract, model, property list or check table directly, rather than narrating how it came to be or presenting dated history or decisions as current law.
+    evidence: core.own(D, S)
+    threshold: 0.5
+    max_bytes: 12000
+rules:
+  top(D, S): core.section(D, S, _), core.depth(D, S, 2)
+  heading(D, S, H): core.heading(D, S, H)
+constraints:
+  architecture-states-boundary:
+    forall: core.meta(D, kind, architecture)
+    require: heading(D, S, 'Boundary')
+    severity: error
+    message: "{D} states no Boundary section"
+    repair: "State the system boundary and principal flows."
+  architecture-current:
+    forall: core.meta(D, kind, architecture), top(D, S)
+    require: current_not_history(D, S)
+    severity: error
+    profiles: [promotion]
+    message: "{S} in {D} narrates history instead of stating current law"
+    repair: "State what is true now; the decision trail belongs in the design files."
+  index-routes-one-hop:
+    forall: core.meta(D, kind, index)
+    require: heading(D, S, 'Document index')
+    severity: error
+    message: "{D} has no routing table"
+    repair: "Add a table routing each question to its owning file."

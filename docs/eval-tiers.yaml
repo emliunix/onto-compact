@@ -1,0 +1,11 @@
+schema_version: 1
+kind: document-contract
+document:
+  path: docs/eval-tiers.md
+  kind: docs
+  depends_on:
+    - constitution.md
+    - design/02-eval-methodology.md
+commands:
+  - uv run --group test python -m pytest -q
+evidence_level: E1

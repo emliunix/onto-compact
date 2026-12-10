@@ -1,0 +1,15 @@
+# Document contracts + privacy review hooks. Install with: `prek install`.
+# Install the document-contracts hook only once the judge key (.env.doc-verify) exists.
+repos:
+  - repo: https://github.com/emliunix/home.conf
+    rev: 9435cdd1bd67849d2bd6917a494303a1c3a183a7
+    hooks:
+      - id: document-contracts
+  - repo: local
+    hooks:
+      - id: privacy-review
+        name: Privacy review (secrets & local device scan, staged diff)
+        entry: sh -c 'python3 "$HOME/.agents/skills/privacy-review/scripts/privacy_scan.py" --staged --diff --quiet --repo-path .'
+        language: system
+        pass_filenames: false
+        always_run: true

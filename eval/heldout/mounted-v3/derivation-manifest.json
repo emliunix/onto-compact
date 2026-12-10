@@ -1,0 +1,21 @@
+{
+  "generatedAt": "2026-12-03",
+  "derivation": "worklog/evidence/heldout/iter2-corpus/derive_mounted_v3.py",
+  "schemaDerivation": "worklog/evidence/heldout/iter2-corpus/derive_schema_revision.py",
+  "outputs": [
+    {
+      "session": "bf2f8857",
+      "path": "eval/heldout/mounted-v3/bf2f8857-6511-4278-83dc-660d400e4474-v2framed-proberev-l2-cases.json",
+      "sha256": "b9e4645e5c4a1f7a871e1ddbc00d5f7ac0e1203f566b02996c43f5ce1ce0eba1",
+      "probesRewritten": 16,
+      "probesConfirmed": 29
+    },
+    {
+      "session": "6fe2192a",
+      "path": "eval/heldout/mounted-v3/6fe2192a-e848-4cc8-8913-92562d2fd2f8-v2framed-proberev-l2-cases.json",
+      "sha256": "95ddf251fd51614911bbbabce24948c12cd32d489078c7e9679b9b4cc49ea625",
+      "probesRewritten": 22,
+      "probesConfirmed": 23
+    }
+  ]
+}

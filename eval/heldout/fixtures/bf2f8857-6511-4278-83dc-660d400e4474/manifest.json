@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "archetype": "research-infrastructure",
+  "sessionId": "bf2f8857-6511-4278-83dc-660d400e4474",
+  "recordingFormatVersion": 4,
+  "recordingSha256": "fe4401e073304275afcf9512d450bdaebf10b5cd18d1d33a4fbaca91df779d5f",
+  "recordingBytes": 3157886,
+  "source": {
+    "host": "local",
+    "inventory": "worklog/evidence/heldout/candidate-inventory.local.json",
+    "path": "/Users/dev/.dsh/sessions/--Users-dev-Documents-lowtrader--/bf2f8857-6511-4278-83dc-660d400e4474/session.v4.jsonl.zstd"
+  },
+  "cwd": "/Users/dev/Documents/lowtrader",
+  "delegationDepth": 0,
+  "parentSession": null,
+  "agentPreset": "standard",
+  "isSeeded": false,
+  "runtime": {
+    "kind": "dsh-tui",
+    "installedPackage": "@deepseek-ai/dsh",
+    "installedVersionObserved": "0.2.2-rc.3",
+    "versionEvidenceSeq": 1664,
+    "installedVersionNow": "0.2.2-rc.5",
+    "profilePackage": "@deepseek-harness-tui/dsh-tui",
+    "provider": "deepseek-official",
+    "model": "deepseek-flash",
+    "reasoningEffort": "max",
+    "contextWindow": 1048576,
+    "selectionSeq": 9
+  },
+  "toolSurface": {
+    "directToolCalls": 278,
+    "directToolName": "run_code",
+    "ptcDispatchCountInSpan": 390,
+    "runCodeShare": 0.668,
+    "childSessionCountInSpan": 30
+  },
+  "evaluatedRange": {
+    "start": 16,
+    "end": 2258
+  },
+  "evaluatedRangeBasis": "shadowedRange of the native compaction/summary",
+  "baseline": {
+    "kind": "native-compaction-summary",
+    "nativeCompactionSummarySeq": 2267,
+    "compactionId": "97b38626-6f15-4717-8c61-da8ce8224629",
+    "provider": "deepseek-official",
+    "model": "deepseek-flash",
+    "shadowedRange": {
+      "start": 16,
+      "end": 2258
+    },
+    "shadowedSeqs": 429,
+    "shadowedTokenCount": 478700,
+    "summarySha256": "2b6986e210885c79762d92ce551dd1912c2ae7549e9d55eb003f2851a7f955c0",
+    "summaryChars": 9316,
+    "summaryEstimatedTokens": 2333,
+    "usage": {
+      "inputTokens": 445,
+      "outputTokens": 5269,
+      "cacheReadTokens": 552192,
+      "cacheWriteTokens": 0,
+      "totalTokens": 557906
+    }
+  },
+  "counts": {
+    "eventsThroughBaseline": 2267,
+    "cards": 203,
+    "turnOutlineEntries": 11,
+    "shadowedRouteTokens": 478700,
+    "cardTokenEstimate": 62890,
+    "cardsWithErrors": 36,
+    "humanTurnsInSpan": 21,
+    "humanTurnCharsMedian": 56,
+    "subagentCatalogsInSpan": 30,
+    "webFetchDispatchesInSpan": 0,
+    "documentationCommandEventsInSpan": 88
+  },
+  "childSessionsInSpan": 30,
+  "wakeTimeline": [],
+  "cacheTelemetry": {
+    "available": true,
+    "nativeSummaryCacheReadTokens": 552192,
+    "note": "no assistant-call gap reaches the 30 minute wake boundary before the summary"
+  },
+  "projector": {
+    "compatibleSurfaceOpsInSpan": false,
+    "surfaceOpDictCount": 1,
+    "surfaceOpDictSeq": 2268,
+    "surfaceOpDict": {
+      "op": "replace",
+      "startSeq": 16,
+      "endSeq": 2258
+    },
+    "implementation": "dist/projector.js projectSessionSpan",
+    "note": "the dict replace is the post-summary checkpoint marker and is outside the evaluated span"
+  }
+}

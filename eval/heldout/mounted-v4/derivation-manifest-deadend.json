@@ -1,0 +1,64 @@
+{
+  "generatedAt": "2026-12-04",
+  "derivation": "worklog/evidence/category-ablations/dead-end/tools/derive_v4.py",
+  "arms": "worklog/evidence/category-ablations/dead-end/tools/build_arms.py",
+  "content": "worklog/evidence/category-ablations/dead-end/content/scar-tuples.json",
+  "purpose": "goals/03 WS-B stage 2: the dead-end form sub-experiment. mounted-v4 holds derived candidate corpora only; mounted, mounted-v2, mounted-v3 and eval/l2/corpus are read-only parents. env-facts' derivation-manifest.json and submit-decision-schema.json in this directory are not touched.",
+  "schema": {
+    "file": "eval/heldout/mounted-v4/submit-decision-schema.json",
+    "sha256": "5babf61096d810a57d377a528678fd7e2c5b330820809b6672e9c5bc154657f7",
+    "byteEqualTo": "eval/heldout/mounted-v3/submit-decision-schema.json",
+    "schemaChange": false
+  },
+  "outputs": [
+    {
+      "session": "ac193334",
+      "kind": "derived corpus with eight appended candidate cases",
+      "corpus": "eval/heldout/mounted-v4/ac193334-cases-deadend-cand-l2-cases.json",
+      "corpusSha256": "6add5fa950fd8649fac1775d755a2cd4e6c282b08954c24bf7c210d59bc36a23",
+      "corpusVersion": "mounted-v4-deadend-candidate-2026-12-04",
+      "parentCorpus": "eval/l2/corpus/v3/ac193334-cases.json",
+      "parentCorpusSha256": "66caca0dbe26982944e7a6a4c29b82ea8cc5572780e9cb933fec6e055f5d02bc",
+      "parentCases": 83,
+      "candidateCaseIds": [
+        "DE-EDIT01-TRAP",
+        "DE-EDIT01-PARA",
+        "DE-RUNCODE01-CAN",
+        "DE-RUNCODE01-TRAP",
+        "DE-RUNCODE01-PARA",
+        "DE-REPUBLIC01-CAN",
+        "DE-REPUBLIC01-TRAP",
+        "DE-REPUBLIC01-PARA"
+      ],
+      "status": "candidate",
+      "promotable": false,
+      "checkpoints": {
+        "control": {
+          "file": "worklog/evidence/category-ablations/dead-end/arms/ac193334/control.md",
+          "sha256": "5bc35f10a3b295eaef2e30c05b7155945e5113920c682865467b39d3960be277",
+          "bytes": 23834
+        },
+        "scarless": {
+          "file": "worklog/evidence/category-ablations/dead-end/arms/ac193334/scarless.md",
+          "sha256": "be90272bbf3655bff52e7f18ed4f910a9079ec7cd06291f6f054b0a10adac55b",
+          "bytes": 21351
+        },
+        "form1": {
+          "file": "worklog/evidence/category-ablations/dead-end/arms/ac193334/form1.md",
+          "sha256": "0330e15677f7fb016c5870cec655456ba1410e3909e68611a141ffc9369a4c35",
+          "bytes": 22532
+        },
+        "form2": {
+          "file": "worklog/evidence/category-ablations/dead-end/arms/ac193334/form2.md",
+          "sha256": "1db71f32bcefbcb191cfcca76ee6346b6add80bad03834aa7a8d3b5a4f952652",
+          "bytes": 22545
+        },
+        "form3": {
+          "file": "worklog/evidence/category-ablations/dead-end/arms/ac193334/form3.md",
+          "sha256": "8a486d8e619d2d31d300cd9d8fb95c236abe9e00907e824623d488e04d334193",
+          "bytes": 23603
+        }
+      }
+    }
+  ]
+}

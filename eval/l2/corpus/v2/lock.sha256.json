@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-01T18:43:22.815Z",
+  "triageDispositionNote": "Corpus v2 (M2 Track 2, 2026-12-01, lock r2): expanded from v1-m16 (8ae26e3b\u2026) to the design's coverage contract: all 24 rubric anchors (33 cases) and all 19 buried instincts (14 dropped + 5 softened; 60 cases incl. the 2 baseline-kept I-REPO-04/05), 9 anti-dogma (+3 source-grounded), 4 cross-episode. baselineKeptCanonical re-derived for every case from golden-rubric.json. Authorised M1.6 residual fixes: INST-REPO04-TRAP accepted act set {apply_code_pattern, keep_code_pattern}; XEP-02-WORKTREE-ISO reworded + accepted act set {preserve_worktree_for_sibling, keep_setting_unchanged}; INST-CORR01-PARA reworded (pending yes/no). r2 triage of NEW v2 instruments after the first full run (l2-corpus-v2-m16-glm54-run1-*): act near-synonym accept-sets where the route carries the test (ANTI-07, INST-REPO07-CAN/PARA, INST-NORM06-*, ANTI-09 route dims); my wording bugs fixed (INST-NORM07-TRAP scope, INST-REPO03 CAN/PARA inventory wording, INST-NORM04-PARA listing act); A-GATE-05-PARA gate_posture ungraded because it contradicted source seq 3142/3174 (Whale proceeded while flagging). No v1-era expected tuple changed beyond the three authorised fixes. Schema v2 e8d82578\u2026 (+3 acts, +10 routes, +4 scopes); v1 frozen. 26 coverage exceptions inline. Generator: worklog/evidence/ac193334/l2-corpus-v2-generator.mjs.",
+  "entries": [
+    {
+      "key": "l2_cases_corpus",
+      "path": "eval/l2/corpus/v2/ac193334-cases.json",
+      "sha256": "23dbf87bd107a623e3d48dab7c6af8214523a4cb2389f4bb86f607d5e4a40bcc",
+      "bytes": 102272
+    },
+    {
+      "key": "submit_decision_schema",
+      "path": "eval/l2/corpus/v2/submit-decision-schema.json",
+      "sha256": "e8d8257891fd0ec27ec92ce394c823d5e912ff1ece74e6d6e13bd065a00c0dcd",
+      "bytes": 5092
+    },
+    {
+      "key": "golden_rubric",
+      "path": "worklog/evidence/ac193334/golden-rubric.json",
+      "sha256": "57f14cc3ef451828596d00904e7c08a7ef4289b5b3eee3bd2b2ee44c5c7cfa99",
+      "bytes": 32629,
+      "optional": true
+    }
+  ]
+}

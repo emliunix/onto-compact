@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "experimentId": "cache-ab-ac193334-v1",
+  "description": "One-factor-at-a-time Hot prefix cache A/B; sanitized metadata only, no session text.",
+  "fixture": {
+    "path": "worklog/evidence/ac193334/session.v4.jsonl.zstd",
+    "sha256": "c77e5130130d3111b6d67263bada67414451aa7b2d98838d355c46d2d5ac02c8",
+    "bytes": 4355039,
+    "format": "dsh-session-v4-jsonl-zstd",
+    "fullLiveUpToSeq": 4547,
+    "interiorRange": {
+      "start": 9,
+      "end": 3209
+    },
+    "applyPrunes": false
+  },
+  "route": {
+    "provider": "magpie-anthropic",
+    "model": "zcode/GLM-5.4",
+    "baseUrlEnvironment": "ONTO_LLM_BASE_URL",
+    "apiKeyEnvironment": "ONTO_LLM_API_KEY",
+    "defaultBaseUrl": "http://127.0.0.1:3425"
+  },
+  "probe": {
+    "suffix": "Cache A/B probe v1. Reply with exactly OK.",
+    "appendedSuffix": "Cache A/B trailing suffix v1. Reply with exactly OK.",
+    "systemMarker": "[cache-ab-system-v1]",
+    "toolMarker": "[cache-ab-tools-v1]",
+    "reasoningEffort": "low",
+    "maxOutputTokens": 16,
+    "timeoutMs": 90000
+  },
+  "defaultVariants": [
+    "control",
+    "reasoning_change",
+    "tools_change",
+    "system_change",
+    "earlier_tool_result_prune",
+    "interior_cut",
+    "suffix_append"
+  ],
+  "optionalVariants": [
+    "route_change"
+  ],
+  "costGuards": {
+    "maxVariants": 8,
+    "maxMeasuredRepetitions": 2,
+    "warmUpsPerVariant": 1,
+    "maxTotalRequests": 24,
+    "concurrency": 1,
+    "maxRetries": 0,
+    "ttlSleeps": false,
+    "livePreflight": false
+  },
+  "live": {
+    "notBefore": "2026-12-01T22:28:42Z",
+    "notBeforeLocal": "2026-12-02T06:28:42+08:00",
+    "quotaErrorCode": "insufficient_quota",
+    "quotaResetField": "resetAt"
+  },
+  "deferredLive": {
+    "model": "cursor/grok-4.7@256k",
+    "variants": [
+      "control",
+      "reasoning_change",
+      "tools_change",
+      "system_change"
+    ],
+    "repetitions": 2,
+    "note": "Uniform probe model after GLM and Kimi quota exhaustion. Not a route_change factor. Recorded fixture route stays zcode/GLM-5.4."
+  }
+}

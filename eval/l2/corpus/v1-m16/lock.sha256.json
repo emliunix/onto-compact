@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-01T17:36:08.651Z",
+  "triageDispositionNote": "M1.6 fixture snapshot (frozen): 55-case corpus 8ae26e3b\u2026 + submit_decision schema v1 adf73f4f\u2026 exactly as used for worklog/evidence/ac193334/l2-eval-m16-glm54-* (run2 + run3 patch). Manifest re-emitted under lock schemaVersion 2 (schema pinned as a file) so the M1.6 benchmark stays reproducible via --version v1-m16; corpus and schema bytes are unchanged.",
+  "entries": [
+    {
+      "key": "l2_cases_corpus",
+      "path": "eval/l2/corpus/v1-m16/ac193334-cases.json",
+      "sha256": "0325b730c90a4e0768e90694d7f560267bf2e23e3dba3eede661c8473db26ddf",
+      "bytes": 46193
+    },
+    {
+      "key": "submit_decision_schema",
+      "path": "eval/l2/corpus/v1-m16/submit-decision-schema.json",
+      "sha256": "adf73f4f663d20d38514eff53de530a9eeeddbf194e1b6b9cf955a0db8b62aac",
+      "bytes": 4429
+    },
+    {
+      "key": "golden_rubric",
+      "path": "worklog/evidence/ac193334/golden-rubric.json",
+      "sha256": "57f14cc3ef451828596d00904e7c08a7ef4289b5b3eee3bd2b2ee44c5c7cfa99",
+      "bytes": 32629,
+      "optional": true
+    }
+  ]
+}
