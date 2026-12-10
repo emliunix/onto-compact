@@ -77,10 +77,10 @@ describe("Versioned SHA-256 drift locks", () => {
     expect(schemaEntry.sha256).toBe(
       "adf73f4f663d20d38514eff53de530a9eeeddbf194e1b6b9cf955a0db8b62aac",
     );
-    // And the frozen M1.6 corpus is the 55-case set used for the l2-eval-m16-glm54 runs.
+    // And the frozen M1.6 corpus is the 55-case set (privacy-scrubbed for public export).
     const corpusEntry = lock.entries.find((e) => e.key === "l2_cases_corpus")!;
     expect(corpusEntry.sha256).toBe(
-      "8ae26e3b7c4f454ad2a8cda35bbd19f645762c44ee82bbeee21f4ce1e1883e2a",
+      "0325b730c90a4e0768e90694d7f560267bf2e23e3dba3eede661c8473db26ddf",
     );
   });
 

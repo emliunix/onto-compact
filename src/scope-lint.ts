@@ -135,7 +135,7 @@ const DEEP_PATH_RE = /(?:~|\/)[\w.+-]*(?:\/[\w.+-]+){2,}/g;
 const ENV_VAR_RE = /\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b/g;
 const HOST_LOCAL_RE = /\b[\w-]+\.local\b/g;
 const FILE_URI_RE = /file:[^\s"'`)\\]+/g;
-const LITERAL_NOISE_RE = /site-packages|node_modules\/|\/\.cache\/|dist-info|\/dev\/|typescript\/lib|\/usr\/(?:lib|share|bin)\//;
+const LITERAL_NOISE_RE = /site-packages|node_modules\/|\/\.cache\/|dist-info|^\/dev\/|typescript\/lib|\/usr\/(?:lib|share|bin)\//;
 const ENV_NOISE_RE = /^(?:LS_COLORS|VTE_VERSION|SHLVL|OLDPWD)$/;
 
 export type DistinctiveLiteralKind = "uuid" | "path" | "env" | "host" | "file-uri";
