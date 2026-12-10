@@ -24,7 +24,7 @@ profile may be merged into an existing profile. Harbor's ACP runner spawns the D
 | compaction trigger | **384,000 tokens** (`thresholdRatio: 0.384`, W = 1,000,000) | `floor(min(W·r, W − O − B))` = `min(384,000, 806,464)`; O = 128,000, B = 65,536 |
 | retention | `retainRatio: 0.16` → newest ≈139.5k tokens verbatim | the pipeline's own retain setting |
 | output caps | native `128,000` (no artificial 64k cap) | owner ruling 2026-12-09: TB 2.1 trials keep native model output limit |
-| gateway | `http://192.0.2.11:3425` + `MAGPIE_GATEWAY_KEY` | magpie runs on the local gateway host, bound to `*:3425`; LAN callers need a caller key (measured: LAN → 401, loopback → 200) |
+| gateway | `MAGPIE_BASE_URL` (default `http://127.0.0.1:3425`) + `MAGPIE_GATEWAY_KEY` | evaluated at runtime via Cordis `!!js`; loopback callers are trusted (`200`), LAN callers require `MAGPIE_GATEWAY_KEY` (`401` without it) |
 
 Quantities are **DSH tokenMeter units**, not tokenizer-exact counts. After each compaction the
 context is summary (≤64k) + ≈149.5k tail, so a trial that generates ≥ ~600k tokens of context
@@ -41,6 +41,7 @@ keep 0.384 / 0.16 in **both** arms with an owner-approved longer timeout (24 h, 
 ```sh
 cp -R eval/e2e/dsh/profile-onto-bench     ~/.dsh/profiles/onto-bench
 cp -R eval/e2e/dsh/profile-onto-bench-acp ~/.dsh/profiles/onto-bench-acp
+export MAGPIE_BASE_URL=http://<gateway-host>:3425                  # optional; defaults to http://127.0.0.1:3425
 export MAGPIE_GATEWAY_KEY=<caller key created in the magpie app>   # never commit it
 for p in onto-bench onto-bench-acp; do dsh --profile $p --dump-config | grep -A4 'id: compaction-basic'; done
 dsh --profile onto-bench-acp --help        # must describe an ACP stdio server
@@ -100,7 +101,8 @@ or Podman `:O` overlay) before running `npm install` / `dsh plugin add` with
 ## Open items
 
 1. The gateway host must stay awake with magpie running for the whole trial (`caffeinate`), or magpie
-   moves to the desktop. `192.0.2.11` is a DHCP address — reserve it or switch to the mDNS name.
+   moves to the desktop; pass its reachable address via `MAGPIE_BASE_URL` in the local secret env file
+   rather than hardcoding an ephemeral IP in `cordis.patch.yml`.
 2. DSH **0.2.3-alpha.2** on the desktop: known differences in system-message estimation,
    `SessionSurface.systemNodes`, and the protected-initial-system guard (`experiments/dsh-surface`).
 3. `TYPESAFE_API_KEY` + `TYPESAFE_BASE_URL` on desktop: provisioned at

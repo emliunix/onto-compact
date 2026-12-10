@@ -12,7 +12,7 @@
       magpie-lan:
         displayName: Magpie · LAN
         api: anthropic-messages
-        baseURL: http://192.0.2.11:3425
+        baseURL: !!js process.env.MAGPIE_BASE_URL || "http://127.0.0.1:3425"
         apiKeyEnv: MAGPIE_GATEWAY_KEY
         timeoutMs: 600000
         streamIdleTimeoutMs: 600000

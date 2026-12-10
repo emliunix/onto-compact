@@ -53,6 +53,9 @@ describe("P-dsh-08 arm overlays", () => {
     expect(active).not.toContain("disabled:");
     expect(active).not.toContain("summarizationProvider:");
     expect(active).not.toContain("summarizationModel:");
+    expect(active).toContain('baseURL: !!js process.env.MAGPIE_BASE_URL || "http://127.0.0.1:3425"');
+    const headless = readFileSync(path.join("eval", "e2e", "dsh", "profile-onto-bench", "cordis.patch.yml"), "utf8");
+    expect(headless).toContain('baseURL: !!js process.env.MAGPIE_BASE_URL || "http://127.0.0.1:3425"');
     expect(policyBlock(raw)).toBe(CONTROL_POLICY);
   });
 

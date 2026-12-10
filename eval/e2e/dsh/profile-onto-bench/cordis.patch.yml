@@ -4,7 +4,7 @@
 # provider row below deliberately carries exactly one route — a bench profile needs no model catalog.
 #
 # Consumer (owner ruling 2026-12-04): zcode/GLM-5.3-Flash. Compaction trigger: 384,000 tokens.
-# Magpie runs on the local gateway host (dev-laptop.local = 192.0.2.11), bound to *:3425.
+# Magpie endpoint is configured at runtime via MAGPIE_BASE_URL (defaults to http://127.0.0.1:3425).
 # Loopback callers are trusted; LAN callers authenticate with a magpie caller key passed as
 # MAGPIE_GATEWAY_KEY (measured 2026-12-04: LAN /v1/models -> 401 without it, loopback -> 200).
 #
@@ -19,7 +19,7 @@
       magpie-lan:
         displayName: Magpie · LAN
         api: anthropic-messages
-        baseURL: http://192.0.2.11:3425
+        baseURL: !!js process.env.MAGPIE_BASE_URL || "http://127.0.0.1:3425"
         apiKeyEnv: MAGPIE_GATEWAY_KEY
         timeoutMs: 600000
         streamIdleTimeoutMs: 600000
