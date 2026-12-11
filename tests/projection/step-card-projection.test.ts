@@ -376,4 +376,195 @@ describe("projector", () => {
     expect(span.shadowedRouteTokenCount).toBeGreaterThan(0);
     expect(span.priorCheckpointText).toContain("Build MIPS");
   });
+
+  it("correlates non-surface tool/call and tool/ptc-dispatch events into StepCards under live shadowedSeqs", () => {
+    const bigCSource = `${"/* header */\n".repeat(45)}const float eps = 0.001f;\n`;
+    const jsonl = [
+      JSON.stringify({
+        type: "session",
+        version: 4,
+        id: "sess-live-toolcalls",
+        createdAt: 1000,
+        cwd: "/app",
+        delegationDepth: 0,
+      }),
+      JSON.stringify({
+        type: "turn/start",
+        seq: 1,
+        time: 1001,
+        data: { turn: 1 },
+      }),
+      JSON.stringify({
+        type: "user/message",
+        seq: 2,
+        time: 1002,
+        surfaceOp: "append",
+        data: {
+          message: { role: "user", content: [{ type: "text", text: "Reconstruct /app/image.c" }] },
+        },
+      }),
+      JSON.stringify({
+        type: "step/start",
+        seq: 3,
+        time: 1003,
+        data: { step: 1 },
+      }),
+      JSON.stringify({
+        type: "assistant/message",
+        seq: 4,
+        time: 1004,
+        surfaceOp: "append",
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            role: "assistant",
+            content: [
+              { type: "text", text: "Writing /app/image.c" },
+              { type: "tool-call", id: "call_write_1", name: "write", arguments: JSON.stringify({ path: "/app/image.c", content: bigCSource }) },
+            ],
+          },
+        },
+      }),
+      // Non-surface tool/call event (absent from surface shadowedSeqs)
+      JSON.stringify({
+        type: "tool/call",
+        seq: 5,
+        time: 1005,
+        data: {
+          turn: 1,
+          step: 1,
+          callId: "call_write_1",
+          name: "write",
+          arguments: JSON.stringify({ path: "/app/image.c", content: bigCSource }),
+        },
+      }),
+      // Non-surface PTC dispatch correlated via rootCallId
+      JSON.stringify({
+        type: "tool/ptc-dispatch",
+        seq: 6,
+        time: 1006,
+        data: {
+          rootCallId: "call_write_1",
+          subCallId: "call_write_1:1",
+          name: "bash",
+          arguments: { command: "gcc -O2 /app/image.c -lm" },
+          isError: false,
+          content: [{ type: "text", text: "compiled ok" }],
+        },
+      }),
+      JSON.stringify({
+        type: "tool/result",
+        seq: 7,
+        time: 1007,
+        surfaceOp: "append",
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            role: "tool",
+            toolCallId: "call_write_1",
+            content: [{ type: "text", text: "wrote /app/image.c" }],
+          },
+        },
+      }),
+      // Step 2: assistant/message with inline tool-call block and NO separate tool/call event
+      JSON.stringify({
+        type: "step/start",
+        seq: 8,
+        time: 1008,
+        data: { step: 2 },
+      }),
+      JSON.stringify({
+        type: "assistant/message",
+        seq: 9,
+        time: 1009,
+        surfaceOp: "append",
+        data: {
+          turn: 1,
+          step: 2,
+          message: {
+            role: "assistant",
+            content: [
+              { type: "tool-call", id: "call_inline_2", name: "bash", arguments: '{"command":"cmp /app/image.ppm /tmp/out.ppm"}' },
+            ],
+          },
+        },
+      }),
+      JSON.stringify({
+        type: "tool/result",
+        seq: 10,
+        time: 1010,
+        surfaceOp: "append",
+        data: {
+          turn: 1,
+          step: 2,
+          message: {
+            role: "tool",
+            toolCallId: "call_inline_2",
+            content: [{ type: "text", text: "identical" }],
+          },
+        },
+      }),
+      // Out-of-span step 3 whose tool/call must NOT leak into the span
+      JSON.stringify({
+        type: "step/start",
+        seq: 11,
+        time: 1011,
+        data: { step: 3 },
+      }),
+      JSON.stringify({
+        type: "assistant/message",
+        seq: 12,
+        time: 1012,
+        surfaceOp: "append",
+        data: {
+          turn: 1,
+          step: 3,
+          message: {
+            role: "assistant",
+            content: [
+              { type: "tool-call", id: "call_outside_3", name: "bash", arguments: '{"command":"echo outside"}' },
+            ],
+          },
+        },
+      }),
+      JSON.stringify({
+        type: "tool/call",
+        seq: 13,
+        time: 1013,
+        data: {
+          turn: 1,
+          step: 3,
+          callId: "call_outside_3",
+          name: "bash",
+          arguments: '{"command":"echo outside"}',
+        },
+      }),
+    ].join("\n");
+
+    const parsed = parseDshJsonl(jsonl);
+    // Live hook form: shadowedSeqs contains ONLY surface nodes [2, 4, 7, 9, 10] (no seq 5, 6, 13).
+    const span = projectSessionSpan(parsed, {
+      startSeq: 2,
+      endSeq: 10,
+      liveUpToSeq: 13,
+      shadowedSeqs: [2, 4, 7, 9, 10],
+    });
+
+    expect(span.shadowedSeqs).toEqual([2, 4, 7, 9, 10]);
+    expect(span.cards).toHaveLength(2);
+    // Card 1 received correlated tool/call seq 5 (with full >400-char arguments) and PTC seq 6.
+    expect(span.cards[0]!.toolCalls).toHaveLength(1);
+    expect(span.cards[0]!.toolCalls[0]!.seq).toBe(5);
+    expect(span.cards[0]!.toolCalls[0]!.rawArguments).toContain("0.001f");
+    expect(span.cards[0]!.ptcDispatches).toHaveLength(1);
+    expect(span.cards[0]!.ptcDispatches[0]!.seq).toBe(6);
+    // Card 2 fell back cleanly to the inline tool-call block on assistant/message seq 9.
+    expect(span.cards[1]!.toolCalls).toHaveLength(1);
+    expect(span.cards[1]!.toolCalls[0]!.callId).toBe("call_inline_2");
+    expect(span.cards[1]!.toolCalls[0]!.rawArguments).toContain("cmp /app/image.ppm");
+    // Out-of-span tool/call seq 13 did not leak.
+    expect(span.cards.flatMap((c) => c.toolCalls).some((tc) => tc.callId === "call_outside_3")).toBe(false);
+  });
 });

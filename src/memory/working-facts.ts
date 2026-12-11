@@ -410,7 +410,11 @@ export function mergeWorkingFacts(
     const producerOpen =
       arch.producedByEpisode !== undefined &&
       episodeStatusMap.get(arch.producedByEpisode) === "open";
-    if (arch.state === "retired" && (consumerOpen || producerOpen)) {
+    if (
+      arch.state === "retired" &&
+      arch.reason !== "steered_retire" &&
+      (consumerOpen || producerOpen)
+    ) {
       const subKey = normalizeFactSubjectKey(arch.subject);
       const alreadyActive = active.some(
         (f) => normalizeFactSubjectKey(f.subject) === subKey,
@@ -1206,6 +1210,36 @@ interface EvidenceTextBlock {
   raw: string;
   lower: string;
   numbers?: number[];
+  hexDumpRanges?: ReadonlyArray<readonly [bigint, bigint]>;
+}
+
+const OBJDUMP_ROW_RE =
+  /^\s*([0-9a-f]{3,16})\s+([0-9a-f]{8}(?:\s+[0-9a-f]{8}){0,3}(?:\s+[0-9a-f]{2,6})?)(?:\s{2,}|\s*$)/gim;
+const HEXDUMP_BYTE_ROW_RE =
+  /^\s*(?:0x)?([0-9a-f]{3,16}):?\s+((?:[0-9a-f]{2}\s+){3,15}[0-9a-f]{2})(?:\s{2,}|\s*\||\s*$)/gim;
+
+function getEvidenceHexDumpRanges(
+  evidence: EvidenceTextBlock,
+): ReadonlyArray<readonly [bigint, bigint]> {
+  if (evidence.hexDumpRanges !== undefined) return evidence.hexDumpRanges;
+  const ranges: Array<readonly [bigint, bigint]> = [];
+  for (const re of [OBJDUMP_ROW_RE, HEXDUMP_BYTE_ROW_RE]) {
+    re.lastIndex = 0;
+    for (const m of evidence.raw.matchAll(re)) {
+      const addrHex = m[1]!;
+      const payloadHex = m[2]!.replace(/\s+/g, "");
+      const byteCount = Math.floor(payloadHex.length / 2);
+      if (byteCount < 2) continue;
+      try {
+        const base = BigInt(`0x${addrHex}`);
+        ranges.push([base, base + BigInt(byteCount - 1)]);
+      } catch {
+        // Ignore unparseable addresses.
+      }
+    }
+  }
+  evidence.hexDumpRanges = ranges;
+  return ranges;
 }
 
 const EVIDENCE_NUMERIC_TOKEN_RE =
@@ -1243,17 +1277,35 @@ function literalAppearsInEvidence(lit: string, evidence: EvidenceTextBlock): boo
       if (hexRe.test(lower)) return true;
     }
     // Little-endian 32-bit (8 hex chars) and 64-bit (16 hex chars) byte-swapped matching for
-    // `objdump -s` / `hexdump` dumps (e.g. IEEE-754 `0x40800000` <-> `00008040` or `00 00 80 40`).
+    // `objdump -s` / `hexdump` dumps (e.g. IEEE-754 `0x40800000` <-> `00008040` or `00 00 80 40`,
+    // and 64-bit `0x3ff0000000000000` <-> `00000000 0000f03f`).
     const rawHex = lowLit.slice(2);
     if (rawHex.length === 8 || rawHex.length === 16) {
       const bytes: string[] = [];
       for (let i = rawHex.length - 2; i >= 0; i -= 2) {
         bytes.push(rawHex.slice(i, i + 2));
       }
-      const leCompact = bytes.join("");
-      const leSpaced = bytes.join("\\s+");
-      const leRe = new RegExp(`(?:^|[^0-9a-f])(?:${leCompact}|${leSpaced})(?:[^0-9a-f]|$)`, "i");
+      const variants = [bytes.join(""), bytes.join("\\s+")];
+      if (rawHex.length === 16) {
+        variants.push(`${bytes.slice(0, 4).join("")}\\s+${bytes.slice(4, 8).join("")}`);
+      }
+      const leRe = new RegExp(`(?:^|[^0-9a-f])(?:${variants.join("|")})(?:[^0-9a-f]|$)`, "i");
       if (leRe.test(lower)) return true;
+    }
+    // `objdump -s` / `hexdump` row sub-offset matching: a row at base `0x3170` containing 16 bytes
+    // directly evidences addresses `[0x3170, 0x317f]` (e.g. `0x3174`, `0x3178`, `0x317c`).
+    if (rawHex.length >= 3 && rawHex.length <= 16) {
+      const ranges = getEvidenceHexDumpRanges(evidence);
+      if (ranges.length > 0) {
+        try {
+          const addr = BigInt(`0x${rawHex}`);
+          for (const [start, end] of ranges) {
+            if (addr >= start && addr <= end) return true;
+          }
+        } catch {
+          // Ignore unparseable hex literals.
+        }
+      }
     }
     return false;
   }

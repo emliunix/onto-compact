@@ -13,6 +13,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  applySteeredWorkingFactRetirements,
   applyWorkingFactBeliefRevision,
   findWorkingFactCandidatePairs,
   instinctSeverityScore,
@@ -930,5 +931,118 @@ describe("Normalized provenance lint & bounded PluginReceipt drop telemetry", ()
     expect(res.dropped).toHaveLength(1);
     expect(res.dropped[0]!.id).toBe("FACT-LE-TYPO");
     expect(res.dropped[0]!.missingLiterals).toEqual(["0x38d13817"]);
+  });
+
+  it("matches objdump -s row sub-offsets and 4-byte-word-grouped 64-bit LE doubles while rejecting bad bits and out-of-range addresses", () => {
+    const rodataDump = [
+      "Contents of section .rodata:",
+      " 3040 50330a25 64202564 0a323535 0a000000  P3.%d %d.255....",
+      " 3170 17b7d138 0000803f 0000003f 3333333f  ...8...?...?333?",
+      " 3180 0000c0bf cdcc4c3e 6666663f cdcccc3e  ......L>fff?...>",
+      " 3190 00000000 0000f03f 71fd7f43 00000040  .......?q..C...@",
+      " 31a0 0000a0c0 000000bf 000080bf 0000c842  ...............B",
+    ].join("\n");
+    const rodataCard = makeCard("T01-S09", 60, 64, {
+      toolOutputs: [
+        {
+          seq: 64,
+          callId: "c-rodata-full",
+          toolName: "bash",
+          isError: false,
+          preview: rodataDump,
+          fullText: rodataDump,
+          tokenCount: 60,
+        },
+      ],
+    });
+    const cardsBySeq = new Map<number, StepCard>([[64, rodataCard]]);
+
+    const validRodata = makeFact({
+      id: "FACT-RODATA-VALID",
+      subject: ".rodata table",
+      claim:
+        "header@0x3045; 0x3174=0x3f800000, 0x317c=0x3f333333, 0x3184=0x3e4ccccd, 0x3188=0x3f666666, 0x318c=0x3ecccccd, 0x3190=0x3ff0000000000000, 0x3194, 0x3198=0x437ffd71, 0x31a4=0xbf000000, 0x31a8=0xbf800000, 0x31ac=0x42c80000",
+      sourceSeq: 64,
+    });
+    const badDoubleBits = makeFact({
+      id: "FACT-BAD-DOUBLE",
+      subject: ".rodata bad double",
+      claim: "0x3190=0x3ff0000000000001",
+      sourceSeq: 64,
+    });
+    const badSubOffset = makeFact({
+      id: "FACT-BAD-ADDR",
+      subject: ".rodata out of range",
+      claim: "const at 0x3200=0x3fb7d138",
+      sourceSeq: 64,
+    });
+
+    const res = lintWorkingFactsProvenance(
+      [validRodata, badDoubleBits, badSubOffset],
+      cardsBySeq,
+      new Set(),
+      [rodataCard],
+    );
+    expect(res.kept.map((f) => f.id)).toEqual(["FACT-RODATA-VALID"]);
+    expect(res.dropped.map((d) => d.id)).toEqual(["FACT-BAD-DOUBLE", "FACT-BAD-ADDR"]);
+    expect(res.dropped[0]!.missingLiterals).toEqual(["0x3ff0000000000001"]);
+    expect(res.dropped[1]!.missingLiterals).toEqual(["0x3200", "0x3fb7d138"]);
+  });
+
+  it("never resurrects steered_retire Working Facts in mergeWorkingFacts while still rematerializing episode_closed retirements on reopen", () => {
+    const openEp = makeEpisode({ id: "ep-1", status: "open" });
+    const falsified = makeFact({
+      id: "FACT-13",
+      subject: "ray_create direction",
+      claim: "dir=(u*aspect*2, v*2, -1), NO normalize",
+      producedByEpisode: "ep-1",
+      activeForEpisodes: ["ep-1"],
+      sourceSeq: 120,
+    });
+    const trueFact = makeFact({
+      id: "FACT-14",
+      subject: "ray_create normalizes",
+      claim: "ray_create@0x15be calls vector_normalize on dir",
+      producedByEpisode: "ep-1",
+      activeForEpisodes: ["ep-1"],
+      sourceSeq: 226,
+    });
+    const closedRetire: ArchivedWorkingFact = {
+      id: "FACT-09",
+      subject: "reopened helper",
+      claim: "helper layout verified at /app/helper.c",
+      location: "/app/helper.c",
+      epistemicStatus: "verified",
+      sourceSeq: 80,
+      producedByEpisode: "ep-1",
+      activeForEpisodes: ["ep-1"],
+      state: "retired",
+      reason: "episode_closed",
+      archivedAtTurn: 1,
+    };
+
+    const afterSteer = applySteeredWorkingFactRetirements(
+      [falsified, trueFact],
+      [closedRetire],
+      ["FACT-13"],
+      2,
+    );
+    expect(afterSteer.retiredCount).toBe(1);
+    expect(afterSteer.active.map((f) => f.id)).toEqual(["FACT-14"]);
+
+    // Next compaction while ep-1 is STILL open: FACT-13 (steered_retire) MUST stay archived,
+    // while FACT-09 (episode_closed) rematerializes cleanly.
+    const next = mergeWorkingFacts(
+      afterSteer.active,
+      afterSteer.archived,
+      [],
+      [openEp],
+      3,
+    );
+    expect(next.active.map((f) => f.id)).toEqual(["FACT-14", "FACT-09"]);
+    expect(next.archived.find((a) => a.id === "FACT-13")).toMatchObject({
+      state: "retired",
+      reason: "steered_retire",
+    });
   });
 });

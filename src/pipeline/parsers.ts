@@ -744,6 +744,16 @@ const MAX_ACTIVE_ARTIFACT_PATHS = 12;
 const MAX_ARTIFACT_PATH_CHARS = 200;
 const MAX_STEERING_TEXT_CHARS = 160;
 
+function trimAtWordBoundary(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const sliced = text.slice(0, maxChars);
+  const lastSpace = sliced.lastIndexOf(" ");
+  if (lastSpace >= Math.floor(maxChars * 0.5)) {
+    return sliced.slice(0, lastSpace).trimEnd();
+  }
+  return sliced.trimEnd();
+}
+
 /**
  * Defensively parse a `T2-Steer` JSON response into raw `CompactionKnobs` (design/19).
  * Returns `undefined` when the response does not contain a valid JSON object.
@@ -901,21 +911,17 @@ export function clampCompactionKnobs(
     if (closeIds.length > 0) out.candidateCloseIds = closeIds;
   }
 
-  // 6. nextMilestone / extraNotesFocus: collapsed & bounded <= 160 chars.
+  // 6. nextMilestone / extraNotesFocus: collapsed & word-boundary bounded <= 160 chars.
   if (typeof raw.nextMilestone === "string") {
     const clean = raw.nextMilestone.replace(/\s+/g, " ").trim();
     if (clean.length > 0) {
-      out.nextMilestone = clean.length > MAX_STEERING_TEXT_CHARS
-        ? clean.slice(0, MAX_STEERING_TEXT_CHARS)
-        : clean;
+      out.nextMilestone = trimAtWordBoundary(clean, MAX_STEERING_TEXT_CHARS);
     }
   }
   if (typeof raw.extraNotesFocus === "string") {
     const clean = raw.extraNotesFocus.replace(/\s+/g, " ").trim();
     if (clean.length > 0) {
-      out.extraNotesFocus = clean.length > MAX_STEERING_TEXT_CHARS
-        ? clean.slice(0, MAX_STEERING_TEXT_CHARS)
-        : clean;
+      out.extraNotesFocus = trimAtWordBoundary(clean, MAX_STEERING_TEXT_CHARS);
     }
   }
 

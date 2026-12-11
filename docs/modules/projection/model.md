@@ -4,7 +4,7 @@
 
 ## Session surface and step cards
 
-A DSH v4 session log projects into one `StepCard` per `(turn, step)` carrying `seqRange`, user/inbox excerpts, assistant text (reasoning stripped), and tool/PTC calls with full arguments and outputs. Surface operations accept string (`append`/`replace`) and object (`{ op: "replace", startSeq, endSeq }`) forms; a `replace` occupies the replaced span's position rather than the tail. Prior `<compacted-summary>` / `compact-checkpoint` messages update `priorCheckpointText` and `shadowedRouteTokenCount` without entering StepCard `userExcerpts`. When `shadowedSeqs` is supplied, projection scans through `max(shadowedSeqs)` so inverted numeric bounds (`start > end`) still bind the latest `plugin:onto-compact/manifest`.
+A DSH v4 session log projects into one `StepCard` per `(turn, step)` carrying `seqRange`, user/inbox excerpts, assistant text (reasoning stripped), and tool/PTC calls with full arguments and outputs. Surface operations accept string (`append`/`replace`) and object (`{ op: "replace", startSeq, endSeq }`) forms; a `replace` occupies the replaced span's position rather than the tail. Prior `<compacted-summary>` / `compact-checkpoint` messages update `priorCheckpointText` and `shadowedRouteTokenCount` without entering StepCard `userExcerpts`. When `shadowedSeqs` is supplied, projection scans through `max(shadowedSeqs)` so inverted numeric bounds (`start > end`) still bind the latest `plugin:onto-compact/manifest`, and correlates non-surface `tool/call` and `tool/ptc-dispatch` events matching in-span `assistant/message` call IDs onto their cards (falling back to inline `tool-call` content blocks when no separate `tool/call` event exists).
 
 ## Token pricing and rule-preserving bounds
 

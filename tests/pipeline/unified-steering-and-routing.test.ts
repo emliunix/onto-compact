@@ -1939,5 +1939,22 @@ ${JSON.stringify({
       walk(path.resolve(process.cwd(), "src"));
       expect(hits).toEqual([]);
     });
+
+    it("trims long nextMilestone and extraNotesFocus at word boundaries without mid-word slices", () => {
+      const longMilestone =
+        "Finish decoding sphere_intersect oc=origin-center and verify reconstructed.ppm against /app/image.ppm with cmp against reference checksum and pixel tolerance check";
+      const longFocus =
+        "Capture subtle viewport y-axis sign flip and shadow-acne epsilon interaction notes without duplicating the verified rodata float table entries, build commands, or checksum targets";
+      const clamped = clampCompactionKnobs(
+        { nextMilestone: longMilestone, extraNotesFocus: longFocus },
+        { shadowedSeqs: [1] },
+      );
+      expect(clamped.nextMilestone).toBeDefined();
+      expect(clamped.nextMilestone!.length).toBeLessThanOrEqual(160);
+      expect(longMilestone.startsWith(`${clamped.nextMilestone!} `)).toBe(true);
+      expect(clamped.extraNotesFocus).toBeDefined();
+      expect(clamped.extraNotesFocus!.length).toBeLessThanOrEqual(160);
+      expect(longFocus.startsWith(`${clamped.extraNotesFocus!} `)).toBe(true);
+    });
   });
 });

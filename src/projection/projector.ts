@@ -490,6 +490,7 @@ export function projectSessionSpan(
     userExcerpts: UserExcerpt[];
     assistantTextParts: string[];
     toolCalls: StepToolCall[];
+    inlineToolCalls: StepToolCall[];
     ptcDispatches: StepPtcDispatch[];
     toolOutputs: StepToolOutput[];
     hasError: boolean;
@@ -529,6 +530,7 @@ export function projectSessionSpan(
         userExcerpts: [],
         assistantTextParts: [],
         toolCalls: [],
+        inlineToolCalls: [],
         ptcDispatches: [],
         toolOutputs: [],
         hasError: false,
@@ -605,7 +607,20 @@ export function projectSessionSpan(
     if (shadowedSet !== undefined) {
       if (event.seq > maxScanSeq) break;
       if (shadowedSet.has(event.seq)) {
-        // In-span: fall through to the card projection below.
+        // In-span surface node: fall through to the card projection below.
+      } else if (
+        event.seq <= liveUpToSeq &&
+        event.type === "tool/call" &&
+        callIdToCardKey.has(String(event.data?.["callId"] ?? ""))
+      ) {
+        // Non-surface `tool/call` correlated to an in-span `assistant/message` card.
+      } else if (
+        event.seq <= liveUpToSeq &&
+        event.type === "tool/ptc-dispatch" &&
+        (callIdToCardKey.has(String(event.data?.["rootCallId"] ?? "")) ||
+          callIdToCardKey.has(String(event.data?.["parentCallId"] ?? "")))
+      ) {
+        // Non-surface `tool/ptc-dispatch` correlated to an in-span `assistant/message` card.
       } else {
         if (event.seq <= liveUpToSeq) {
           trackPriorCheckpoint(event);
@@ -687,7 +702,8 @@ export function projectSessionSpan(
         if (textOnly.length > 0) {
           card.assistantTextParts.push(textOnly);
         }
-        // Register tool-call IDs so PTC dispatches and tool results can correlate.
+        // Register tool-call IDs so PTC dispatches and tool results can correlate, and capture
+        // inline `tool-call` blocks as a fallback when no separate `tool/call` event exists.
         for (const block of msg.content) {
           if (block.type === "tool-call") {
             const callId =
@@ -696,11 +712,27 @@ export function projectSessionSpan(
                 : typeof block.id === "string"
                   ? block.id
                   : "";
+            const name = typeof block.name === "string" ? block.name : "";
             if (callId) {
               callIdToCardKey.set(callId, `${turn}:${step}`);
-              if (typeof block.name === "string") {
-                callIdToToolName.set(callId, block.name);
+              if (name) {
+                callIdToToolName.set(callId, name);
               }
+            }
+            if (name) {
+              const rawArgs =
+                typeof block.arguments === "string"
+                  ? block.arguments
+                  : block.arguments !== undefined
+                    ? formatRawPtcArguments(block.arguments, 16_000)
+                    : "";
+              card.inlineToolCalls.push({
+                seq: event.seq,
+                callId,
+                name,
+                argsPreview: stringifyCompact(rawArgs, 240),
+                rawArguments: rawArgs,
+              });
             }
           }
         }
@@ -715,18 +747,21 @@ export function projectSessionSpan(
         typeof event.data?.["step"] === "number"
           ? (event.data["step"] as number)
           : Math.max(1, currentStep);
-      const card = ensureCard(turn, step, event.time);
-      card.seqs.push(event.seq);
-
       const callId = String(event.data?.["callId"] ?? "");
       const name = String(event.data?.["name"] ?? "unknown");
+      const correlatedCardKey = callId ? callIdToCardKey.get(callId) : undefined;
+      const card =
+        (correlatedCardKey ? cardsByKey.get(correlatedCardKey) : undefined) ??
+        ensureCard(turn, step, event.time);
+      card.seqs.push(event.seq);
+
       const rawArguments =
         typeof event.data?.["arguments"] === "string"
           ? (event.data["arguments"] as string)
-          : stringifyCompact(event.data?.["arguments"], 400);
+          : formatRawPtcArguments(event.data?.["arguments"], 16_000);
 
       if (callId) {
-        callIdToCardKey.set(callId, `${turn}:${step}`);
+        callIdToCardKey.set(callId, correlatedCardKey ?? `${card.turn}:${card.step}`);
         callIdToToolName.set(callId, name);
       }
 
@@ -846,6 +881,16 @@ export function projectSessionSpan(
       end: sortedSeqs[sortedSeqs.length - 1] ?? startSeq,
     };
     const assistantText = c.assistantTextParts.join("\n").trim();
+    let mergedToolCalls = c.toolCalls;
+    if (c.inlineToolCalls.length > 0) {
+      const seenCallIds = new Set(c.toolCalls.map((tc) => tc.callId).filter((id) => id.length > 0));
+      const fallbackCalls = c.inlineToolCalls.filter((tc) =>
+        tc.callId.length > 0 ? !seenCallIds.has(tc.callId) : c.toolCalls.length === 0,
+      );
+      if (fallbackCalls.length > 0) {
+        mergedToolCalls = [...c.toolCalls, ...fallbackCalls];
+      }
+    }
 
     const card: StepCard = {
       cardId: c.cardId,
@@ -856,7 +901,7 @@ export function projectSessionSpan(
       seqs: sortedSeqs,
       userExcerpts: c.userExcerpts,
       assistantText,
-      toolCalls: c.toolCalls,
+      toolCalls: mergedToolCalls,
       ptcDispatches: c.ptcDispatches,
       toolOutputs: c.toolOutputs,
       hasError: c.hasError,
