@@ -1,0 +1,16 @@
+# categories — contract
+
+> Stable exports and caller guarantees for `src/categories/`.
+
+`categories` owns the content-category budget table as data, per-lane feature flags, additive JEV category-predicate registration, deterministic candidate signal extraction, the five out-of-band category ontologies (`intent`, `dead-end`, `open-loops`, `env-facts`, `lexicon`), and evidence-or-nothing category authoring. It imports only `src/types.ts` and `src/projection/tokens.ts`.
+
+## Public surface
+
+| Module | Exports | Callers rely on |
+|---|---|---|
+| `src/categories/budget.ts` | `CONTENT_CAP_TOKENS`, `CATEGORY_BUDGET_TABLE`, `CATEGORY_SECTIONS`, `resolveCategoryBudget`, `categoryCeiling`, `categoryYieldOrder`, `categorySectionSpec`, `isCategorySectionEnabled`, `enabledCategorySections` | Ten budget rows sum to `CONTENT_CAP_TOKENS` (`6,000`), carry evidence grades and yield ranks, rescale proportionally for other caps, reject unknown/negative overrides with `RangeError`, and keep all five experimental lanes off by default. |
+| `src/categories/ontology.ts` | `COUNTERPARTY_CLASSES`, `isUnresolvedLoop`, `isEmptyCategoryOntology`, `cleanLine`, `cleanSeq`, `nextId`, `applyIntentRestatement`, `boundIntentLineage`, `mergeScars`, `measureScarCarryingCost`, `mergeOpenLoops`, `detectLoopResolutions`, `sortOpenLoopsForRender`, `mergeEnvFacts`, `mergeLexicon`, `auditHandleRiding`, `renderIntentLines`, `renderScarLines`, `renderOpenLoopLines`, `renderEnvFactLines`, `renderLexiconLines` | Extraction-only lifecycle merges across compactions: mandatory load-bearing fields drop when absent, scars admit on one occurrence with tuple vs promoted cost accounting, resolved loops leave budget, env facts render only with conflicts, and handle-riding lexicon entries take zero budget. |
+| `src/categories/signals.ts` | `cardBlob`, `ownerText`, `cardHasOwnerText`, `extractIntentRestatementCandidates`, `extractToolErrorCandidates`, `extractOwnerCorrectionCandidates`, `extractAwaitingCandidates`, `buildResolutionEvidence`, `extractVersionReadings`, `extractServiceReadings`, `extractLexiconIntroductions`, `detectVocabularyDivergence` | Deterministic candidate extraction over `StepCard`s with zero network or model calls. |
+| `src/categories/predicates.ts` | `RESERVED_QUESTION_ID_PREFIXES`, `registerCategoryPredicate`, `unregisterCategoryPredicate`, `listCategoryPredicates`, `enabledCategoryPredicates`, `categoryPredicateIdsFor`, `buildCategoryPredicateQuestion`, `readCategoryPredicateAnswer` | Additive registration with zero wire effect while lane flags are off; throws on duplicate id or reserved resident prefix collision. |
+| `src/categories/detection.ts` | `CATEGORY_PREDICATE_DEFINITIONS`, `registerCategoryPredicates` | Idempotently registers the five experimental category predicates backed by deterministic heuristics. |
+| `src/categories/authoring.ts` | `buildCategoryEvidencePool`, `buildCategoryEvidenceContext`, `buildCategoryAuthoringPrompt`, `parseCategoryAuthoringResponse`, `assembleCategoryOntology`, `buildCategoryLaneContent`, `DEAD_END_FORMS` | Verification-only authoring prompt (no audit vocabulary), evidence-or-nothing parsing against cited cards with rejected records logged to `dropped`, and three flag-selectable dead-end forms over the same harvested scar tuples. |

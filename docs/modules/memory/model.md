@@ -1,0 +1,18 @@
+# memory — model
+
+> Concepts and state invariants owned by `src/memory/`.
+
+## Three-track state ontology
+
+- **Track 1 — Episodes (`EpisodeRecord`):** `id`, `title`, `status ∈ {open, closed}`, summary, keyword-addressable `anchors`, lossless `seqRanges`, and `lastUpdatedTurn`. Closed episodes decay to dense pointers (up to four lines when `isSmallClosedEpisode`, one line otherwise). Deep paths sort ahead of strict parent paths across parse, merge, decay, and trim slices.
+- **Track 2 — Instincts (`InstinctRecord`):** `trigger → reflex → why`, `scope ∈ {session, repo/env, user}`, `anchorSeq` (or `provisional`), `lastConfirmedTurn`, `appliesWhile` (≤ 140 chars), `recheckWhen` (≤ 120 chars), `exactRefs` (≤ 3), `narrowedCount`, and `evidenceSeqs` (≤ 4). Superseded rules retire into bounded `supersededInstincts` audit entries (`≤ 12`) in the out-of-band manifest.
+- **Track 3 — Working Facts (`WorkingFactRecord`, opt-in `policy.workingFacts`):** declarative facts and experience pointers carrying `subject`, `kind ∈ {value, pointer}`, `claim`, optional `location`, `epistemicStatus`, optional `verifyHandle`, `sourceSeq`, optional `lastConfirmedSeq` / `supersedesId`, and episode edges (`producedByEpisode`, `activeForEpisodes[]`). Nodes survive producer closure while any consumer is open, retire to `archivedWorkingFacts` (`≤ 40`, carrying optional `reason`) when all consumers close, on explicit `supersedesId`, on calibrated JEV belief revision (`supersedes` / `contradicts` / `redundant_duplicate`), or on steered `retireFactIds` (`steered_retire`), and re-materialize as pointers if a consumer reopens. Provenance lint checks hard literals against the cited card, compacted span, and `extraEvidenceTexts` (e.g., `priorCheckpointText`) under lossless normalization (objdump hex, `:line` path stripping, scientific canonicalization, half-ULP decimal rounding) and records structured `WorkingFactLintDrop` entries.
+- **Pinned constraints (`PinnedConstraint`) and Extra Notes (`ExtraNoteRecord`):** safety/privacy pins stay `global` while task-local/expired pins scope to `episode` and move out-of-band on closure/expiry. Extra Notes are opt-in residual technical facts carried out-of-band alongside Markdown bullets.
+
+## Unified salience ranking and trim ladder
+
+Growing tracks rank by structural liveness (`global`/`open` > `closed`/expired), open-episode centrality, sole-carrier uniqueness, re-derivation/impact tier, and monotonic `seq` recency (`lastConfirmedSeq ?? sourceSeq ?? anchorSeq`, breaking ties within single-turn autonomous runs where `turn === 1`). Under `maxCheckpointTokens` or `maxWorkingFactsTokens` (steered within clamped `WORKING_FACTS_BUDGET_PROFILE_RATIOS`: `0.22..0.40`, capped at `2,400`) pressure, `resolveTrimHierarchy` trims in yield order: closed-episode narrative (`10`) → enabled provisional category lanes (`20..24`) → cost-aware Working Fact `value → pointer` demotion (`25`, gated by `isCheapPointerDemotable` so high-tier or binary-backed facts never demote to pointers) → Extra Notes (`26`) → instinct boilerplate (`30`) → Landlord+MMR low-utility Working Facts (`35`, protecting `keepValueFactIds` via utility boost) → handles/open narrative (`40..70`) → pins (`80`) and instinct cores (`90`).
+
+## Out-of-band slim manifest seam
+
+`serializeCheckpoint` emits reader-facing Markdown only and returns `manifestArtifact` (`{ schemaVersion: 2, manifest }`) without duplicating header `title`/`seqRanges`. `parseCheckpoint` prefers an out-of-band manifest (`journal`), falls back to embedded v2/v1 blocks (`embedded`), or wraps manifest-less text as a single legacy episode (`legacy-fallback`), reporting `manifestCorrupt` when an out-of-band payload is unusable.

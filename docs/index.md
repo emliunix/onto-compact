@@ -8,6 +8,8 @@ One hop from question to owning file.
 |---|---|
 | How do I verify anything? | `AGENTS.md` § Verify |
 | What is the system? | `docs/architecture.md` |
+| What are the engineering principles? | `docs/principles.md` |
+| How should each paradigm (Analytical, IR, JEV, LLM, Stats) be used? | `docs/tech-inventory.md` |
 | What does package X export? | `docs/modules/<pkg>/contract.md` |
 | What properties does X claim? | `docs/modules/<pkg>/properties.md` + `verification.md` |
 | How is compaction quality verified? | `docs/eval-tiers.md` |

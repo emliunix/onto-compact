@@ -1,0 +1,1775 @@
+import type { JudgeBackend, JudgeBackendRequest, JudgeBackendResponse } from "deepclause-sdk";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+
+import {
+  buildHotPrefixRequest,
+  classifyLlmPurpose,
+  DEFAULT_POLICY,
+  HotPrefixIntegrityError,
+  isSmallClosedEpisode,
+  OntoCompactOrchestrator,
+  resolveCategoryModelRoute,
+  selectCompactionPlan,
+} from "../../src/pipeline/orchestrator.js";
+import { clampCompactionKnobs, countBlockedPinMutations, parseSteeringKnobsResponse } from "../../src/pipeline/parsers.js";
+import { parseCheckpoint, ShrinkInvariantError } from "../../src/memory/index.js";
+import { validateDiagnosticReceipt } from "../../src/pipeline/diagnostics.js";
+import { AUTHORING_MAX_OUTPUT_TOKENS } from "../../src/types.js";
+import type {
+  CheckpointManifest,
+  LlmClient,
+  LlmGenerateRequest,
+  LlmGenerateResponse,
+  ProjectedSpan,
+  StepCard,
+} from "../../src/types.js";
+
+function buildFixtureSpan(overrides: Partial<ProjectedSpan> = {}): ProjectedSpan {
+  const cards: StepCard[] = [
+    {
+      cardId: "T01-S01",
+      turn: 1,
+      step: 1,
+      time: 1_700_000_000_000,
+      seqRange: { start: 10, end: 14 },
+      seqs: [10, 11, 12, 13, 14],
+      userExcerpts: [
+        {
+          seq: 10,
+          sourceKind: "user",
+          preview: "Never push without explicit approval; use worktree /tmp/systemf-task-17.",
+          fullText: "Never push without explicit approval; use worktree /tmp/systemf-task-17.",
+        },
+      ],
+      assistantText: "Confirmed. Working on commit 88408a5 in /tmp/systemf-task-17.",
+      toolCalls: [{ seq: 12, callId: "c1", name: "bash", argsPreview: "git status", rawArguments: "{}" }],
+      ptcDispatches: [],
+      toolOutputs: [{ seq: 14, callId: "c1", toolName: "bash", isError: false, preview: "clean", fullText: "clean", tokenCount: 20 }],
+      hasError: false,
+      rawTokenCount: 2500,
+      cardTokenEstimate: 90,
+    },
+    {
+      cardId: "T02-S01",
+      turn: 2,
+      step: 1,
+      time: 1_700_000_060_000,
+      seqRange: { start: 20, end: 24 },
+      seqs: [20, 21, 22, 23, 24],
+      userExcerpts: [
+        {
+          seq: 20,
+          sourceKind: "user",
+          preview: "Reopen ep-legacy and fix the API v1 bug (old sleep workaround is now obsolete).",
+          fullText: "Reopen ep-legacy and fix the API v1 bug (old sleep workaround is now obsolete).",
+        },
+      ],
+      assistantText: "Fixed API v1 rate limit directly; sleep workaround superseded.",
+      toolCalls: [],
+      ptcDispatches: [],
+      toolOutputs: [],
+      hasError: false,
+      rawTokenCount: 2500,
+      cardTokenEstimate: 85,
+    },
+  ];
+
+  return {
+    sessionId: "sess-wire-parity",
+    delegationDepth: 0,
+    span: { start: 10, end: 24 },
+    cards,
+    turnOutline: [
+      {
+        turn: 1,
+        startTime: 1_700_000_000_000,
+        endTime: 1_700_000_010_000,
+        seqRange: { start: 10, end: 14 },
+        stepCount: 1,
+        userExcerpt: "Never push without explicit approval",
+        toolNames: ["bash"],
+        ptcToolNames: [],
+        errorCount: 0,
+        assistantClosing: "Confirmed.",
+      },
+      {
+        turn: 2,
+        startTime: 1_700_000_060_000,
+        endTime: 1_700_000_070_000,
+        seqRange: { start: 20, end: 24 },
+        stepCount: 1,
+        userExcerpt: "Reopen ep-legacy",
+        toolNames: [],
+        ptcToolNames: [],
+        errorCount: 0,
+        assistantClosing: "Fixed API v1.",
+      },
+    ],
+    shadowedRouteTokenCount: 25_000,
+    shadowedSeqs: [10, 11, 14, 20, 21],
+    latestRequestHeader: {
+      config: {
+        provider: "magpie-anthropic",
+        model: "zcode/GLM-5.4",
+        reasoningEffort: "high",
+        temperature: 0.2,
+      },
+      tools: [{ name: "run_code", description: "PTC runner" }],
+      toolHistory: { mode: "ptc" },
+    },
+    liveSurfacePrefix: [
+      {
+        seq: 8,
+        type: "system/message",
+        message: { role: "system", content: [{ type: "text", text: "LIVE_SYSTEM_PROMPT" }] },
+        tokenCount: 100,
+      },
+      {
+        seq: 10,
+        type: "user/message",
+        message: { role: "user", content: [{ type: "text", text: "Turn 1 user" }] },
+        tokenCount: 50,
+      },
+      {
+        seq: 11,
+        type: "assistant/message",
+        message: { role: "assistant", content: [{ type: "text", text: "Turn 1 assistant" }] },
+        tokenCount: 50,
+      },
+      // Retained tail node BEYOND shadowedSeqs (must stay in full live prefix!)
+      {
+        seq: 99,
+        type: "user/message",
+        message: { role: "user", content: [{ type: "text", text: "RETAINED_TAIL_TURN" }] },
+        tokenCount: 50,
+      },
+    ],
+    lastActivityTime: 1_700_000_060_000,
+    ...overrides,
+  };
+}
+
+function makeMockJudge(verdictMap?: Record<string, "still_valid" | "narrowed" | "superseded">): JudgeBackend {
+  return {
+    id: "mock-jev",
+    capabilities: {
+      calibrated: true,
+      probability: true,
+      confidence: true,
+      independentQuestions: true,
+      batch: true,
+      structuredCriteria: true,
+      maxQuestions: 128,
+      maxOptions: 255,
+      maxLevels: 10,
+      stateTokenBudget: 32_000,
+    },
+    async complete(req: JudgeBackendRequest): Promise<JudgeBackendResponse> {
+      const answers = req.questions.map((q) => {
+        if (q.id.startsWith("sup__")) {
+          const instId = q.id.slice("sup__".length);
+          const verdict = verdictMap?.[instId] ?? "still_valid";
+          return { id: q.id, kind: "choose" as const, value: verdict, confidence: 0.92, basis: "calibrated" as const };
+        }
+        if (q.kind === "rate") {
+          return { id: q.id, kind: "rate" as const, value: "high", distribution: [0, 0, 0.1, 0.8, 0.1], basis: "calibrated" as const };
+        }
+        if (q.kind === "choose") {
+          return { id: q.id, kind: "choose" as const, value: q.options?.[0]?.id ?? "ep-17", confidence: 0.85, basis: "calibrated" as const };
+        }
+        if (q.id.startsWith("user_conflict__")) {
+          return { id: q.id, kind: "verify" as const, value: "no", probability: 0.08, basis: "calibrated" as const };
+        }
+        return { id: q.id, kind: "verify" as const, value: "yes", probability: 0.9, basis: "calibrated" as const };
+      });
+      return { answers };
+    },
+  };
+}
+
+function makeStubLlms() {
+  const primaryCalls: LlmGenerateRequest[] = [];
+  const coldCalls: LlmGenerateRequest[] = [];
+
+  const primaryLlm: LlmClient = {
+    async generate(req): Promise<LlmGenerateResponse> {
+      primaryCalls.push(req);
+      if (req.purpose === "steering-t2") {
+        return {
+          text: JSON.stringify({
+            budgetProfile: "balanced",
+            nextMilestone: "Wait for owner approval on #17",
+            prioritySeqs: [10],
+          }),
+          usage: { inputTokens: 10_000, outputTokens: 180, cacheReadTokens: 9_500 },
+        };
+      }
+      return {
+        text: JSON.stringify({
+          emergentInstincts: [],
+          crossEpisodeDependencies: [],
+          activeNextSteps: [],
+        }),
+        usage: { inputTokens: 11_000, outputTokens: 120, cacheReadTokens: 10_100 },
+      };
+    },
+  };
+
+  const coldLlm: LlmClient = {
+    async generate(req): Promise<LlmGenerateResponse> {
+      coldCalls.push(req);
+      if (req.purpose === "pass0-cold") {
+        return {
+          text: JSON.stringify({
+            episodes: [
+              { id: "ep-17", title: "Task #17", inclusionCriteria: "Worktree #17", status: "open" },
+              { id: "ep-legacy", title: "Legacy API Fix", inclusionCriteria: "API v1 fix", status: "reopened" },
+            ],
+            priorEpisodeUpdates: [{ id: "ep-legacy", status: "reopened" }],
+            instinctGuidance: "Preserve approval gates.",
+          }),
+        };
+      }
+      if (req.purpose === "pass2-episode") {
+        return {
+          text: JSON.stringify({
+            status: "open",
+            summary: "Completed patch on commit 88408a5.",
+            anchors: ["88408a5", "/tmp/systemf-task-17"],
+          }),
+        };
+      }
+      // pass2-instinct (including refinement requests)
+      const firstBlock = req.messages[0]?.content[0];
+      const prompt = firstBlock && firstBlock.type === "text" && typeof firstBlock.text === "string" ? firstBlock.text : "";
+      if (prompt.includes("refinements")) {
+        return {
+          text: JSON.stringify({
+            refinements: [
+              {
+                instinctId: "I-NARROW",
+                refinedTrigger: "Only when modifying systemf/bub worktree",
+                refinedReflex: "Use .git/modules/bub worktree add instead of submodule update",
+                refinedWhy: "Local tape_exp commits are not on origin",
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        text: JSON.stringify({
+          instincts: [
+            {
+              id: "INST-01",
+              scope: "user",
+              trigger: "Before pushing commits",
+              reflex: "Wait for explicit owner approval",
+              why: "Owner hard gate",
+              anchorSeq: 10,
+            },
+          ],
+        }),
+      };
+    },
+  };
+
+  return { primaryLlm, coldLlm, primaryCalls, coldCalls };
+}
+
+describe("orchestrator", () => {
+  it("selects cache-lifecycle triggers accurately across hot-burst, pre-ttl-idle, and cold-wake", () => {
+    const t0 = 1_700_000_000_000;
+
+    // Hot burst below pressureTokens -> no compaction
+    const hotLow = selectCompactionPlan({ currentTokens: 90_000, lastActivityTime: t0, now: t0 + 10 * 60_000 });
+    expect(hotLow.trigger).toBe("hot-burst");
+    expect(hotLow.shouldCompact).toBe(false);
+
+    // Hot burst above pressureTokens -> warm cacheState, activeRetainTokens, current-turn owner
+    const hotHigh = selectCompactionPlan({ currentTokens: 170_000, lastActivityTime: t0, now: t0 + 10 * 60_000 });
+    expect(hotHigh.trigger).toBe("hot-burst");
+    expect(hotHigh.shouldCompact).toBe(true);
+    expect(hotHigh.cacheState).toBe("warm");
+    expect(hotHigh.retainTokens).toBe(DEFAULT_POLICY.activeRetainTokens);
+    expect(hotHigh.transactionOwner).toBe("current-turn");
+
+    // Pre-TTL idle on root session -> warm cacheState, idleRetainTokens, owner null
+    const idleRoot = selectCompactionPlan({
+      currentTokens: 80_000,
+      lastActivityTime: t0,
+      now: t0 + DEFAULT_POLICY.cacheTtlMs - 5 * 60_000,
+      delegationDepth: 0,
+    });
+    expect(idleRoot.trigger).toBe("pre-ttl-idle");
+    expect(idleRoot.shouldCompact).toBe(true);
+    expect(idleRoot.cacheState).toBe("warm");
+    expect(idleRoot.retainTokens).toBe(DEFAULT_POLICY.idleRetainTokens);
+    expect(idleRoot.transactionOwner).toBeNull();
+
+    // Pre-TTL idle on delegated subagent session -> skipped
+    const idleSub = selectCompactionPlan({
+      currentTokens: 80_000,
+      lastActivityTime: t0,
+      now: t0 + DEFAULT_POLICY.cacheTtlMs - 5 * 60_000,
+      delegationDepth: 1,
+    });
+    expect(idleSub.trigger).toBe("pre-ttl-idle");
+    expect(idleSub.shouldCompact).toBe(false);
+
+    // Cold wake -> cold cacheState
+    const cold = selectCompactionPlan({
+      currentTokens: 80_000,
+      lastActivityTime: t0,
+      now: t0 + DEFAULT_POLICY.cacheTtlMs + 60_000,
+    });
+    expect(cold.trigger).toBe("cold-wake");
+    expect(cold.shouldCompact).toBe(true);
+    expect(cold.cacheState).toBe("cold");
+  });
+
+  it("enforces warm-prefix wire parity on T2-Steer, runs unified downstream Pass-2, and forbids pre-compaction pruning", async () => {
+    const span = buildFixtureSpan();
+    const { primaryLlm, coldLlm, primaryCalls, coldCalls } = makeStubLlms();
+
+    const orchestrator = new OntoCompactOrchestrator({
+      judgeBackend: makeMockJudge(),
+      primaryLlm,
+      coldLlm,
+      // Well within cache TTL
+      now: () => span.lastActivityTime + 60_000,
+    });
+
+    const result = await orchestrator.compact(span, { cacheState: "warm" });
+    expect(result.cacheState).toBe("warm");
+    expect(result.steering.status).toBe("applied");
+    expect(result.pass3Executed).toBe(false);
+    expect(result.pass3SkippedReason).toBe("unified_steered");
+    expect(primaryCalls).toHaveLength(1); // Exactly 1 bounded T2-Steer call
+    expect(primaryCalls.map((c) => c.purpose)).toEqual(["steering-t2"]);
+    expect(coldCalls.length).toBeGreaterThanOrEqual(2);
+
+    const steerReq = primaryCalls[0]!;
+    expect(steerReq.provider).toBe("magpie-anthropic");
+    expect(steerReq.model).toBe("zcode/GLM-5.4");
+    expect(steerReq.reasoningEffort).toBe("low");
+    expect(steerReq.temperature).toBe(0.2);
+    expect(steerReq.maxTokens).toBe(4_096);
+    expect(steerReq.tools).toEqual([{ name: "run_code", description: "PTC runner" }]);
+    expect(steerReq.system).toBe("LIVE_SYSTEM_PROMPT");
+    expect(steerReq.sessionId).toBe("sess-wire-parity");
+    // Full live surface prefix (including retained tail node seq 99) + trailing steering prompt
+    expect(steerReq.messages).toHaveLength(4);
+    expect(steerReq.messages[2]!.content[0]).toEqual({ type: "text", text: "RETAINED_TAIL_TURN" });
+
+    // JEV-pinned constraints remain intact
+    expect(result.checkpoint.manifest.pinnedConstraints.length).toBeGreaterThan(0);
+
+    // Output observability: T2-Steer is metered at maxTokens=4096 and Pass-2 at 64k
+    const telemetry = result.diagnosticReceipt.funnel.llmOutputTelemetry ?? [];
+    expect(telemetry.some((t) => t.purpose === "steering-t2" && t.maxTokens === 4_096)).toBe(true);
+    expect(telemetry.every((t) => !t.truncationRisk)).toBe(true);
+    expect(result.diagnosticReceipt.funnel.truncationRiskCount).toBe(0);
+
+    // Pre-compaction pruning MUST throw HotPrefixIntegrityError
+    const prunedSpan = buildFixtureSpan({
+      liveSurfacePrefix: [
+        ...span.liveSurfacePrefix,
+        {
+          seq: 14,
+          type: "tool/result",
+          message: { role: "tool", content: [{ type: "text", text: "[pruned]" }] },
+          tokenCount: 10,
+          pruned: true,
+        },
+      ],
+    });
+    expect(() =>
+      buildHotPrefixRequest(prunedSpan, DEFAULT_POLICY, "steer", "steering-t2", 1_500),
+    ).toThrow(HotPrefixIntegrityError);
+  });
+
+  it("never calls primaryLlm in cold cacheState or when steering is off, and runs identical unified downstream Pass-2", async () => {
+    const span = buildFixtureSpan();
+
+    // 1. steering: "off" skips T2-Steer even when cacheState === "warm"
+    const disabledStubs = makeStubLlms();
+    const disabledOrch = new OntoCompactOrchestrator({
+      policy: { steering: "off" },
+      judgeBackend: makeMockJudge(),
+      primaryLlm: disabledStubs.primaryLlm,
+      coldLlm: disabledStubs.coldLlm,
+      now: () => span.lastActivityTime + 60_000,
+    });
+    const disabledRes = await disabledOrch.compact(span, { cacheState: "warm" });
+    expect(disabledRes.steering.status).toBe("disabled");
+    expect(disabledStubs.primaryCalls).toHaveLength(0);
+    expect(disabledStubs.coldCalls.length).toBeGreaterThanOrEqual(2);
+
+    // 2. Cold cacheState must NEVER invoke primaryLlm
+    const coldStubs = makeStubLlms();
+    const coldOrch = new OntoCompactOrchestrator({
+      judgeBackend: makeMockJudge(),
+      primaryLlm: coldStubs.primaryLlm,
+      coldLlm: coldStubs.coldLlm,
+      now: () => span.lastActivityTime + DEFAULT_POLICY.cacheTtlMs + 5000,
+    });
+    const coldRes = await coldOrch.compact(span, { cacheState: "cold" });
+    expect(coldRes.steering.status).toBe("skipped_cold");
+    expect(coldRes.pass3Executed).toBe(false);
+    expect(coldRes.pass3SkippedReason).toBe("cold_mode");
+    expect(coldStubs.primaryCalls).toHaveLength(0);
+    expect(coldRes.primaryLlmRequests).toHaveLength(0);
+    expect(coldStubs.coldCalls.length).toBeGreaterThanOrEqual(2);
+    expect(coldStubs.coldCalls.every((req) => req.maxTokens === AUTHORING_MAX_OUTPUT_TOKENS)).toBe(true);
+  });
+
+  it("keeps the measured zcode pair as DEFAULT_POLICY defaults with the gemini pair only an explicit override", () => {
+    expect(DEFAULT_POLICY.model).toBe("zcode/GLM-5.4");
+    expect(DEFAULT_POLICY.coldSummarizer.model).toBe("zcode/GLM-5.3-Flash");
+    expect(DEFAULT_POLICY.steering).toBe("auto");
+    expect(DEFAULT_POLICY.maxPass3OutputTokens).toBe(800);
+    const geminiPolicy = {
+      ...DEFAULT_POLICY,
+      model: "auto/gemini-4-neon",
+      coldSummarizer: { provider: "magpie", model: "auto/gemini-4-hydrogen" },
+    };
+    expect(geminiPolicy.model).toBe("auto/gemini-4-neon");
+    expect(geminiPolicy.coldSummarizer.model).toBe("auto/gemini-4-hydrogen");
+
+    // Owner ruling on the replay driver: zcode is the silent default, gemini only an
+    // explicit flag override, and the hot floor is the full 64k authoring cap.
+    const replaySrc = readFileSync(new URL("../../src/pipeline/replay.ts", import.meta.url), "utf8");
+    expect(replaySrc).toContain('getArg("--cold-model") ?? "zcode/GLM-5.3-Flash"');
+    expect(replaySrc).toContain('getArg("--primary-model") ?? "zcode/GLM-5.4"');
+    expect(replaySrc).not.toContain('getArg("--cold-model") ?? "auto/gemini-4-hydrogen"');
+    expect(replaySrc).not.toContain('getArg("--primary-model") ?? "auto/gemini-4-neon"');
+    expect(replaySrc).toContain('getArg("--hot-max-tokens-floor") ?? String(AUTHORING_MAX_OUTPUT_TOKENS)');
+  });
+
+  it("preserves immutable JEV-pinned hard constraints and counts attempted pin mutations via countBlockedPinMutations", async () => {
+    const span = buildFixtureSpan();
+    const { coldLlm } = makeStubLlms();
+    const orch = new OntoCompactOrchestrator({
+      judgeBackend: makeMockJudge(),
+      primaryLlm: { async generate() { return { text: JSON.stringify({ budgetProfile: "balanced" }) }; } },
+      coldLlm,
+      now: () => span.lastActivityTime + 30_000,
+    });
+    const res = await orch.compact(span, { cacheState: "warm" });
+    const pin1 = res.checkpoint.manifest.pinnedConstraints.find((p) => p.id === "PIN-01");
+    expect(pin1?.text).toContain("Never push without explicit approval");
+
+    const blocked = countBlockedPinMutations(
+      {
+        dropPinnedConstraintIds: ["PIN-01"],
+        pinnedConstraints: [{ id: "PIN-01", text: "Softened tampered rule" }],
+      },
+      res.checkpoint.manifest.pinnedConstraints,
+    );
+    expect(blocked).toBeGreaterThanOrEqual(2);
+  });
+
+  it("executes multi-compaction round-trip with supersession, narrowing, and closed->reopened episode merge", async () => {
+    const priorCheckpoint = `<compacted-summary>
+## Active Instincts & Constraints
+- **I-OBS** [session; seq 2]: old workaround
+- **I-NARROW** [repo/env; seq 3]: broad submodule rule
+
+## Episodes & Active State
+### ep-legacy — Legacy API Fix (closed; seq 1..5)
+Initial API workaround done.
+[Closed stub — drill-down seqs: 1..5]
+
+\`\`\`json onto-compact-manifest
+${JSON.stringify({
+  schemaVersion: 1,
+  episodes: [
+    {
+      id: "ep-legacy",
+      title: "Legacy API Fix",
+      status: "closed",
+      summary: "Initial API workaround done.\n[Closed stub — drill-down seqs: 1..5]",
+      anchors: ["old-sha-111"],
+      seqRanges: [{ start: 1, end: 5 }],
+      lastUpdatedTurn: 1,
+    },
+  ],
+  instincts: [
+    {
+      id: "I-OBS",
+      trigger: "Calling API v1",
+      reflex: "Sleep 5 seconds",
+      why: "Old rate limit bug",
+      scope: "session",
+      anchorSeq: 2,
+      lastConfirmedTurn: 1,
+    },
+    {
+      id: "I-NARROW",
+      trigger: "Running git submodule update",
+      reflex: "Never run submodule update",
+      why: "Missing local commits",
+      scope: "repo/env",
+      anchorSeq: 3,
+      lastConfirmedTurn: 1,
+    },
+  ],
+  pinnedConstraints: [],
+})}
+\`\`\`
+</compacted-summary>`;
+
+    const span = buildFixtureSpan({ priorCheckpointText: priorCheckpoint });
+    const { primaryLlm, coldLlm } = makeStubLlms();
+    const orch = new OntoCompactOrchestrator({
+      judgeBackend: makeMockJudge({ "I-OBS": "superseded", "I-NARROW": "narrowed" }),
+      primaryLlm,
+      coldLlm,
+    });
+
+    const result = await orch.compact(span, { cacheState: "cold" });
+    const parsed = parseCheckpoint(result.checkpoint.renderedText, {
+      manifest: result.checkpoint.manifestArtifact,
+    });
+    expect(parsed.isLegacyFallback).toBe(false);
+    expect(parsed.manifestSource).toBe("journal");
+
+    // Obsoleted instinct removed
+    expect(parsed.manifest.instincts.some((i) => i.id === "I-OBS")).toBe(false);
+    // Narrowed instinct refined in place rather than dropped
+    const narrowed = parsed.manifest.instincts.find((i) => i.id === "I-NARROW");
+    expect(narrowed).toBeDefined();
+    expect(narrowed!.reflex).toContain(".git/modules/bub");
+    // Closed episode reopened cleanly with merged anchors & seqRanges
+    const reopened = parsed.manifest.episodes.find((e) => e.id === "ep-legacy");
+    expect(reopened?.status).toBe("open");
+    expect(reopened?.anchors).toContain("old-sha-111");
+  });
+
+  it("namespaces newly distilled instincts per parallel chunk so LLM example IDs never collide", async () => {
+    const manyCards: StepCard[] = Array.from({ length: 50 }, (_, idx) => ({
+      cardId: `T01-S${String(idx + 1).padStart(2, "0")}`,
+      turn: 1,
+      step: idx + 1,
+      time: 1_700_000_000_000 + idx * 1000,
+      seqRange: { start: 10 + idx * 4, end: 13 + idx * 4 },
+      seqs: [10 + idx * 4, 11 + idx * 4],
+      userExcerpts: [],
+      assistantText: `Step ${idx + 1} lesson`,
+      toolCalls: [],
+      ptcDispatches: [],
+      toolOutputs: [],
+      hasError: false,
+      rawTokenCount: 400,
+      cardTokenEstimate: 40,
+    }));
+
+    const span = buildFixtureSpan({ cards: manyCards, shadowedRouteTokenCount: 50_000 });
+    let instinctCallCount = 0;
+    const purposesSeen: string[] = [];
+    const coldLlm: LlmClient = {
+      async generate(req): Promise<LlmGenerateResponse> {
+        purposesSeen.push(req.purpose);
+        if (req.purpose === "pass0-cold") {
+          return {
+            text: JSON.stringify({
+              episodes: [{ id: "ep-1", title: "Main", inclusionCriteria: "All", status: "open" }],
+              priorEpisodeUpdates: [],
+              instinctGuidance: "Extract all.",
+            }),
+          };
+        }
+        if (req.purpose === "pass2-episode") {
+          return { text: JSON.stringify({ status: "open", summary: "Done", anchors: [] }) };
+        }
+        // M2 global consolidation: an exact singleton partition (no merges) keeps every rule.
+        if (req.purpose === "pass2-consolidate") {
+          const promptText = req.messages[0]!.content
+            .map((b) => (b.type === "text" ? b.text : ""))
+            .join("\n");
+          const listMatch = /^(\[.*\])$/m.exec(promptText);
+          const ids2: string[] = listMatch ? (JSON.parse(listMatch[1]!) as Array<{ id: string }>).map((x) => x.id) : [];
+          return { text: JSON.stringify({ groups: ids2.map((id) => [id]) }) };
+        }
+        if (req.purpose === "pass2-recover") {
+          return { text: JSON.stringify({ instincts: [] }) };
+        }
+        // Both parallel chunks deliberately emit the same LLM example ID "INST-01"!
+        instinctCallCount++;
+        const n = instinctCallCount;
+        return {
+          text: JSON.stringify({
+            instincts: [
+              {
+                id: "INST-01",
+                scope: "repo/env",
+                trigger: n === 1 ? "Using tools.edit on files" : "Running uv sync on worktree",
+                reflex: n === 1 ? "Re-read exact lines first" : "Use venv python directly",
+                why: n === 1 ? "old_string must match verbatim" : "uv downgrades ptb 22.8 to 22.7",
+                anchorSeq: n * 100,
+              },
+            ],
+          }),
+        };
+      },
+    };
+
+    const orch = new OntoCompactOrchestrator({
+      judgeBackend: makeMockJudge(),
+      primaryLlm: coldLlm,
+      coldLlm,
+    });
+    const res = await orch.compact(span, { cacheState: "cold" });
+    expect(instinctCallCount).toBe(2);
+    expect(purposesSeen).toContain("pass2-consolidate");
+    expect(res.checkpoint.manifest.instincts).toHaveLength(2);
+    const triggers = res.checkpoint.manifest.instincts.map((i) => i.trigger);
+    expect(triggers).toContain("Using tools.edit on files");
+    expect(triggers).toContain("Running uv sync on worktree");
+  });
+
+  describe("WS8a rollback: small decision-carrying closed episodes are exempt from one-line collapse", () => {
+    const mkCard = (idx: number, start: number, end: number): StepCard => ({
+      cardId: `T01-S${String(idx).padStart(2, "0")}`,
+      turn: 1,
+      step: idx,
+      time: 1_700_000_000_000 + idx * 1000,
+      seqRange: { start, end },
+      seqs: [start, end],
+      userExcerpts: [],
+      assistantText: `Step ${idx} content`,
+      toolCalls: [],
+      ptcDispatches: [],
+      toolOutputs: [],
+      hasError: false,
+      rawTokenCount: 300,
+      cardTokenEstimate: 40,
+    });
+
+    // Route the decline-episode cards (seq >= 100) to the second episode option, everything
+    // else to the first.
+    const routingJudge = (smallCardId: string): JudgeBackend => ({
+      id: "mock-jev-route",
+      capabilities: {
+        calibrated: true, probability: true, confidence: true, independentQuestions: true,
+        batch: true, structuredCriteria: true, maxQuestions: 128, maxOptions: 255, maxLevels: 10, stateTokenBudget: 32_000,
+      },
+      async complete(req: JudgeBackendRequest): Promise<JudgeBackendResponse> {
+        const answers = req.questions.map((q) => {
+          if (q.kind === "rate") {
+            return { id: q.id, kind: "rate" as const, value: "high", distribution: [0, 0, 0.1, 0.8, 0.1], basis: "calibrated" as const };
+          }
+          if (q.kind === "choose") {
+            const routed = q.id === `s1b_ep__${smallCardId}`;
+            const idx = routed ? 1 : 0;
+            return { id: q.id, kind: "choose" as const, value: q.options?.[idx]?.id ?? q.options?.[0]?.id ?? "ep-main", confidence: 0.85, basis: "calibrated" as const };
+          }
+          return { id: q.id, kind: "verify" as const, value: "yes", probability: 0.9, basis: "calibrated" as const };
+        });
+        return { answers };
+      },
+    });
+
+    const coldEpisodeHarness = (_smallEnd: number, episodes: Array<Record<string, unknown>>) => {
+      const prompts: string[] = [];
+      const coldLlm: LlmClient = {
+        async generate(req): Promise<LlmGenerateResponse> {
+          const promptText = req.messages
+            .map((m) => m.content.map((b) => (b.type === "text" ? b.text : "")).join(""))
+            .join("\n");
+          if (req.purpose === "pass0-cold") {
+            return {
+              text: JSON.stringify({
+                episodes,
+                priorEpisodeUpdates: [],
+                instinctGuidance: "Capture everything.",
+              }),
+            };
+          }
+          if (req.purpose === "pass2-episode") {
+            prompts.push(promptText);
+            return { text: JSON.stringify({ status: "closed", summary: "Closed out.", anchors: [] }) };
+          }
+          if (req.purpose === "pass2-instinct" || req.purpose === "pass2-recover") {
+            return { text: JSON.stringify({ instincts: [] }) };
+          }
+          if (req.purpose === "pass2-consolidate") {
+            return { text: JSON.stringify({ groups: [] }) };
+          }
+          return { text: "{}" };
+        },
+      };
+      return { coldLlm, prompts };
+    };
+
+    it("isSmallClosedEpisode: <= 2 ranges covering <= 12 seqs is small", () => {
+      expect(isSmallClosedEpisode([{ start: 110, end: 114 }])).toBe(true);
+      expect(isSmallClosedEpisode([{ start: 110, end: 112 }, { start: 120, end: 121 }])).toBe(true);
+      expect(isSmallClosedEpisode([{ start: 10, end: 100 }])).toBe(false);
+      expect(
+        isSmallClosedEpisode([
+          { start: 10, end: 12 },
+          { start: 20, end: 22 },
+          { start: 30, end: 32 },
+        ]),
+      ).toBe(false);
+    });
+
+    it("cold Pass 2 writes the multi-line decision directive for a small closed episode but the one-line decision directive for a long one", async () => {
+      // ep-02-decline-609 shape: one card covering seq 110..114 (5 seqs).
+      const smallCard = mkCard(2, 110, 114);
+      const mainCard = mkCard(1, 10, 14);
+      const span = buildFixtureSpan({
+        cards: [mainCard, smallCard],
+        span: { start: 10, end: 114 },
+        shadowedRouteTokenCount: 30_000,
+      });
+      const episodes = [
+        { id: "ep-main", title: "Main work", inclusionCriteria: "Main thread", status: "open" },
+        { id: "ep-decline", title: "Decline of offered lane work", inclusionCriteria: "Lane decline decision", status: "closed" },
+      ];
+      const { coldLlm, prompts } = coldEpisodeHarness(114, episodes);
+      const orch = new OntoCompactOrchestrator({
+        judgeBackend: routingJudge(smallCard.cardId),
+        primaryLlm: coldLlm,
+        coldLlm,
+      });
+      await orch.compact(span, { cacheState: "cold" });
+      const smallPrompt = prompts.find((p) => p.includes('Summarize episode "ep-decline"'))!;
+      expect(smallPrompt).toContain("CLOSED and SMALL");
+      expect(smallPrompt).toContain("preserving the operative decision");
+      const openPrompt = prompts.find((p) => p.includes('Summarize episode "ep-main"'))!;
+      expect(openPrompt).toContain("this episode is OPEN");
+
+      // A long closed episode (91 seqs) gets the one-line directive — which must still name
+      // the operative decision, not just the topic.
+      const bigCard = mkCard(2, 110, 200);
+      const spanBig = buildFixtureSpan({
+        cards: [mainCard, bigCard],
+        span: { start: 10, end: 200 },
+        shadowedRouteTokenCount: 30_000,
+      });
+      const big = coldEpisodeHarness(200, episodes);
+      const orchBig = new OntoCompactOrchestrator({
+        judgeBackend: routingJudge(bigCard.cardId),
+        primaryLlm: big.coldLlm,
+        coldLlm: big.coldLlm,
+      });
+      await orchBig.compact(spanBig, { cacheState: "cold" });
+      const bigPrompt = big.prompts.find((p) => p.includes('Summarize episode "ep-decline"'))!;
+      expect(bigPrompt).toContain("ONE single line");
+      expect(bigPrompt).toContain("naming the operative decision or outcome");
+      expect(bigPrompt).not.toContain("CLOSED and SMALL");
+    });
+
+    it("warm-steered unified Pass-2 applies SMALL-CLOSED exemption identically to cold", async () => {
+      const smallCard = mkCard(2, 110, 114);
+      const mainCard = mkCard(1, 10, 14);
+      const span = buildFixtureSpan({
+        cards: [mainCard, smallCard],
+        span: { start: 10, end: 114 },
+        shadowedRouteTokenCount: 30_000,
+      });
+      const episodePrompts: string[] = [];
+      const primaryLlm: LlmClient = {
+        async generate(): Promise<LlmGenerateResponse> {
+          return { text: JSON.stringify({ budgetProfile: "balanced" }), usage: { inputTokens: 100, outputTokens: 20 } };
+        },
+      };
+      const coldLlm: LlmClient = {
+        async generate(req): Promise<LlmGenerateResponse> {
+          if (req.purpose === "pass0-cold") {
+            return {
+              text: JSON.stringify({
+                episodes: [
+                  { id: "ep-main", title: "Main work", inclusionCriteria: "Main thread", status: "open" },
+                  { id: "ep-decline", title: "Decline of offered lane work", inclusionCriteria: "Lane decline decision", status: "closed" },
+                ],
+                priorEpisodeUpdates: [],
+                instinctGuidance: "Capture everything.",
+              }),
+              usage: { inputTokens: 100, outputTokens: 50 },
+            };
+          }
+          if (req.purpose === "pass2-episode") {
+            episodePrompts.push(
+              req.messages.map((m) => m.content.map((b) => (b.type === "text" ? b.text : "")).join("")).join("\n"),
+            );
+            return { text: JSON.stringify({ status: "closed", summary: "Declined lane.", anchors: [] }) };
+          }
+          return { text: JSON.stringify({ instincts: [] }) };
+        },
+      };
+      const orch = new OntoCompactOrchestrator({
+        judgeBackend: routingJudge(smallCard.cardId),
+        primaryLlm,
+        coldLlm,
+        now: () => span.lastActivityTime + 30_000,
+      });
+      await orch.compact(span, { cacheState: "warm" });
+      const smallPrompt = episodePrompts.find((p) => p.includes('Summarize episode "ep-decline"'))!;
+      expect(smallPrompt).toContain("CLOSED and SMALL");
+      expect(smallPrompt).toContain("up to 4 short lines");
+    });
+  });
+
+  describe("P-core-52 task taxonomy, category routing, authorConcurrency, and JEV usage", () => {
+    it("classifies every LlmGenerateRequest purpose into T2 / T3 / T4 exhaustively", () => {
+      const expected: Record<LlmGenerateRequest["purpose"], "T2" | "T3" | "T4"> = {
+        "steering-t2": "T2",
+        "pass3-hot": "T2",
+        "diag-critique": "T2",
+        "pass2-episode": "T3",
+        "pass2-categories": "T3",
+        "pass0-cold": "T4",
+        "pass2-instinct": "T4",
+        "pass2-consolidate": "T4",
+        "pass2-recover": "T4",
+      };
+      for (const [purpose, category] of Object.entries(expected)) {
+        expect(classifyLlmPurpose(purpose as LlmGenerateRequest["purpose"])).toBe(category);
+      }
+      const policy = {
+        ...DEFAULT_POLICY,
+        provider: "sess-p",
+        model: "sess-m",
+        coldSummarizer: { provider: "cold-p", model: "cold-m" },
+        categoryModels: {
+          reasoning: { provider: "hi-p", model: "hi-m" },
+        },
+      };
+      expect(resolveCategoryModelRoute("steering-t2", policy)).toEqual({ provider: "sess-p", model: "sess-m" });
+      expect(resolveCategoryModelRoute("pass2-episode", policy)).toEqual({ provider: "cold-p", model: "cold-m" });
+      expect(resolveCategoryModelRoute("pass2-categories", policy)).toEqual({ provider: "cold-p", model: "cold-m" });
+      expect(resolveCategoryModelRoute("pass0-cold", policy)).toEqual({ provider: "hi-p", model: "hi-m" });
+      expect(resolveCategoryModelRoute("pass2-instinct", policy)).toEqual({ provider: "hi-p", model: "hi-m" });
+      expect(resolveCategoryModelRoute("pass2-consolidate", policy)).toEqual({ provider: "hi-p", model: "hi-m" });
+      expect(resolveCategoryModelRoute("pass2-recover", policy)).toEqual({ provider: "hi-p", model: "hi-m" });
+    });
+
+    it("routes T3 vs T4 independently, bounds peak concurrency via authorConcurrency, and exports JEV usage", async () => {
+      const span = buildFixtureSpan();
+      const recordedRoutes: Array<{ purpose: LlmGenerateRequest["purpose"]; provider: string; model: string }> = [];
+      let inFlight = 0;
+      let peakInFlight = 0;
+
+      const { primaryLlm, coldLlm: baseCold } = makeStubLlms();
+      const trackingCold: LlmClient = {
+        async generate(req) {
+          inFlight += 1;
+          peakInFlight = Math.max(peakInFlight, inFlight);
+          recordedRoutes.push({ purpose: req.purpose, provider: req.provider, model: req.model });
+          try {
+            await new Promise((r) => setTimeout(r, 10));
+            return await baseCold.generate(req);
+          } finally {
+            inFlight -= 1;
+          }
+        },
+      };
+
+      const baseJudge = makeMockJudge();
+      const usageJudge: JudgeBackend = {
+        ...baseJudge,
+        async complete(req) {
+          const res = await baseJudge.complete(req);
+          return {
+            ...res,
+            model: "jev-1.13.0",
+            usage: { inputTokens: 100, outputTokens: 10, totalTokens: 110 },
+          };
+        },
+      };
+
+      const orch = new OntoCompactOrchestrator({
+        policy: {
+          provider: "magpie-lan",
+          model: "zcode/GLM-5.3-Flash",
+          coldSummarizer: { provider: "magpie-lan", model: "zcode/GLM-5.3-Flash" },
+          categoryModels: {
+            reasoning: { provider: "magpie-lan", model: "zcode/GLM-5.4" },
+          },
+        },
+        authorConcurrency: 1,
+        judgeBackend: usageJudge,
+        primaryLlm,
+        coldLlm: trackingCold,
+        now: () => span.lastActivityTime + DEFAULT_POLICY.cacheTtlMs + 5000,
+      });
+
+      const res = await orch.compact(span, { cacheState: "cold" });
+      expect(peakInFlight).toBe(1);
+      const t3Calls = recordedRoutes.filter((r) => classifyLlmPurpose(r.purpose) === "T3");
+      const t4Calls = recordedRoutes.filter((r) => classifyLlmPurpose(r.purpose) === "T4");
+      expect(t3Calls.length).toBeGreaterThanOrEqual(1);
+      expect(t4Calls.length).toBeGreaterThanOrEqual(2);
+      expect(t3Calls.every((r) => r.model === "zcode/GLM-5.3-Flash")).toBe(true);
+      expect(t4Calls.every((r) => r.model === "zcode/GLM-5.4")).toBe(true);
+      expect(res.diagnosticReceipt.jevCalibration.usage).toEqual({
+        inputTokens: res.diagnosticReceipt.jevCalibration.batchCount * 100,
+        outputTokens: res.diagnosticReceipt.jevCalibration.batchCount * 10,
+        totalTokens: res.diagnosticReceipt.jevCalibration.batchCount * 110,
+        reportedCalls: res.diagnosticReceipt.jevCalibration.batchCount,
+        model: "jev-1.13.0",
+      });
+    });
+
+    it("rejects non-positive authorConcurrency and aborts queued cold calls cleanly", async () => {
+      const { primaryLlm, coldLlm } = makeStubLlms();
+      expect(
+        () =>
+          new OntoCompactOrchestrator({
+            primaryLlm,
+            coldLlm,
+            authorConcurrency: 0,
+          }),
+      ).toThrow(/authorConcurrency/);
+    });
+
+    it("never pre-truncates narrowed instinct refinedTrigger/refinedReflex with ellipsis (INV-06)", async () => {
+      const longTrigger =
+        "Running multi-phase structural verification over /app/trunc.db and /app/recover.json while parser-recovery and engine-verification episodes remain open across checkpoints and pending final validation checks";
+      const longReflex =
+        "Keep parser-recovery closed by step 45, track engine-verification as a distinct episode from step 46 onward, preserve /app/recover.json unchanged with verified byte parity, and confirm every table row and checksum before declaring final completion";
+      expect(longTrigger.length).toBeGreaterThan(200);
+      expect(longReflex.length).toBeGreaterThan(220);
+
+      const priorCheckpoint = [
+        "<compacted-summary>",
+        "## Active Instincts & Constraints",
+        "- INST-C1-04 [user; seq 10]: When running phases on /app/trunc.db -> keep /app/recover.json unchanged. (Why: phase contract)",
+        "## Episodes & Active State",
+        "### ep-17 — Task #17 (open; seq 1..10)",
+        "Initial work.",
+        "</compacted-summary>",
+      ].join("\n");
+
+      const span = buildFixtureSpan({
+        priorCheckpointText: priorCheckpoint,
+        priorCheckpointManifest: {
+          schemaVersion: 2,
+          episodes: [
+            {
+              id: "ep-17",
+              status: "open",
+              lastUpdatedTurn: 1,
+            },
+          ],
+          instincts: [
+            {
+              id: "INST-C1-04",
+              scope: "user",
+              anchorSeq: 10,
+              lastConfirmedTurn: 1,
+            },
+          ],
+          pinnedConstraints: [],
+        },
+      });
+      const { primaryLlm, coldLlm: baseCold } = makeStubLlms();
+      const coldLlm: LlmClient = {
+        async generate(req) {
+          const firstBlock = req.messages[0]?.content[0];
+          const prompt =
+            firstBlock && firstBlock.type === "text" && typeof firstBlock.text === "string"
+              ? firstBlock.text
+              : "";
+          if (req.purpose === "pass2-instinct" && prompt.includes("refinements")) {
+            return {
+              text: JSON.stringify({
+                refinements: [
+                  {
+                    instinctId: "INST-C1-04",
+                    refinedTrigger: longTrigger,
+                    refinedReflex: longReflex,
+                    refinedWhy: "Phase contract verified across checkpoints",
+                  },
+                ],
+              }),
+            };
+          }
+          return baseCold.generate(req);
+        },
+      };
+
+      const baseJudge = makeMockJudge();
+      const narrowingJudge: JudgeBackend = {
+        ...baseJudge,
+        async complete(req) {
+          const res = await baseJudge.complete(req);
+          const answers = res.answers.map((a) =>
+            a.id === "sup__INST-C1-04"
+              ? { ...a, value: "narrowed" as const }
+              : a,
+          );
+          return { ...res, answers };
+        },
+      };
+
+      const orch = new OntoCompactOrchestrator({
+        judgeBackend: narrowingJudge,
+        primaryLlm,
+        coldLlm,
+        now: () => span.lastActivityTime + DEFAULT_POLICY.cacheTtlMs + 5000,
+      });
+      const res = await orch.compact(span, { cacheState: "cold" });
+      const inst = res.checkpoint.manifest.instincts.find((i) => i.id === "INST-C1-04");
+      expect(inst).toBeDefined();
+      expect(inst!.trigger).toBe(longTrigger);
+      expect(inst!.reflex).toBe(longReflex);
+      expect(inst!.trigger).not.toMatch(/(…|\.\.\.)\s*$/);
+      expect(inst!.reflex).not.toMatch(/(…|\.\.\.)\s*$/);
+
+      const renderedLine = res.checkpoint.renderedText
+        .split("\n")
+        .find((line) => line.includes("INST-C1-04"));
+      expect(renderedLine).toBeDefined();
+      expect(renderedLine).toContain(longReflex);
+      expect(renderedLine).not.toContain(`${longReflex.slice(0, 100)}…`);
+    });
+
+    it("commits cleanly with usedFallback=false when zero delta step cards reach compaction under jevFailClosed", async () => {
+      const priorCheckpoint = [
+        "<compacted-summary>",
+        "## Active Instincts & Constraints",
+        "- INST-C1-01 [repo/env; seq 10]: When building /app/doom -> pass MIPS_CC=mips-linux-gnu-gcc. (Why: native gcc targets x86_64)",
+        "## Episodes & Active State",
+        "### ep-1 — Build MIPS binary (open; seq 1..10)",
+        "Cross-compiling /app/doom for mips.",
+        "</compacted-summary>",
+      ].join("\n");
+
+      const baseSpan = buildFixtureSpan({
+        priorCheckpointText: priorCheckpoint,
+        priorCheckpointManifest: {
+          schemaVersion: 2,
+          episodes: [{ id: "ep-1", status: "open", lastUpdatedTurn: 1 }],
+          instincts: [{ id: "INST-C1-01", scope: "repo/env", anchorSeq: 10, lastConfirmedTurn: 1 }],
+          pinnedConstraints: [],
+        },
+      });
+      const zeroCardSpan: ProjectedSpan = {
+        ...baseSpan,
+        cards: [],
+        turnOutline: [],
+        shadowedSeqs: [225],
+        shadowedRouteTokenCount: 2_500,
+      };
+
+      const { primaryLlm, coldLlm } = makeStubLlms();
+      let llmCalls = 0;
+      const countingColdLlm: LlmClient = {
+        async generate(req) {
+          llmCalls += 1;
+          return coldLlm.generate(req);
+        },
+      };
+      const countingPrimaryLlm: LlmClient = {
+        async generate(req) {
+          llmCalls += 1;
+          return primaryLlm.generate(req);
+        },
+      };
+      let stage1Requests = 0;
+      const baseJudge = makeMockJudge();
+      const trackingJudge: JudgeBackend = {
+        ...baseJudge,
+        async complete(req) {
+          if (req.questions.some((q) => q.id.startsWith("s1a_") || q.id.startsWith("s1b_"))) {
+            stage1Requests += 1;
+          }
+          return baseJudge.complete(req);
+        },
+      };
+
+      const orch = new OntoCompactOrchestrator({
+        judgeBackend: trackingJudge,
+        jevFailClosed: true,
+        primaryLlm: countingPrimaryLlm,
+        coldLlm: countingColdLlm,
+        now: () => zeroCardSpan.lastActivityTime + DEFAULT_POLICY.cacheTtlMs + 5000,
+      });
+
+      const res = await orch.compact(zeroCardSpan, { cacheState: "cold" });
+      expect(llmCalls).toBe(0);
+      expect(res.primaryLlmRequests).toHaveLength(0);
+      expect(res.coldLlmRequests).toHaveLength(0);
+      expect(stage1Requests).toBe(0);
+      expect(res.diagnosticReceipt.outcome).toBe("committed");
+      expect(res.diagnosticReceipt.jevCalibration.usedFallback).toBe(false);
+      expect(res.diagnosticReceipt.jevCalibration.fallbackReason).toBeUndefined();
+      expect(res.diagnosticReceipt.jevCalibration.stage1ACalls).toBe(0);
+      expect(res.diagnosticReceipt.jevCalibration.stage1BCalls).toBe(0);
+      expect(res.diagnosticReceipt.jevCalibration.windowFailures1A).toBe(0);
+      expect(res.diagnosticReceipt.jevCalibration.windowFailures1B).toBe(0);
+      expect(validateDiagnosticReceipt(res.diagnosticReceipt).valid).toBe(true);
+      expect(res.checkpoint.manifest.episodes.some((e) => e.id === "ep-1")).toBe(true);
+      expect(res.checkpoint.manifest.instincts.some((i) => i.id === "INST-C1-01")).toBe(true);
+
+      // When a zero-card checkpoint-only span cannot strictly shrink (e.g. shadowedRouteTokenCount <= checkpoint),
+      // the fast-path fails closed with ShrinkInvariantError without burning LLM or JEV calls.
+      const nonShrinkingSpan: ProjectedSpan = {
+        ...zeroCardSpan,
+        shadowedRouteTokenCount: res.checkpoint.tokenCount,
+      };
+      await expect(orch.compact(nonShrinkingSpan, { cacheState: "cold" })).rejects.toThrow(ShrinkInvariantError);
+      expect(llmCalls).toBe(0);
+      expect(stage1Requests).toBe(0);
+    });
+
+    it("allocates strictly non-colliding C2+ instinct IDs so prior [user] rules are never overwritten", async () => {
+      const priorCheckpoint = [
+        "<compacted-summary>",
+        "## Active Instincts & Constraints",
+        "- INST-C1-01 [user; seq 10]: When building /app/doom/doomgeneric_mips -> compile with mips-linux-gnu-gcc -mips1 -msoft-float. (Why: MIPS1 VM has no FPU) (Applies while: targeting /app/doom/doomgeneric_mips on MIPS1 without FPU)",
+        "## Episodes & Active State",
+        "### ep-1 — Build MIPS binary (open; seq 1..10)",
+        "Cross-compiling /app/doom for mips1.",
+        "</compacted-summary>",
+      ].join("\n");
+
+      const c2Span = buildFixtureSpan({
+        priorCheckpointText: priorCheckpoint,
+        priorCheckpointManifest: {
+          schemaVersion: 2,
+          episodes: [{ id: "ep-1", status: "open", lastUpdatedTurn: 1 }],
+          instincts: [
+            {
+              id: "INST-C1-01",
+              scope: "user",
+              anchorSeq: 10,
+              lastConfirmedTurn: 1,
+              appliesWhile: "targeting /app/doom/doomgeneric_mips on MIPS1 without FPU",
+            },
+          ],
+          pinnedConstraints: [],
+        },
+      });
+
+      const coldLlm: LlmClient = {
+        async generate(req) {
+          if (req.purpose === "pass0-cold") {
+            return {
+              text: JSON.stringify({
+                episodes: [
+                  {
+                    id: "ep-1",
+                    title: "Build MIPS binary",
+                    inclusionCriteria: "MIPS build and test",
+                    status: "open",
+                  },
+                ],
+                priorEpisodeUpdates: [],
+                instinctGuidance: "Preserve compiler and runtime rules.",
+              }),
+            };
+          }
+          if (req.purpose === "pass2-episode") {
+            return {
+              text: JSON.stringify({
+                title: "Build MIPS binary",
+                status: "open",
+                summary: "Continuing /app/doom build and verification.",
+                anchors: ["/app/doom/doomgeneric_mips"],
+                crossEpisodeDependencies: [],
+                activeNextSteps: [],
+              }),
+            };
+          }
+          if (req.purpose === "pass2-instinct") {
+            // Model emits the default example id "INST-01" (which previously became INST-C1-01 and overwrote prior!)
+            return {
+              text: JSON.stringify({
+                instincts: [
+                  {
+                    id: "INST-01",
+                    scope: "session",
+                    trigger: "Running pytest inside /tmp/repo-wt",
+                    reflex: "Invoke /tmp/repo-wt/.venv/bin/python -m pytest directly",
+                    why: "uv run downgrades the venv",
+                    anchorSeq: 105,
+                  },
+                ],
+              }),
+            };
+          }
+          return { text: "{}" };
+        },
+      };
+
+      const orch = new OntoCompactOrchestrator({
+        judgeBackend: makeMockJudge(),
+        primaryLlm: coldLlm,
+        coldLlm,
+        now: () => c2Span.lastActivityTime + DEFAULT_POLICY.cacheTtlMs + 5000,
+      });
+
+      const res = await orch.compact(c2Span, { cacheState: "cold" });
+      const ids = res.checkpoint.manifest.instincts.map((i) => i.id);
+      // Every instinct has a unique ID
+      expect(new Set(ids).size).toBe(ids.length);
+      // C1's [user] instinct survives intact with its original ID and premise
+      const c1 = res.checkpoint.manifest.instincts.find((i) => i.id === "INST-C1-01")!;
+      expect(c1).toBeDefined();
+      expect(c1.scope).toBe("user");
+      expect(c1.reflex).toContain("mips-linux-gnu-gcc");
+      expect(c1.appliesWhile).toContain("MIPS1 without FPU");
+      // C2's newly distilled instinct gets a non-colliding ID (>= INST-C2-01) and does NOT inherit C1's premise
+      const c2 = res.checkpoint.manifest.instincts.find((i) => i.id !== "INST-C1-01")!;
+      expect(c2).toBeDefined();
+      expect(c2.id).toMatch(/^INST-C2-/);
+      expect(c2.reflex).toContain("/tmp/repo-wt/.venv/bin/python");
+      expect(c2.appliesWhile).toBeUndefined();
+    });
+  });
+
+  describe("Track B & C: de-hardcoded prompts, anti-premature closure guard, and stale dep filtering", () => {
+    it("emits no hardcoded dm:@lead, dm:@owner-handle, #eng-lane, or shared-worktree/venv priors across Cold and Hot prompts", async () => {
+      const capturedPrompts: Array<{ purpose: string; text: string }> = [];
+      const captureLlm = (purposeFallback: string): LlmClient => ({
+        async generate(req): Promise<LlmGenerateResponse> {
+          const text = [
+            req.system ?? "",
+            ...req.messages.map((m) =>
+              m.content.map((b) => (b.type === "text" ? b.text : "")).join("\n"),
+            ),
+          ].join("\n");
+          capturedPrompts.push({ purpose: req.purpose ?? purposeFallback, text });
+          if (req.purpose === "steering-t2") {
+            return { text: JSON.stringify({ budgetProfile: "balanced" }) };
+          }
+          if (req.purpose === "pass0-cold") {
+            return {
+              text: JSON.stringify({
+                episodes: [
+                  { id: "ep-1", title: "Parser implementation", inclusionCriteria: "C parser", status: "open" },
+                  { id: "ep-2", title: "Test harness", inclusionCriteria: "unit tests", status: "open" },
+                ],
+                priorEpisodeUpdates: [],
+                instinctGuidance: "Preserve compiler/ABI constraints.",
+              }),
+            };
+          }
+          if (req.purpose === "pass2-episode") {
+            return {
+              text: JSON.stringify({
+                title: "Parser implementation",
+                status: "open",
+                summary: "Implemented /app/src/parser.c.",
+                anchors: ["/app/src/parser.c"],
+                crossEpisodeDependencies: [],
+                activeNextSteps: [{ episodeId: "ep-1", step: "Run make test in /app" }],
+              }),
+            };
+          }
+          if (req.purpose === "pass2-consolidate") return { text: JSON.stringify({ groups: [] }) };
+          return { text: JSON.stringify({ instincts: [] }) };
+        },
+      });
+
+      const singleAgentSpan = buildFixtureSpan({
+        cards: [
+          {
+            cardId: "T01-S01",
+            turn: 1,
+            step: 1,
+            time: 1_700_000_001_000,
+            seqRange: { start: 1, end: 5 },
+            seqs: [1, 2, 3, 4, 5],
+            userExcerpts: [
+              {
+                seq: 1,
+                sourceKind: "user",
+                preview: "Fix integer overflow in /app/src/parser.c and pass make test.",
+                fullText: "Fix integer overflow in /app/src/parser.c and pass make test.",
+              },
+            ],
+            assistantText: "Compiled /app/src/parser.c with -O2 -Wall.",
+            toolCalls: [{ seq: 2, callId: "c1", name: "bash", argsPreview: "make test", rawArguments: '{"command":"make test"}' }],
+            ptcDispatches: [],
+            toolOutputs: [{ seq: 3, callId: "c1", toolName: "bash", isError: false, preview: "PASS", fullText: "PASS", tokenCount: 5 }],
+            hasError: false,
+            rawTokenCount: 2000,
+            cardTokenEstimate: 120,
+          },
+        ],
+        span: { start: 1, end: 5 },
+        shadowedRouteTokenCount: 12_000,
+      });
+
+      const coldOrch = new OntoCompactOrchestrator({
+        judgeBackend: makeMockJudge(),
+        primaryLlm: captureLlm("primary"),
+        coldLlm: captureLlm("cold"),
+        now: () => singleAgentSpan.lastActivityTime + DEFAULT_POLICY.cacheTtlMs + 5000,
+      });
+      await coldOrch.compact(singleAgentSpan, { cacheState: "cold" });
+
+      const hotOrch = new OntoCompactOrchestrator({
+        judgeBackend: makeMockJudge(),
+        primaryLlm: captureLlm("primary"),
+        coldLlm: captureLlm("cold"),
+        now: () => singleAgentSpan.lastActivityTime + 30_000,
+      });
+      await hotOrch.compact(singleAgentSpan, { cacheState: "warm" });
+
+      expect(capturedPrompts.length).toBeGreaterThanOrEqual(4);
+      const bannedHardcodes = [
+        "dm:@lead",
+        "dm:@owner-handle",
+        "dm:@jane-doe",
+        "#eng-lane",
+        "#channel:#A",
+        "/tmp/worktree-42",
+        "shared-worktree/venv",
+        "shared worktree/venv",
+        "reply-language preference",
+        "REPLY-LANGUAGE preference",
+        "channel mute state",
+        "rehearsal cleanup",
+        "who approves",
+      ];
+      for (const { purpose, text } of capturedPrompts) {
+        for (const banned of bannedHardcodes) {
+          expect(text, `${purpose} must not carry hardcoded prior "${banned}"`).not.toContain(banned);
+        }
+      }
+      // General engineering scope examples + evidence-gated guardrail are present.
+      const combined = capturedPrompts.map((p) => p.text).join("\n");
+      expect(combined).toContain("/app/src/parser.c");
+      expect(combined).toContain("scope:everywhere");
+      expect(combined).toContain("NEVER invent");
+    });
+
+    it("reopens an episode marked closed when its latest anchored card carries an unresolved error, while allowing verified completed episodes to close", async () => {
+      const failingCard: StepCard = {
+        cardId: "T02-S01",
+        turn: 2,
+        step: 1,
+        time: 1_700_000_002_000,
+        seqRange: { start: 20, end: 25 },
+        seqs: [20, 21, 22, 23, 24, 25],
+        userExcerpts: [],
+        assistantText: "3 tests still failing in /app/tests/eval.test.py.",
+        toolCalls: [{ seq: 21, callId: "c2", name: "bash", argsPreview: "pytest", rawArguments: '{"command":"pytest"}' }],
+        ptcDispatches: [],
+        toolOutputs: [{ seq: 22, callId: "c2", toolName: "bash", isError: true, preview: "3 failed", fullText: "FAILED tests/eval.test.py - 3 failed", tokenCount: 10 }],
+        hasError: true,
+        rawTokenCount: 3000,
+        cardTokenEstimate: 120,
+      };
+      const cleanClosedCard: StepCard = {
+        cardId: "T01-S01",
+        turn: 1,
+        step: 1,
+        time: 1_700_000_001_000,
+        seqRange: { start: 1, end: 10 },
+        seqs: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        userExcerpts: [],
+        assistantText: "All lexer tests passed; lexer implementation verified and complete.",
+        toolCalls: [{ seq: 2, callId: "c1", name: "bash", argsPreview: "pytest lexer", rawArguments: '{"command":"pytest lexer"}' }],
+        ptcDispatches: [],
+        toolOutputs: [{ seq: 3, callId: "c1", toolName: "bash", isError: false, preview: "12 passed", fullText: "12 passed in 0.1s", tokenCount: 8 }],
+        hasError: false,
+        rawTokenCount: 3000,
+        cardTokenEstimate: 120,
+      };
+
+      const span = buildFixtureSpan({
+        cards: [cleanClosedCard, failingCard],
+        span: { start: 1, end: 25 },
+        shadowedRouteTokenCount: 15_000,
+      });
+
+      const routeJudge: JudgeBackend = {
+        id: "route-judge",
+        capabilities: { calibrated: true, probability: true, confidence: true, independentQuestions: true, batch: true, structuredCriteria: true, maxQuestions: 128, maxOptions: 255, maxLevels: 10, stateTokenBudget: 32_000 },
+        async complete(req) {
+          return {
+            answers: req.questions.map((q) => {
+              if (q.kind === "rate") return { id: q.id, kind: "rate" as const, value: "high", confidence: 0.9, basis: "calibrated" as const };
+              if (q.kind === "choose") {
+                const isEp2 = q.id.includes("T02-S01");
+                return { id: q.id, kind: "choose" as const, value: isEp2 ? "ep-eval" : "ep-lexer", confidence: 0.9, basis: "calibrated" as const };
+              }
+              return { id: q.id, kind: "verify" as const, value: "no", probability: 0.1, confidence: 0.9, basis: "calibrated" as const };
+            }),
+          };
+        },
+      };
+
+      const coldLlm: LlmClient = {
+        async generate(req): Promise<LlmGenerateResponse> {
+          if (req.purpose === "pass0-cold") {
+            return {
+              text: JSON.stringify({
+                episodes: [
+                  { id: "ep-lexer", title: "Lexer implementation", inclusionCriteria: "lexer", status: "closed" },
+                  { id: "ep-eval", title: "Evaluator fixes", inclusionCriteria: "eval tests", status: "closed" },
+                ],
+                priorEpisodeUpdates: [],
+                instinctGuidance: "Preserve test failures.",
+              }),
+            };
+          }
+          if (req.purpose === "pass2-episode") {
+            const prompt = req.messages[0]!.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+            if (prompt.includes('"ep-lexer"')) {
+              return { text: JSON.stringify({ title: "Lexer implementation", status: "closed", summary: "Lexer verified with 12/12 passing tests.", anchors: ["/app/lexer.py"] }) };
+            }
+            return { text: JSON.stringify({ title: "Evaluator fixes", status: "closed", summary: "Updated evaluator; 3 failing tests remain in /app/tests/eval.test.py.", anchors: ["/app/tests/eval.test.py"] }) };
+          }
+          if (req.purpose === "pass2-consolidate") return { text: JSON.stringify({ groups: [] }) };
+          return { text: JSON.stringify({ instincts: [] }) };
+        },
+      };
+
+      const orch = new OntoCompactOrchestrator({
+        judgeBackend: routeJudge,
+        primaryLlm: coldLlm,
+        coldLlm,
+        now: () => span.lastActivityTime + DEFAULT_POLICY.cacheTtlMs + 5000,
+      });
+
+      const res = await orch.compact(span, { cacheState: "cold" });
+      const epLexer = res.checkpoint.manifest.episodes.find((e) => e.id === "ep-lexer")!;
+      const epEval = res.checkpoint.manifest.episodes.find((e) => e.id === "ep-eval")!;
+      expect(epLexer.status).toBe("closed");
+      expect(epEval.status).toBe("open");
+      expect(epEval.summary).toContain("3 failing tests");
+    });
+
+    it("prevents mid-session mass closure when all episodes are marked closed while tail cards show active coding work, and drops stale closed-episode dependencies", async () => {
+      const priorCheckpoint = [
+        "<compacted-summary>",
+        "## Active Instincts & Constraints",
+        "- (none)",
+        "",
+        "## Episodes & Active State",
+        "### ep-7 — Disassemble binary (closed; seq 1..15)",
+        "Decoded .rodata constants 0x402010=0.5.",
+        "",
+        "### Cross-Episode Dependencies",
+        "- ep-7 is concurrently open and sharing /tmp/rt/orig.asm",
+        "</compacted-summary>",
+      ].join("\n");
+
+      const midSessionCard: StepCard = {
+        cardId: "T03-S01",
+        turn: 3,
+        step: 1,
+        time: 1_700_000_003_000,
+        seqRange: { start: 16, end: 22 },
+        seqs: [16, 17, 18, 19, 20, 21, 22],
+        userExcerpts: [],
+        assistantText: "Inspecting intersection loop in /tmp/rt/orig.asm next.",
+        toolCalls: [{ seq: 18, callId: "c3", name: "edit", argsPreview: "/app/image.c", rawArguments: '{"path":"/app/image.c"}' }],
+        ptcDispatches: [],
+        toolOutputs: [{ seq: 19, callId: "c3", toolName: "edit", isError: false, preview: "ok", fullText: "ok", tokenCount: 4 }],
+        hasError: false,
+        rawTokenCount: 4000,
+        cardTokenEstimate: 120,
+      };
+
+      const span = buildFixtureSpan({
+        priorCheckpointText: priorCheckpoint,
+        priorCheckpointManifest: {
+          schemaVersion: 2,
+          episodes: [{ id: "ep-7", status: "closed", lastUpdatedTurn: 1 }],
+          instincts: [],
+          pinnedConstraints: [],
+        },
+        cards: [midSessionCard],
+        span: { start: 16, end: 22 },
+        shadowedRouteTokenCount: 12_000,
+      });
+
+      const coldLlm: LlmClient = {
+        async generate(req): Promise<LlmGenerateResponse> {
+          if (req.purpose === "pass0-cold") {
+            return {
+              text: JSON.stringify({
+                episodes: [
+                  { id: "ep-image", title: "Write /app/image.c", inclusionCriteria: "image.c", status: "closed" },
+                ],
+                priorEpisodeUpdates: [{ id: "ep-7", status: "closed" }],
+                instinctGuidance: "Preserve decoded constants.",
+              }),
+            };
+          }
+          if (req.purpose === "pass2-episode") {
+            return {
+              text: JSON.stringify({
+                title: "Write /app/image.c",
+                status: "closed",
+                summary: "Started editing /app/image.c based on /tmp/rt/orig.asm.",
+                anchors: ["/app/image.c"],
+                crossEpisodeDependencies: ["ep-7 is concurrently open and sharing /tmp/rt/orig.asm"],
+                activeNextSteps: [],
+              }),
+            };
+          }
+          if (req.purpose === "pass2-consolidate") return { text: JSON.stringify({ groups: [] }) };
+          return { text: JSON.stringify({ instincts: [] }) };
+        },
+      };
+
+      const orch = new OntoCompactOrchestrator({
+        judgeBackend: makeMockJudge(),
+        primaryLlm: coldLlm,
+        coldLlm,
+        now: () => span.lastActivityTime + DEFAULT_POLICY.cacheTtlMs + 5000,
+      });
+
+      const res = await orch.compact(span, { cacheState: "cold" });
+      expect(res.scan.stats.usedFallback).toBe(false);
+      // Mid-session tail episode must stay open even without JEV degradation.
+      const epImage = res.checkpoint.manifest.episodes.find((e) => e.id === "ep-image")!;
+      expect(epImage.status).toBe("open");
+      // Prior closed ep-7 stays closed, and stale "ep-7 is concurrently open" dependency is dropped.
+      const ep7 = res.checkpoint.manifest.episodes.find((e) => e.id === "ep-7")!;
+      expect(ep7.status).toBe("closed");
+      expect(res.checkpoint.manifest.crossEpisodeDependencies ?? []).toEqual([]);
+    });
+  });
+
+  describe("Unified prefix-steered compaction strategy (design/19)", () => {
+    it("clampCompactionKnobs deterministically clamps seqs, IDs, disjoint precedence, budgetProfile, and text bounds", () => {
+      const priorManifest: Pick<CheckpointManifest, "episodes" | "workingFacts"> = {
+        episodes: [
+          { id: "ep-1", title: "Scene", status: "open", summary: "Open.", anchors: [], seqRanges: [{ start: 1, end: 5 }], lastUpdatedTurn: 1 },
+          { id: "ep-2", title: "Loader", status: "open", summary: "Open.", anchors: [], seqRanges: [{ start: 6, end: 10 }], lastUpdatedTurn: 1 },
+        ],
+        workingFacts: [
+          { id: "FACT-01", subject: "s1", kind: "value", claim: "c1", epistemicStatus: "verified", sourceSeq: 2, lastConfirmedTurn: 1 },
+          { id: "FACT-02", subject: "s2", kind: "value", claim: "c2", epistemicStatus: "verified", sourceSeq: 4, lastConfirmedTurn: 1 },
+          { id: "FACT-03", subject: "s3", kind: "value", claim: "c3", epistemicStatus: "verified", sourceSeq: 6, lastConfirmedTurn: 1 },
+        ],
+      };
+      const shadowedSeqs = Array.from({ length: 20 }, (_, i) => i + 1);
+      const raw = {
+        openEpisodeIds: ["ep-1", "ep-unknown", "ep-1"],
+        candidateCloseIds: ["ep-1", "ep-2", "ep-ghost"], // ep-1 clashes with open -> open wins
+        nextMilestone: "A".repeat(220),
+        prioritySeqs: [999, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, -1],
+        activeArtifactPaths: [
+          "/app/scene.c",
+          "/app/scene.c",
+          "",
+          "/" + "x".repeat(250),
+          ...Array.from({ length: 15 }, (_, i) => `/app/f${i}.c`),
+        ],
+        budgetProfile: "fact-heavy" as const,
+        keepValueFactIds: ["FACT-01", "FACT-UNKNOWN"],
+        demoteToPointerIds: ["FACT-01", "FACT-02", "FACT-NOPE"], // FACT-01 stays in keepValue
+        retireFactIds: ["FACT-01", "FACT-02", "FACT-03", "FACT-99"], // only FACT-03 remains
+        extraNotesFocus: "B".repeat(210),
+      };
+
+      const clamped = clampCompactionKnobs(raw, { shadowedSeqs }, priorManifest, DEFAULT_POLICY);
+      expect(clamped.openEpisodeIds).toEqual(["ep-1"]);
+      expect(clamped.candidateCloseIds).toEqual(["ep-2"]);
+      expect(clamped.nextMilestone).toHaveLength(160);
+      expect(clamped.extraNotesFocus).toHaveLength(160);
+      expect(clamped.prioritySeqs).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+      expect(clamped.activeArtifactPaths).toHaveLength(12);
+      expect(clamped.activeArtifactPaths?.every((p) => p.length <= 200)).toBe(true);
+      expect(clamped.budgetProfile).toBe("fact-heavy");
+      expect(clamped.keepValueFactIds).toEqual(["FACT-01"]);
+      expect(clamped.demoteToPointerIds).toEqual(["FACT-02"]);
+      expect(clamped.retireFactIds).toEqual(["FACT-03"]);
+
+      // Invalid budgetProfile is rejected by parser and clamp
+      expect(parseSteeringKnobsResponse('{"budgetProfile":"unlimited"}')?.budgetProfile).toBeUndefined();
+      expect(
+        clampCompactionKnobs(
+          { budgetProfile: "invalid" as unknown as "balanced" },
+          { shadowedSeqs },
+          priorManifest,
+        ).budgetProfile,
+      ).toBeUndefined();
+    });
+
+    it("warm T2-Steer boosts prioritySeqs, retires steered facts, honors budgetProfile, and still runs independent JEV closureVerification on candidateCloseIds", async () => {
+      const priorManifest: CheckpointManifest = {
+        schemaVersion: 2,
+        episodes: [
+          { id: "ep-17", title: "Task #17", status: "open", summary: "Working on #17.", anchors: ["/app/scene.c"], seqRanges: [{ start: 1, end: 8 }], lastUpdatedTurn: 1 },
+        ],
+        instincts: [],
+        pinnedConstraints: [],
+        workingFacts: [
+          {
+            id: "FACT-01",
+            subject: "/app/old_const",
+            kind: "value",
+            claim: "old_val=0x1111",
+            epistemicStatus: "verified",
+            sourceSeq: 2,
+            producedByEpisode: "ep-17",
+            activeForEpisodes: ["ep-17"],
+            lastConfirmedTurn: 1,
+          },
+          {
+            id: "FACT-02",
+            subject: "/app/orig:sphere",
+            kind: "value",
+            claim: "sphere_center=(0,-0.5,-5) radius=1.2500",
+            epistemicStatus: "verified",
+            sourceSeq: 5,
+            producedByEpisode: "ep-17",
+            activeForEpisodes: ["ep-17"],
+            reDerivationTier: "high",
+            lastConfirmedTurn: 1,
+          },
+        ],
+      };
+
+      const span = buildFixtureSpan({
+        priorCheckpointText: "<compacted-summary>\nprior\n</compacted-summary>",
+        priorCheckpointManifest: {
+          schemaVersion: 2,
+          manifest: {
+            schemaVersion: 2,
+            episodes: priorManifest.episodes.map((e) => ({ id: e.id, status: e.status, lastUpdatedTurn: e.lastUpdatedTurn })),
+            instincts: [],
+            pinnedConstraints: [],
+            workingFacts: priorManifest.workingFacts!.map((f) => ({ ...f })),
+          },
+        },
+      });
+      // Inject a clean prior checkpoint text via serializeCheckpoint so parseCheckpoint round-trips FACT-01 & FACT-02.
+      const priorCkpt = (await import("../../src/memory/index.js")).serializeCheckpoint(priorManifest, 6_000, { workingFacts: true });
+      span.priorCheckpointText = priorCkpt.renderedText;
+      span.priorCheckpointManifest = priorCkpt.manifestArtifact;
+
+      const closureQuestions: string[] = [];
+      const jevBackend: JudgeBackend = {
+        id: "design19-jev",
+        capabilities: {
+          calibrated: true,
+          probability: true,
+          confidence: true,
+          independentQuestions: true,
+          batch: true,
+          structuredCriteria: true,
+          maxQuestions: 128,
+          maxOptions: 255,
+          maxLevels: 10,
+          stateTokenBudget: 32_000,
+        },
+        async complete(req: JudgeBackendRequest): Promise<JudgeBackendResponse> {
+          return {
+            answers: req.questions.map((q) => {
+              if (q.id.startsWith("close__")) {
+                closureQuestions.push(q.id);
+                // Independently REJECT premature closure proposed by candidateCloseIds!
+                return { id: q.id, kind: "choose" as const, value: "unresolved_work", confidence: 0.91, basis: "calibrated" as const };
+              }
+              if (q.kind === "rate") {
+                return { id: q.id, kind: "rate" as const, value: "high", levelIndex: 3, score: 0.75, confidence: 0.9, basis: "calibrated" as const };
+              }
+              if (q.kind === "choose") {
+                return { id: q.id, kind: "choose" as const, value: "ep-17", confidence: 0.9, basis: "calibrated" as const };
+              }
+              return { id: q.id, kind: "verify" as const, probability: 0.2, confidence: 0.85, basis: "calibrated" as const };
+            }),
+          };
+        },
+      };
+
+      const episodePrompts: string[] = [];
+      const primaryCalls: LlmGenerateRequest[] = [];
+      const orch = new OntoCompactOrchestrator({
+        policy: {
+          workingFacts: true,
+          jevProbes: { closureVerification: true, technicalAnchor: false, instinctConsolidation: false },
+        },
+        judgeBackend: jevBackend,
+        primaryLlm: {
+          async generate(req): Promise<LlmGenerateResponse> {
+            primaryCalls.push(req);
+            return {
+              text: JSON.stringify({
+                candidateCloseIds: ["ep-17"],
+                prioritySeqs: [20],
+                activeArtifactPaths: ["/app/scene.c"],
+                budgetProfile: "fact-heavy",
+                retireFactIds: ["FACT-01"],
+                keepValueFactIds: ["FACT-02"],
+                nextMilestone: "Verify L2 >= 0.99 render",
+              }),
+              usage: { inputTokens: 8_000, outputTokens: 160, cacheReadTokens: 7_600 },
+            };
+          },
+        },
+        coldLlm: {
+          async generate(req): Promise<LlmGenerateResponse> {
+            if (req.purpose === "pass0-cold") {
+              return {
+                text: JSON.stringify({
+                  episodes: [{ id: "ep-17", title: "Task #17", inclusionCriteria: "Scene work", status: "closed" }],
+                  priorEpisodeUpdates: [{ id: "ep-17", status: "closed" }],
+                  instinctGuidance: "Keep rules.",
+                }),
+              };
+            }
+            if (req.purpose === "pass2-episode") {
+              episodePrompts.push(req.messages[0]!.content.map((b) => (b.type === "text" ? b.text : "")).join(""));
+              return {
+                text: JSON.stringify({
+                  title: "Task #17",
+                  status: "closed",
+                  summary: "Attempted closure.",
+                  anchors: ["/app/scene.c"],
+                  workingFacts: [],
+                }),
+              };
+            }
+            return { text: JSON.stringify({ instincts: [] }) };
+          },
+        },
+        now: () => span.lastActivityTime + 30_000,
+      });
+
+      const res = await orch.compact(span, { cacheState: "warm" });
+      expect(primaryCalls.map((c) => c.purpose)).toEqual(["steering-t2"]);
+      expect(res.steering.status).toBe("applied");
+      expect(res.steering.appliedKnobs.prioritySeqs).toEqual([20]);
+      expect(res.steering.appliedKnobs.retireFactIds).toEqual(["FACT-01"]);
+      expect(res.steering.appliedKnobs.keepValueFactIds).toEqual(["FACT-02"]);
+      // Priority seq 12 boosted as TECH-ANCHOR in Pass-2 prompt + milestone/artifact forwarded
+      expect(episodePrompts[0]).toContain("TECH-ANCHOR");
+      expect(episodePrompts[0]).toContain("Verify L2 >= 0.99 render");
+      expect(episodePrompts[0]).toContain("/app/scene.c");
+      // Independent JEV closureVerification STILL audited ep-17 and reopened it!
+      expect(closureQuestions).toContain("close__ep-17");
+      expect(res.checkpoint.manifest.episodes.find((e) => e.id === "ep-17")?.status).toBe("open");
+      expect(res.diagnosticReceipt.probeActivity?.closuresReopened).toBe(1);
+      // FACT-01 retired with steered_retire; FACT-02 preserved active
+      expect(res.checkpoint.manifest.workingFacts?.map((f) => f.id)).toEqual(["FACT-02"]);
+      const archivedF1 = res.checkpoint.manifest.archivedWorkingFacts?.find((f) => f.id === "FACT-01");
+      expect(archivedF1?.state).toBe("retired");
+      expect(archivedF1?.reason).toBe("steered_retire");
+    });
+
+    it("contains zero legacy monolithic Hot Pass-2 symbols anywhere under src/", () => {
+      const banned = /\b(?:runHotPass2|buildHotPass2SpotlightPrompt|parseHotPass2Response|HotPass2FallbackReason)\b/;
+      const hits: string[] = [];
+      const walk = (dir: string) => {
+        for (const entry of readdirSync(dir)) {
+          const full = path.join(dir, entry);
+          if (statSync(full).isDirectory()) walk(full);
+          else if (entry.endsWith(".ts")) {
+            const text = readFileSync(full, "utf8");
+            if (banned.test(text)) hits.push(path.relative(process.cwd(), full));
+          }
+        }
+      };
+      walk(path.resolve(process.cwd(), "src"));
+      expect(hits).toEqual([]);
+    });
+  });
+});

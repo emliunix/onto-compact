@@ -177,7 +177,7 @@ async function main(): Promise<void> {
     }
     const events = await loadSessionEventsViaProjector(
       sessionAbs,
-      path.resolve(repoRoot, "dist/projector.js"),
+      path.resolve(repoRoot, "dist/projection/projector.js"),
     );
     backend = new RetrievalBackend(buildRenderedSession(events));
     console.log(`retrieval backend: ${events.length} events, seq ${backend.minSeq}..${backend.maxSeq}`);

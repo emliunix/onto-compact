@@ -14,9 +14,13 @@ import type {
   CategoryModelPolicy,
   CategorySectionFlags,
   CompactionDiagnosticReceipt,
+  CompactionKnobs,
+  CompactionSteeringMode,
+  CompactionSteeringStatus,
   JevUsageStats,
   LlmTaskCategory,
   ModelRoute,
+  WorkingFactLintDropSummary,
 } from "onto-compact";
 import type { CategoryTransportUsageMap, ModelUsageEntry, TransportUsage } from "./llm-adapter.js";
 
@@ -47,6 +51,17 @@ export interface PluginReceiptProbeActivity {
   workingFactsDemotedToPointer: number;
   workingFactsRetired: number;
   workingFactsLintDropped: number;
+  userScopeDowngrades?: number;
+  userSpecConflictsDropped?: number;
+  workingFactsBeliefRevisionCalls?: number;
+  workingFactsBeliefArchived?: number;
+  workingFactsLintDrops?: WorkingFactLintDropSummary[];
+}
+
+export interface PluginReceiptSteering {
+  status: CompactionSteeringStatus;
+  appliedKnobs: CompactionKnobs;
+  fallbackReason?: string;
 }
 
 /**
@@ -59,6 +74,7 @@ export interface PluginStartupConfig {
   maxExtraNotesTokens?: number;
   workingFacts: boolean;
   maxWorkingFactsTokens?: number;
+  steering?: CompactionSteeringMode;
   jevProbes: {
     closureVerification: boolean;
     technicalAnchor: boolean;
@@ -119,6 +135,8 @@ export interface PluginReceipt {
   policyFlags: PluginReceiptPolicyFlags;
   /** Optional probe and Track 3 activity counters forwarded from the core diagnostic receipt. */
   probeActivity?: PluginReceiptProbeActivity;
+  /** Warm-prefix `T2-Steer` knob steering outcome (design/19). */
+  steering?: PluginReceiptSteering;
   invariants: Record<"INV-01" | "INV-02" | "INV-03" | "INV-04" | "INV-05" | "INV-06", number>;
   durationMs: number;
 }
@@ -144,9 +162,51 @@ export interface BuildPluginReceiptInput {
   categoryFlags: CategorySectionFlags;
   policyFlags?: PluginReceiptPolicyFlags;
   probeActivity?: PluginReceiptProbeActivity;
+  steering?: PluginReceiptSteering;
   invariants: PluginReceipt["invariants"];
   durationMs: number;
   now?: () => number;
+}
+
+const MAX_RECEIPT_LINT_DROPS = 10;
+
+function normalizePluginProbeActivity(
+  raw: PluginReceiptProbeActivity,
+): PluginReceiptProbeActivity {
+  const out: PluginReceiptProbeActivity = {
+    technicalAnchorCards: raw.technicalAnchorCards,
+    stage1ATechOverrides: raw.stage1ATechOverrides,
+    closureVerificationCalls: raw.closureVerificationCalls,
+    closuresReopened: raw.closuresReopened,
+    instinctConsolidationCalls: raw.instinctConsolidationCalls,
+    extraNotesPruneCalls: raw.extraNotesPruneCalls,
+    workingFactsAuthored: raw.workingFactsAuthored,
+    workingFactsDemotedToPointer: raw.workingFactsDemotedToPointer,
+    workingFactsRetired: raw.workingFactsRetired,
+    workingFactsLintDropped: raw.workingFactsLintDropped,
+  };
+  if (raw.userScopeDowngrades !== undefined) {
+    out.userScopeDowngrades = raw.userScopeDowngrades;
+  }
+  if (raw.userSpecConflictsDropped !== undefined) {
+    out.userSpecConflictsDropped = raw.userSpecConflictsDropped;
+  }
+  if (raw.workingFactsBeliefRevisionCalls !== undefined) {
+    out.workingFactsBeliefRevisionCalls = raw.workingFactsBeliefRevisionCalls;
+  }
+  if (raw.workingFactsBeliefArchived !== undefined) {
+    out.workingFactsBeliefArchived = raw.workingFactsBeliefArchived;
+  }
+  if (Array.isArray(raw.workingFactsLintDrops) && raw.workingFactsLintDrops.length > 0) {
+    out.workingFactsLintDrops = raw.workingFactsLintDrops
+      .slice(0, MAX_RECEIPT_LINT_DROPS)
+      .map((d) => ({
+        subject: d.subject,
+        sourceSeq: d.sourceSeq,
+        missingLiterals: [...d.missingLiterals],
+      }));
+  }
+  return out;
 }
 
 export function buildPluginReceipt(input: BuildPluginReceiptInput): PluginReceipt {
@@ -225,7 +285,20 @@ export function buildPluginReceipt(input: BuildPluginReceiptInput): PluginReceip
         instinctConsolidation: input.policyFlags?.jevProbes.instinctConsolidation === true,
       },
     },
-    ...(input.probeActivity !== undefined ? { probeActivity: { ...input.probeActivity } } : {}),
+    ...(input.probeActivity !== undefined
+      ? { probeActivity: normalizePluginProbeActivity(input.probeActivity) }
+      : {}),
+    ...(input.steering !== undefined
+      ? {
+          steering: {
+            status: input.steering.status,
+            appliedKnobs: { ...input.steering.appliedKnobs },
+            ...(input.steering.fallbackReason !== undefined
+              ? { fallbackReason: input.steering.fallbackReason }
+              : {}),
+          },
+        }
+      : {}),
     invariants: { ...input.invariants },
     durationMs: input.durationMs,
   };
@@ -278,6 +351,7 @@ export function writePluginStartupConfig(
     ...(config.maxWorkingFactsTokens !== undefined
       ? { maxWorkingFactsTokens: config.maxWorkingFactsTokens }
       : {}),
+    ...(config.steering !== undefined ? { steering: config.steering } : {}),
     jevProbes: {
       closureVerification: config.jevProbes.closureVerification === true,
       technicalAnchor: config.jevProbes.technicalAnchor === true,

@@ -1,0 +1,16 @@
+schema_version: 1
+kind: document-contract
+document:
+  path: design/19-unified-prefix-steered-compaction.md
+  kind: design
+  depends_on:
+    - constitution.md
+    - docs/principles.md
+    - docs/tech-inventory.md
+    - design/14-task-taxonomy-and-model-policy.md
+    - design/16-kg-ontology-ranking-and-jev-conditioning.md
+    - design/17-working-facts-and-experience-pointers.md
+    - design/18-provenance-authority-and-working-fact-revision.md
+commands:
+  - uv run --group test python -m pytest -q
+evidence_level: E1

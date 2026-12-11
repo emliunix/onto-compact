@@ -1,0 +1,11 @@
+# memory — properties
+
+> Stable ids; each falsifiable.
+
+- **P-memory-01**: `serializeCheckpoint` followed by `parseCheckpoint(text, { manifest })` round-trips every `InstinctRecord`, `EpisodeRecord`, `PinnedConstraint`, and opt-in `WorkingFactRecord` field losslessly, never throws on corrupt or legacy inputs, and keeps `renderedText` free of manifest blocks and within `maxCheckpointTokens`.
+- **P-memory-02**: Instinct lifecycle enforces supersession audit non-resurrection, in-place narrowing with stale-premise cleanup, scope-keyed collision-free consolidation, applicability filtering, and severity-ranked capacity eviction (provisional first, non-provisional `user` requirements protected over `session` notes).
+- **P-memory-03**: Pinned-constraint scoping keeps global safety/privacy rules rendered across episode closure while moving closed episode-local and expired pins out-of-band, running before capacity eviction.
+- **P-memory-04**: Anchor and UUID hygiene preserves deep paths ahead of strict parents, expands unambiguous recurring dashed UUIDs while keeping short git SHAs intact, canonicalizes `~/` paths only from evidenced home prefixes, and preserves coherent `appliesWhile`/`recheckWhen` across merges.
+- **P-memory-05**: Track 3 `WorkingFactRecord` lifecycle enforces consumer-governed survival/retirement/re-materialization, deterministic `sourceSeq` provenance linting, and graceful `value -> pointer` demotion at `yieldRank 25` while staying byte-identical when disabled.
+- **P-memory-06**: Out-of-band manifest preference (`journal` > `embedded` > `legacy-fallback`) reports `manifestSource`, measures manifest bytes outside `maxCheckpointTokens`, and enforces `assertShrinkInvariant`.
+- **P-memory-07**: Working-Fact projection uses monotonic `seq` recency (`lastConfirmedSeq`/`sourceSeq`, breaking `turn === 1` ties), restricts `value -> pointer` demotion to cheap source/text files via `isCheapPointerDemotable` (protecting high-tier and binary-backed facts), evicts by Landlord utility + MMR redundancy, supports `supersedesId` and two-stage blocked belief revision (`findWorkingFactCandidatePairs` / `applyWorkingFactBeliefRevision`), and normalizes `:line`/scientific/half-ULP literals plus `extraEvidenceTexts` in `lintWorkingFactsProvenance`.

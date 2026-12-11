@@ -60,7 +60,7 @@ def recording_events(path: Path) -> list[dict[str, Any]]:
 
 def project_counts(recording: Path, start: int, end: int) -> dict[str, int]:
     script = r"""
-import { loadDshSessionFile, projectSessionSpan } from "./dist/projector.js";
+import { loadDshSessionFile, projectSessionSpan } from "./dist/projection/projector.js";
 const session = loadDshSessionFile(process.argv[1]);
 const span = projectSessionSpan(session, {
   startSeq: Number(process.argv[2]),

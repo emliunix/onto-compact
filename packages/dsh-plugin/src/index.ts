@@ -26,6 +26,7 @@ import {
   assertShrinkInvariant,
   buildManifestJournalRecord,
   createConfiguredJevBackend,
+  DEFAULT_POLICY,
   estimateTextTokens,
   OntoCompactOrchestrator,
   parseCheckpoint,
@@ -33,11 +34,13 @@ import {
 } from "onto-compact";
 import type {
   CacheLifecyclePolicy,
+  CacheState,
   CategoryModelPolicy,
   CategorySectionFlags,
   CheckpointManifestArtifact,
-  JevProbeFlags,
+  CompactionSteeringMode,
   DshEvent,
+  JevProbeFlags,
   LlmTaskCategory,
   ModelRoute,
   ProjectedSpan,
@@ -134,6 +137,7 @@ export const ONTO_COMPACT_CONFIG_KEYS: {
   readonly maxExtraNotesTokens: z<number | undefined, number | undefined>;
   readonly workingFacts: z<boolean | undefined, boolean>;
   readonly maxWorkingFactsTokens: z<number | undefined, number | undefined>;
+  readonly steering: z<CompactionSteeringMode | undefined, CompactionSteeringMode>;
   readonly jevProbes: z<Partial<JevProbeFlags> | undefined, JevProbeFlags | undefined>;
   readonly maxContentTokens: z<number | undefined, number>;
   readonly diagnosticsDir: z<string | undefined, string>;
@@ -152,6 +156,7 @@ export const ONTO_COMPACT_CONFIG_KEYS: {
     number | undefined,
     number | undefined
   >,
+  steering: z.union(["auto", "off"]).default("auto"),
   jevProbes: z.union([jevProbesSchema, z.const(undefined)]) as unknown as z<
     Partial<JevProbeFlags> | undefined,
     JevProbeFlags | undefined
@@ -202,6 +207,7 @@ export type OntoCompactWholeConfig = BasicCompactionConfig & {
   maxExtraNotesTokens?: number | undefined;
   workingFacts: boolean;
   maxWorkingFactsTokens?: number | undefined;
+  steering: CompactionSteeringMode;
   jevProbes?: JevProbeFlags | undefined;
   maxContentTokens: number;
   diagnosticsDir: string;
@@ -216,6 +222,7 @@ export interface OntoCompactConfig {
   maxExtraNotesTokens?: number | undefined;
   workingFacts: boolean;
   maxWorkingFactsTokens?: number | undefined;
+  steering?: CompactionSteeringMode;
   jevProbes?: JevProbeFlags | undefined;
   maxContentTokens: number;
   diagnosticsDir: string;
@@ -231,6 +238,7 @@ export interface OntoCompactResolvedConfig {
   readonly maxExtraNotesTokens?: number | undefined;
   readonly workingFacts: boolean;
   readonly maxWorkingFactsTokens?: number | undefined;
+  readonly steering: CompactionSteeringMode;
   readonly jevProbes?: JevProbeFlags | undefined;
   readonly maxContentTokens: number;
   readonly diagnosticsDir: string;
@@ -281,6 +289,7 @@ export function resolvePluginConfig(
     maxExtraNotesTokens,
     workingFacts,
     maxWorkingFactsTokens,
+    steering,
     jevProbes,
     maxContentTokens,
     diagnosticsDir,
@@ -300,6 +309,7 @@ export function resolvePluginConfig(
       ...(typeof maxExtraNotesTokens === "number" ? { maxExtraNotesTokens } : {}),
       workingFacts: workingFacts === true,
       ...(typeof maxWorkingFactsTokens === "number" ? { maxWorkingFactsTokens } : {}),
+      steering: steering === "off" ? "off" : "auto",
       ...(jevProbes !== undefined ? { jevProbes: { ...jevProbes } } : {}),
       maxContentTokens,
       diagnosticsDir,
@@ -376,6 +386,7 @@ export class OntoCompactEngine extends BasicCompactionEngine {
         ...(resolved.plugin.maxWorkingFactsTokens !== undefined
           ? { maxWorkingFactsTokens: resolved.plugin.maxWorkingFactsTokens }
           : {}),
+        steering: resolved.plugin.steering,
         jevProbes: {
           closureVerification: resolved.plugin.jevProbes?.closureVerification === true,
           technicalAnchor: resolved.plugin.jevProbes?.technicalAnchor === true,
@@ -430,12 +441,35 @@ export class OntoCompactEngine extends BasicCompactionEngine {
       T4: this.pluginConfig.models?.reasoning ?? sessionRoute,
     };
 
+    const toolHistory =
+      typeof (session as { toolHistory?: () => unknown }).toolHistory === "function"
+        ? (session as { toolHistory: () => import("@deepseek-ai/dsh-llm").GenerateOptions["toolHistory"] }).toolHistory()
+        : undefined;
+    const routedReasoningEffort = session.requestHeader()?.config?.reasoningEffort;
+    const warmPrefix =
+      input.messages.length > 0
+        ? {
+            messages: input.messages,
+            ...(input.tools !== undefined ? { tools: input.tools } : {}),
+            ...(toolHistory !== undefined ? { toolHistory } : {}),
+            ...(routedReasoningEffort !== undefined ? { reasoningEffort: routedReasoningEffort } : {}),
+          }
+        : undefined;
+
     const transport = createHookLlmClient((this.ctx as Context & { llm: import("@deepseek-ai/dsh-llm").LlmRuntime }).llm, {
       categoryRoutes,
       sessionId: session.id as unknown as string,
       maxTokens: AUTHORING_CAP,
       reasoningEffort: "low",
+      ...(warmPrefix !== undefined ? { warmPrefix } : {}),
     });
+    const cacheTtlMs = DEFAULT_POLICY.cacheTtlMs;
+    const cacheState: CacheState =
+      input.messages.length > 0 &&
+      (span.lastActivityTime <= 0 || startedAt - span.lastActivityTime <= cacheTtlMs)
+        ? "warm"
+        : "cold";
+
     const policy: Partial<CacheLifecyclePolicy> = {
       provider: categoryRoutes.T2.provider,
       model: categoryRoutes.T2.model,
@@ -445,6 +479,7 @@ export class OntoCompactEngine extends BasicCompactionEngine {
         summary: categoryRoutes.T3,
         reasoning: categoryRoutes.T4,
       },
+      steering: this.pluginConfig.steering,
       maxCheckpointTokens: this.pluginConfig.maxContentTokens,
       ...(hasAnyFlag(this.pluginConfig.categories)
         ? { categorySections: { ...this.pluginConfig.categories } }
@@ -474,7 +509,7 @@ export class OntoCompactEngine extends BasicCompactionEngine {
     });
 
     const result = await orchestrator.compact(span, {
-      mode: "cold",
+      cacheState,
       triggerKind: "manual",
       compactionId: liveCompactionId(session),
       ...(signal ? { signal } : {}),
@@ -577,6 +612,13 @@ export class OntoCompactEngine extends BasicCompactionEngine {
         },
       },
       ...(probeActivity !== undefined ? { probeActivity } : {}),
+      steering: {
+        status: result.steering.status,
+        appliedKnobs: { ...result.steering.appliedKnobs },
+        ...(result.steering.fallbackReason !== undefined
+          ? { fallbackReason: result.steering.fallbackReason }
+          : {}),
+      },
       invariants: scan.counts,
       durationMs: Date.now() - startedAt,
     });

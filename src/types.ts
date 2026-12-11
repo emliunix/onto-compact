@@ -1,12 +1,239 @@
 import type { JudgeBackend } from "deepclause-sdk";
 
-import type {
-  CategoryBudgetOverrides,
-  CategorySectionFlags,
-  CategorySpendMeasurement,
-  CheckpointCategorySections,
-} from "./category-budget.js";
-import type { CategoryOntology } from "./category-ontology.js";
+// ---------------------------------------------------------------------------
+// Category Budget & Ontology Data Types (pure leaf shapes; behavior lives in src/categories/)
+// ---------------------------------------------------------------------------
+
+/** The design/05 v2 content categories. */
+export type CategoryId =
+  | "verdicts"
+  | "verdicts-boilerplate"
+  | "episodes"
+  | "handles"
+  | "pins"
+  | "intent"
+  | "dead-end"
+  | "open-loops"
+  | "env-facts"
+  | "lexicon";
+
+/**
+ * How much weight a row may carry: `ablation-backed` (measured deletion cost),
+ * `density-inferred` (transcript supply plus a cross-arm corroboration), `provisional`
+ * (supply only — expires when the category experiments grade it).
+ */
+export type EvidenceGrade = "ablation-backed" | "density-inferred" | "provisional";
+
+/** The design/04 experiment categories: no lane today, flags off by default. */
+export type ExperimentalCategoryId = "intent" | "dead-end" | "open-loops" | "env-facts" | "lexicon";
+
+/** The categories the serializer already emits. */
+export type ResidentCategoryId = Exclude<CategoryId, ExperimentalCategoryId>;
+
+export interface CategoryBudgetRow {
+  id: CategoryId;
+  /** Ceiling in tokens at the content-only cap. Never a fill target. */
+  tokens: number;
+  evidenceGrade: EvidenceGrade;
+  /** True when the checkpoint serializer emits this lane today. */
+  resident: boolean;
+  /**
+   * design/03 yield position: lower yields earlier. Closed-episode narrative is the measured
+   * first-to-yield resident; verdict cores, pin directives and episode headers are last.
+   */
+  yieldRank: number;
+}
+
+export type CategoryBudgetOverrides = Partial<Record<CategoryId, number>>;
+
+export interface ResolvedCategoryBudget {
+  /** The content-only cap the rows are expressed against. */
+  cap: number;
+  rows: readonly CategoryBudgetRow[];
+  byId: Readonly<Record<CategoryId, CategoryBudgetRow>>;
+  /** Sum of every row's ceiling. */
+  allocated: number;
+  /** `cap - allocated`: negative means the table over-allocates the cap. */
+  unallocated: number;
+}
+
+/** Per-lane feature flags. Every lane is off unless a caller turns it on. */
+export interface CategorySectionFlags {
+  intent?: boolean;
+  deadEnd?: boolean;
+  openLoops?: boolean;
+  envFacts?: boolean;
+  lexicon?: boolean;
+}
+
+/** The lane content a checkpoint manifest may carry. Prose only; no metadata rides along. */
+export interface CheckpointCategorySections {
+  intent?: string[];
+  deadEnd?: string[];
+  openLoops?: string[];
+  envFacts?: string[];
+  lexicon?: string[];
+}
+
+export interface CategorySectionSpec {
+  id: ExperimentalCategoryId;
+  /** The `CheckpointCategorySections` / `CategorySectionFlags` key for this lane. */
+  key: keyof CategorySectionFlags & keyof CheckpointCategorySections;
+  /** The rendered body heading; the parser keys off this exact string. */
+  heading: string;
+  /** Ascending render order among the experimental lanes. */
+  order: number;
+}
+
+export interface CategorySpendMeasurement {
+  /** Framed checkpoint tokens the measurement covers. */
+  total: number;
+  byCategory: Record<CategoryId, number>;
+  /** Wrapper and section headings: real output cost that owns no budget row. */
+  structural: number;
+  /** Rows whose measured spend exceeds their ceiling, in yield order. */
+  overCeiling: CategoryId[];
+}
+
+export interface IntentVersion {
+  /** Stable id, `INTENT-01`-style. */
+  id: string;
+  /**
+   * One line naming the outcome whose achievement would let the session end. A success
+   * condition, never an activity summary.
+   */
+  statement: string;
+  /** Seq of the owner message that stated this version. */
+  evidenceSeq: number;
+  /** The intent version that replaced this one; absent while this version is current. */
+  supersededBy?: string;
+  /** Seq of the restating owner message that created the supersession edge. */
+  supersededAtSeq?: number;
+  /** What changed, in one clause; the only lineage content that renders. */
+  delta?: string;
+  /**
+   * The ordering the owner actually gave when two pulls compete, verbatim-pinned where
+   * paraphrase loses force.
+   */
+  priorityNote?: string;
+}
+
+export interface IntentFrame {
+  current: IntentVersion;
+  /** Superseded versions, oldest first. Bookkeeping; only the newest delta renders. */
+  lineage: IntentVersion[];
+}
+
+/** The transcript evidence classes a scar can come from. */
+export type ScarFailureClass = "tool-error" | "owner-corrected" | "abandoned";
+
+export interface ScarTuple {
+  /** Stable id, `SCAR-01`-style. */
+  id: string;
+  /** The approach already tried, as the evidence names it. */
+  approach: string;
+  /** WHICH way it died. Load-bearing: a tuple without it is keyword noise and is dropped. */
+  whyDead: string;
+  /** Seq of the evidence that killed it. */
+  evidenceSeq: number;
+  failureClass: ScarFailureClass;
+  /**
+   * WS-B hybrid accounting: what this content costs as a full instinct line (the measured
+   * boilerplate tax) against the tuple it occupies instead. Recorded per scar so the
+   * size-stratified analysis reads the crossing point off the arms instead of assuming it.
+   */
+  promotedCostTokens?: number;
+  tupleCostTokens?: number;
+}
+
+/** The small state machine: a resolved loop must leave the budget, not linger in it. */
+export type OpenLoopState = "awaiting" | "blocked" | "answered" | "expired";
+
+/** Counterparty is typed because the unblock condition and the reader's action differ by kind. */
+export type CounterpartyClass =
+  | "owner"
+  | "external-service"
+  | "agent-session"
+  | "machine-condition";
+
+export interface OpenLoop {
+  /** Stable id, `LOOP-01`-style. */
+  id: string;
+  /** What is awaited, as the evidence names it. */
+  awaited: string;
+  counterparty: CounterpartyClass;
+  /** The event that unblocks. Load-bearing: a loop without it is dropped. */
+  unblockCondition: string;
+  /** Seq at which the wait began. */
+  openedAtSeq: number;
+  state: OpenLoopState;
+  /** When blocked: the blocking condition's evidence seq. */
+  blockedAtSeq?: number;
+  /** When answered or expired: the seq of the resolving evidence. */
+  resolvedAtSeq?: number;
+  /**
+   * Loose reference to the episode the loop serves. A reference, never containment: a loop
+   * outlives the episode it was opened inside, which is the whole structural point.
+   */
+  episodeId?: string;
+}
+
+export interface FactConflict {
+  /** The value the other source carries. */
+  otherValue: string;
+  /** Seq at which the other value was observed. */
+  otherObservedAtSeq: number;
+  /** Which source carried it, as the evidence names it. */
+  otherSource: string;
+}
+
+export interface EnvFact {
+  /** Stable id, `FACT-01`-style. */
+  id: string;
+  /** The fact, stated as state rather than as a rule about action. */
+  fact: string;
+  /** Seq at which it was observed. Staleness is computed at read time, never authored. */
+  observedAtSeq: number;
+  /**
+   * The command or probe that re-checks the fact. Load-bearing: a fact whose expiry is
+   * checkable is a fact whose lifecycle is computed, and a record without a handle is dropped.
+   */
+  verificationHandle: string;
+  /** The subject token conflict detection keys on (package, service, host, path). */
+  subject?: string;
+  /** The observed value for `subject`, when the fact is a version/state reading. */
+  value?: string;
+  /**
+   * First-class, and the reason the fact is resident at all: a fact whose sources agree is
+   * searchable and stays out of the budget.
+   */
+  conflict?: FactConflict;
+}
+
+export interface LexiconEntry {
+  /** Stable id, `LEX-01`-style. */
+  id: string;
+  /** The token the owner says. */
+  term: string;
+  /** The entity the transcript names. Load-bearing: an alias with no referent teaches nothing. */
+  referent: string;
+  /** One-line gloss; optional because the alias map is keyword infrastructure, not knowledge. */
+  gloss?: string;
+  evidenceSeq: number;
+  /**
+   * Handle-riding audit result. A term whose referent is already carried by a checkpoint handle
+   * needs no second residency and is excluded from the budget.
+   */
+  handleRiding?: boolean;
+}
+
+export interface CategoryOntology {
+  intent?: IntentFrame;
+  scars?: ScarTuple[];
+  openLoops?: OpenLoop[];
+  envFacts?: EnvFact[];
+  lexicon?: LexiconEntry[];
+}
 
 // ---------------------------------------------------------------------------
 // DSH Session v4 Event Types
@@ -277,7 +504,7 @@ export interface Pass0Ontology {
   episodes: EpisodeDefinition[];
   priorEpisodeUpdates: PriorEpisodeUpdate[];
   instinctGuidance: string;
-  mode: CompactionMode;
+  cacheState: CacheState;
 }
 
 // ---------------------------------------------------------------------------
@@ -376,7 +603,7 @@ export interface ModelRoute {
  * active session route (`T2`) or `coldSummarizer` (`T3`/`T4`).
  */
 export interface CategoryModelPolicy {
-  /** T2: prefix-reusing full-context synthesis (`pass0-hot`, `pass2-hot`, `pass3-hot`, `diag-critique`). */
+  /** T2: prefix-reusing full-context steering & diagnostics (`steering-t2`, `pass3-hot`, `diag-critique`). */
   readonly prefix?: ModelRoute;
   /** T3: prefix-free compact summarization (`pass2-episode`, `pass2-categories`). */
   readonly summary?: ModelRoute;
@@ -422,6 +649,8 @@ export interface JevScanStats {
   windowFailures1B?: number;
   /** First window-failure error message (bounded), so the cause is never silent. */
   windowFailureDetail?: string;
+  /** Count of Stage 1A low/noise cards protected by `technicalAnchor` payload detection (design/16 P1-1). */
+  stage1ATechOverrides?: number;
 }
 
 export interface Pass1ScanResult {
@@ -558,8 +787,12 @@ export interface WorkingFactRecord {
   producedByEpisode?: string;
   activeForEpisodes?: string[];
   supersededBy?: string;
+  /** Optional explicit prior Working Fact ID replaced by this incoming fact during merge (design/18). */
+  supersedesId?: string;
   reDerivationTier?: ReDerivationTier;
   lastConfirmedTurn: number;
+  /** Monotonic event-seq clock updated on refresh/confirmation (design/18). */
+  lastConfirmedSeq?: number;
 }
 
 export interface SlimWorkingFactMeta {
@@ -575,6 +808,75 @@ export interface SlimWorkingFactMeta {
   supersededBy?: string;
   reDerivationTier?: ReDerivationTier;
   lastConfirmedTurn: number;
+  lastConfirmedSeq?: number;
+}
+
+/** Bounded provenance-lint drop summary emitted on diagnostic receipts (design/18). */
+export interface WorkingFactLintDropSummary {
+  subject: string;
+  sourceSeq: number;
+  missingLiterals: string[];
+}
+
+/** Canonical candidate Working-Fact pair blocked for JEV belief revision (design/18). */
+export interface WorkingFactCandidatePair {
+  olderId: string;
+  newerId: string;
+  /** Composite overlap score from candidate blocking. */
+  overlapScore?: number;
+  /** Blocker score alias equal to `overlapScore` when produced by `findWorkingFactCandidatePairs`. */
+  score?: number;
+  /** Shared distinctive features/tokens driving candidate pairing. */
+  sharedTokens?: string[];
+  /** Distinctive shared features (hex/path/symbol) from `findWorkingFactCandidatePairs`. */
+  sharedFeatures?: string[];
+  /** Lexical Jaccard overlap over content tokens. */
+  tokenJaccard?: number;
+}
+
+export type WorkingFactRevisionAction =
+  | "supersedes"
+  | "redundant_duplicate"
+  | "contradicts"
+  | "independent";
+
+export type WorkingFactBeliefRevisionAction = WorkingFactRevisionAction;
+
+export interface WorkingFactRevisionDecision {
+  olderId: string;
+  newerId: string;
+  action: WorkingFactRevisionAction;
+  confidence: number;
+}
+
+export type WorkingFactBeliefRevisionDecision = WorkingFactRevisionDecision;
+
+export interface UserSpecConflictDecision {
+  id: string;
+  probability: number;
+  dropped: boolean;
+}
+
+export type UserSpecConflictResult =
+  | { unavailable: true; reason: string }
+  | {
+      kept: InstinctRecord[];
+      droppedIds: string[];
+      decisions: UserSpecConflictDecision[];
+      calls: number;
+      questions: number;
+      latencyMs: number;
+      usage?: JevUsageStats;
+    };
+
+export interface WorkingFactBeliefRevisionResult {
+  decisions: WorkingFactRevisionDecision[];
+  calls: number;
+  questions: number;
+  latencyMs: number;
+  /** Pairs retained after the top-24 cap and the witness-state fit. */
+  pairsConsidered: number;
+  usage?: JevUsageStats;
 }
 
 /** Out-of-band archived Working Fact (superseded or retired on consumer closure); never rendered unless reopened. */
@@ -589,6 +891,8 @@ export interface ArchivedWorkingFact {
   activeForEpisodes?: string[];
   state: "superseded" | "retired";
   supersededBy?: string;
+  /** Optional retirement reason (e.g. `"steered_retire"` under design/19). */
+  reason?: string;
   archivedAtTurn: number;
 }
 
@@ -853,20 +1157,54 @@ export interface InstinctMergeStats {
 // Policy, Lifecycle, LLM Wire Parity & Orchestrator
 // ---------------------------------------------------------------------------
 
-export type CompactionMode = "hot" | "cold";
+export type CacheState = "warm" | "cold";
 export type CompactionTrigger =
   | "hot-burst"
   | "pre-ttl-idle"
   | "cold-wake"
   | "context-overflow";
 
+export type CompactionKnobBudgetProfile = "fact-heavy" | "balanced" | "rule-heavy";
+
+export type CompactionSteeringMode = "auto" | "off";
+
+export type CompactionSteeringStatus =
+  | "applied"
+  | "skipped_cold"
+  | "fallback_neutral"
+  | "disabled";
+
+/**
+ * Typed warm-prefix steering knobs emitted by `T2-Steer` (design/19).
+ * Every field is optional; all fields are strictly clamped deterministically before use.
+ */
+export interface CompactionKnobs {
+  openEpisodeIds?: string[];
+  candidateCloseIds?: string[];
+  nextMilestone?: string;
+  prioritySeqs?: number[];
+  activeArtifactPaths?: string[];
+  budgetProfile?: CompactionKnobBudgetProfile;
+  retireFactIds?: string[];
+  keepValueFactIds?: string[];
+  demoteToPointerIds?: string[];
+  extraNotesFocus?: string;
+}
+
+/** Out-of-band steering execution outcome recorded on diagnostic and plugin receipts (design/19). */
+export interface CompactionSteeringResult {
+  status: CompactionSteeringStatus;
+  appliedKnobs: CompactionKnobs;
+  fallbackReason?: string;
+  latencyMs?: number;
+  usage?: DshUsage;
+}
+
 export interface CacheLifecyclePolicy {
   provider: string;
   model: string;
   cacheTtlMs: number;
   idleLeadMs: number;
-  /** Safety margin before cache TTL expiry for Hot Pass 2 prefix-reusing synthesis. */
-  hotPass2SafetyMarginMs: number;
   pass3SafetyMarginMs: number;
   idleFloorTokens: number;
   pressureTokens: number;
@@ -878,15 +1216,16 @@ export interface CacheLifecyclePolicy {
   };
   coldWakeTimeoutMs: number;
   /**
-   * Abort Hot Pass 2 once real work exceeds this bound, then fall back to Cold. The logical
-   * compaction clock does not observe this; only elapsed wall time does.
-   */
-  hotPass2TimeoutMs: number;
-  /**
-   * Real elapsed Pass 2 work past which optional Pass 3 / consolidation is skipped. Essential
-   * Cold synthesis, JEV, recovery, pins, and the shrink check are never skipped for this budget.
+   * Real elapsed Pass 2 work past which optional consolidation is skipped. Essential
+   * synthesis, JEV, recovery, pins, and the shrink check are never skipped for this budget.
    */
   hotFallbackWorkBudgetMs: number;
+  /**
+   * Warm-prefix `T2-Steer` knob steering mode (design/19).
+   * `"auto"` (default) runs `T2-Steer` when `cacheState === "warm"` and skips when `"cold"`.
+   * `"off"` disables `T2-Steer` even when `cacheState === "warm"`.
+   */
+  steering?: CompactionSteeringMode;
   maxInstincts: number;
   /** Maximum retained episodes across multi-compaction merges (default 8). */
   maxEpisodes?: number;
@@ -964,12 +1303,24 @@ export interface CacheLifecyclePolicy {
 export interface CompactionPlan {
   shouldCompact: boolean;
   trigger: CompactionTrigger;
-  mode: CompactionMode;
+  cacheState: CacheState;
   retainTokens: number;
   transactionOwner: "current-turn" | null;
   stability: "whole-surface" | "selected-span";
   reason: string;
 }
+
+export type LlmCallPurpose =
+  | "steering-t2"
+  | "pass0-cold"
+  | "pass2-episode"
+  | "pass2-instinct"
+  | "pass2-consolidate"
+  | "pass2-recover"
+  /** WS-C1: the single bounded category-authoring call; never made at default policy. */
+  | "pass2-categories"
+  | "pass3-hot"
+  | "diag-critique";
 
 export interface LlmGenerateRequest {
   provider: string;
@@ -984,18 +1335,7 @@ export interface LlmGenerateRequest {
   sessionId?: string;
   signal?: AbortSignal;
   /** Metadata tag for telemetry / wire-parity auditing. */
-  purpose:
-    | "pass0-hot"
-    | "pass0-cold"
-    | "pass2-hot"
-    | "pass2-episode"
-    | "pass2-instinct"
-    | "pass2-consolidate"
-    | "pass2-recover"
-    /** WS-C1: the single bounded category-authoring call; never made at default policy. */
-    | "pass2-categories"
-    | "pass3-hot"
-    | "diag-critique";
+  purpose: LlmCallPurpose;
 }
 
 export interface LlmGenerateResponse {
@@ -1055,18 +1395,10 @@ export type DiagnosticTriggerKind =
   | "manual"
   | "overflow_fallback";
 
-export type HotPass2FallbackReason =
-  | "none"
-  | "cold_mode"
-  | "ttl_margin_exhausted"
-  | "wake_aborted"
-  | "timeout"
-  | "error";
-
 export type Pass3SkipReason =
   | "none"
   | "cold_mode"
-  | "subsumed_by_hot_pass2"
+  | "unified_steered"
   | "ttl_margin_exhausted"
   | "wake_aborted"
   | "work_budget_exhausted"
@@ -1101,32 +1433,27 @@ export interface CompactionDiagnosticReceipt {
   sessionId: string;
   compactionId: string;
   parentCompactionId?: string;
-  mode: CompactionMode;
+  cacheState: CacheState;
   outcome: "committed" | "fallback_degraded" | "wake_aborted";
   cacheAndTrigger: {
     triggerKind: DiagnosticTriggerKind;
     idleElapsedMs: number;
-    predictedCacheState: "warm" | "cold";
+    predictedCacheState: CacheState;
     prefixDigest: string;
+    steeringCacheHitRatio: number | null;
     pass0CacheHitRatio: number | null;
-    pass2HotCacheHitRatio: number | null;
     pass3CacheHitRatio: number | null;
     cacheTelemetryAvailable: boolean;
     wirePrefixDriftAlert: boolean;
     ttlHeadroomMs: number;
-    hotPass2Executed: boolean;
-    hotPass2FallbackReason: HotPass2FallbackReason;
     pass3SkipReason: Pass3SkipReason;
     latenciesMs: {
       project: number;
+      steering?: number;
       pass0: number;
       jev_1a: number;
       jev_1b: number;
       pass2: number;
-      /** Hot Pass 2 wall time before success or fallback. Absent on a pure Cold run. */
-      pass2Hot?: number;
-      /** Cold distillation wall time after a Hot Pass 2 fallback. Absent when Hot Pass 2 ran. */
-      pass2ColdFallback?: number;
       pass3: number;
       commit: number;
       total: number;
@@ -1233,8 +1560,6 @@ export interface CompactionDiagnosticReceipt {
       seq: number;
       reason: "pinned" | "critical" | "high_probability";
     }>;
-    /** Error name or timeout note when Hot Pass 2 fell back. Never a payload or secret. */
-    hotPass2Detail?: string;
   };
   /**
    * WS-C1 out-of-band category-authoring telemetry. Optional, and absent whenever no lane flag
@@ -1261,7 +1586,7 @@ export interface CompactionDiagnosticReceipt {
     intentRestatements: number;
   };
   /**
-   * Fail-loud policy-flag and probe/Track-3 activity telemetry (design/16 P1-4, design/17).
+   * Fail-loud policy-flag and probe/Track-3 activity telemetry (design/16 P1-4, design/17, design/18).
    * Optional so default/legacy receipts stay compatible.
    */
   probeActivity?: {
@@ -1275,11 +1600,18 @@ export interface CompactionDiagnosticReceipt {
     workingFactsDemotedToPointer: number;
     workingFactsRetired: number;
     workingFactsLintDropped: number;
+    userScopeDowngrades?: number;
+    userSpecConflictsDropped?: number;
+    workingFactsBeliefRevisionCalls?: number;
+    workingFactsBeliefArchived?: number;
+    workingFactsLintDrops?: WorkingFactLintDropSummary[];
   };
+  /** Warm-prefix `T2-Steer` knob steering telemetry (design/19). */
+  steering?: CompactionSteeringResult;
 }
 
 export interface CompactionResult {
-  mode: CompactionMode;
+  cacheState: CacheState;
   checkpoint: CompactedCheckpoint;
   ontology: Pass0Ontology;
   scan: Pass1ScanResult;
@@ -1289,8 +1621,7 @@ export interface CompactionResult {
   /** M2: superseded instincts retained as audit entries outside the active list. */
   supersededInstincts: SupersededInstinctAudit[];
   instinctMergeStats: InstinctMergeStats;
-  hotPass2Executed: boolean;
-  hotPass2FallbackReason?: HotPass2FallbackReason;
+  steering: CompactionSteeringResult;
   pass3Executed: boolean;
   pass3SkippedReason?: string;
   pass3Delta?: Pass3Delta;

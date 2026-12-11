@@ -1,0 +1,14 @@
+schema_version: 1
+kind: document-contract
+document:
+  path: design/18-provenance-authority-and-working-fact-revision.md
+  kind: design
+  depends_on:
+    - constitution.md
+    - design/00-design-file-guide.md
+    - design/15-checkpoint-fidelity-and-generalization.md
+    - design/16-kg-ontology-ranking-and-jev-conditioning.md
+    - design/17-working-facts-and-experience-pointers.md
+commands:
+  - uv run --group test python -m pytest -q
+evidence_level: E1

@@ -1,0 +1,9 @@
+# jev — verification
+
+| Property | Check (pytest node id) | Limit | Mutation specimen |
+|---|---|---|---|
+| P-jev-01 | `tests/test_jev_gates.py::test_jev_scan_and_fallback_gates` | delegates to `tests/jev/jev-scan-and-fallback.test.ts`; verifies 128-question / 32k-token packing, partial window degradation, 429 fallback, zero-card scan `usedFallback: false`, and `JudgeUsage` accumulation | rethrow a single window error on non-`failClosed` scan, drop `JudgeUsage`, or mark `usedFallback: true` on zero cards |
+| P-jev-02 | `tests/test_jev_gates.py::test_jev_scan_and_fallback_gates` | delegates to `tests/jev/jev-scan-and-fallback.test.ts` and `tests/jev/jev-conditioning-and-probes.test.ts`; verifies Stage 1A overrides, technical-payload protection, and passive-banner pin exclusion | allow passive inbox banners into `PinnedConstraint`s or skip `hasSubstantiveTechnicalPayload` in Stage 1A |
+| P-jev-03 | `tests/test_jev_gates.py::test_jev_conditioning_and_probes_gates` | delegates to `tests/jev/jev-conditioning-and-probes.test.ts`; verifies witness-bearing consolidation, confidence-gated supersession, and chunked closure verification | omit `appliesWhile` from supersession state or strip evidence excerpts from consolidation |
+| P-jev-04 | `tests/test_jev_gates.py::test_jev_env_bootstrap_gates` | delegates to `tests/jev/jev-env-bootstrap.test.ts`; verifies environment/.env loading and backend construction | silently return a heuristic backend when `loadJevEnv` has an explicit invalid config |
+| P-jev-05 | `tests/test_jev_gates.py::test_authority_and_belief_revision_probes_gates` | delegates to `tests/jev/authority-and-belief-revision-probes.test.ts`; verifies calibrated bipartite conflict drops (`>= 0.75`), uncalibrated no-drop guard, cap-24 witness-only Working-Fact belief revision, and `0.70` confidence floor | drop candidates below `0.75` or accept belief-revision labels below `0.70` confidence |

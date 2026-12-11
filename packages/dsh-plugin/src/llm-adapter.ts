@@ -26,6 +26,17 @@ export interface LlmStreamSource {
   stream(options: import("@deepseek-ai/dsh-llm").GenerateOptions): AsyncIterable<import("@deepseek-ai/dsh-llm").StreamChunk>;
 }
 
+export interface WarmPrefixInput {
+  /** Exact leading conversation messages (system head + shadowed messages) preserved byte-for-byte for KV cache reuse. */
+  readonly messages: readonly import("@deepseek-ai/dsh-llm").Message[];
+  /** Exact tool schemas from the last routed request, preserved verbatim for KV cache reuse. */
+  readonly tools?: readonly import("@deepseek-ai/dsh-llm").ToolSchema[];
+  /** Optional session tool history matching the routed request envelope. */
+  readonly toolHistory?: import("@deepseek-ai/dsh-llm").GenerateOptions["toolHistory"];
+  /** Optional routed reasoningEffort of the live session, matched verbatim to avoid KV-cache invalidation. */
+  readonly reasoningEffort?: import("@deepseek-ai/dsh-llm").ReasoningEffortId;
+}
+
 export interface HookLlmClientOptions {
   /** Resolved per-category routes (`T2` prefix, `T3` summary, `T4` reasoning). */
   readonly categoryRoutes: Readonly<Record<LlmTaskCategory, ModelRoute>>;
@@ -35,6 +46,8 @@ export interface HookLlmClientOptions {
   readonly maxTokens?: number;
   /** Reasoning effort to request when the provider accepts one; otherwise omitted. */
   readonly reasoningEffort?: string;
+  /** Optional live warm conversation prefix reused verbatim by `T2` (`steering-t2`) calls (design/19). */
+  readonly warmPrefix?: WarmPrefixInput;
 }
 
 export interface TransportUsage {
@@ -112,21 +125,47 @@ export function createHookLlmClient(
     modelEntry.calls += 1;
 
     const assembler = new BlockAssembler();
+    const effectiveMaxTokens =
+      typeof request.maxTokens === "number" && request.maxTokens > 0
+        ? Math.min(request.maxTokens, maxTokens)
+        : maxTokens;
+    const useWarmPrefix =
+      category === "T2" &&
+      request.purpose === "steering-t2" &&
+      options.warmPrefix !== undefined;
+    const finalSteeringMsg = request.messages[request.messages.length - 1];
+    const messages = useWarmPrefix
+      ? [
+          ...options.warmPrefix!.messages,
+          ...(finalSteeringMsg ? [toRequestMessage(finalSteeringMsg)] : []),
+        ]
+      : request.messages.map(toRequestMessage);
     const streamOptions = {
       provider: route.provider,
       model: route.model,
-      messages: request.messages.map(toRequestMessage),
-      ...(request.system !== undefined && request.system.trim().length > 0
+      messages,
+      ...(!useWarmPrefix && request.system !== undefined && request.system.trim().length > 0
         ? { system: request.system }
         : {}),
-      ...(request.tools !== undefined && request.tools.length > 0
-        ? { tools: request.tools.map(toToolSchema) }
+      ...(useWarmPrefix
+        ? options.warmPrefix!.tools !== undefined
+          ? { tools: [...options.warmPrefix!.tools] }
+          : {}
+        : request.tools !== undefined && request.tools.length > 0
+          ? { tools: request.tools.map(toToolSchema) }
+          : {}),
+      ...(useWarmPrefix && options.warmPrefix!.toolHistory !== undefined
+        ? { toolHistory: options.warmPrefix!.toolHistory }
         : {}),
-      ...(request.reasoningEffort !== undefined
-        ? { reasoningEffort: request.reasoningEffort as import("@deepseek-ai/dsh-llm").ReasoningEffortId }
-        : {}),
+      ...(useWarmPrefix
+        ? options.warmPrefix!.reasoningEffort !== undefined
+          ? { reasoningEffort: options.warmPrefix!.reasoningEffort }
+          : {}
+        : request.reasoningEffort !== undefined
+          ? { reasoningEffort: request.reasoningEffort as import("@deepseek-ai/dsh-llm").ReasoningEffortId }
+          : {}),
       ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
-      maxTokens,
+      maxTokens: effectiveMaxTokens,
       ...(options.sessionId !== undefined
         ? { sessionId: options.sessionId as unknown as NonNullable<import("@deepseek-ai/dsh-llm").GenerateOptions["sessionId"]> }
         : {}),
