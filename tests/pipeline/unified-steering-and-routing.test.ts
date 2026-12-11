@@ -16,15 +16,126 @@ import {
 import { clampCompactionKnobs, countBlockedPinMutations, parseSteeringKnobsResponse } from "../../src/pipeline/parsers.js";
 import { parseCheckpoint, ShrinkInvariantError } from "../../src/memory/index.js";
 import { validateDiagnosticReceipt } from "../../src/pipeline/diagnostics.js";
+import { projectSessionSpan } from "../../src/projection/projector.js";
 import { AUTHORING_MAX_OUTPUT_TOKENS } from "../../src/types.js";
 import type {
   CheckpointManifest,
+  DshEvent,
+  DshSessionHeader,
   LlmClient,
   LlmGenerateRequest,
   LlmGenerateResponse,
   ProjectedSpan,
   StepCard,
 } from "../../src/types.js";
+
+/**
+ * A real DSH surface after the tool-result pruner ran: the original `tool/result` at seq 8 is
+ * shadowed by a `compaction/prune` event and replaced, in place, by a `tool/result` stub at
+ * seq 12 whose `surfaceOp` is the object-form `replace` with `sourceEventSeqs: [8]`.
+ */
+function buildPrunedSession(): { header: DshSessionHeader; events: DshEvent[] } {
+  const longUser = `Investigate /app/orig binary and rebuild /app/render.ppm. ${"details ".repeat(90)}`;
+  const longAssistant = `Inspected /app/orig at 0x4012a0 and verified sphere_center. ${"analysis ".repeat(90)}`;
+  const longUser2 = `Continue validating /app/render.ppm against /app/orig. ${"checks ".repeat(90)}`;
+  const longAssistant2 = `Proceeding to the next render pass and byte comparison. ${"progress ".repeat(90)}`;
+  const header: DshSessionHeader = {
+    type: "session",
+    version: 4,
+    id: "sess-prune-stub",
+    createdAt: 1_700_000_000_000,
+    cwd: "/app",
+  };
+  const events: DshEvent[] = [
+    { type: "turn/start", seq: 1, time: 1_700_000_001_000, data: { turn: 1 } },
+    {
+      type: "request/header",
+      seq: 2,
+      time: 1_700_000_002_000,
+      data: {
+        header: {
+          config: { provider: "magpie-anthropic", model: "zcode/GLM-5.4", reasoningEffort: "high", temperature: 0.2 },
+          tools: [{ name: "bash", description: "Run shell commands", inputSchema: { type: "object" } }],
+        },
+      },
+    },
+    {
+      type: "system/message",
+      seq: 3,
+      time: 1_700_000_003_000,
+      surfaceOp: "append",
+      data: { turn: 1, step: 1, message: { role: "system", content: [{ type: "text", text: "LIVE_SYSTEM_PROMPT" }] } },
+    },
+    {
+      type: "user/message",
+      seq: 4,
+      time: 1_700_000_004_000,
+      surfaceOp: "append",
+      data: { content: [{ type: "text", text: longUser }], source: { kind: "user" } },
+    },
+    { type: "step/start", seq: 5, time: 1_700_000_005_000, data: { turn: 1, step: 1 } },
+    {
+      type: "assistant/message",
+      seq: 6,
+      time: 1_700_000_006_000,
+      surfaceOp: "append",
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: longAssistant },
+            { type: "tool-call", id: "c1", callId: "c1", name: "bash", arguments: '{"command":"cat /app/orig"}' },
+          ],
+        },
+      },
+    },
+    { type: "tool/call", seq: 7, time: 1_700_000_007_000, data: { turn: 1, step: 1, callId: "c1", name: "bash", arguments: '{"command":"cat /app/orig"}' } },
+    {
+      type: "tool/result",
+      seq: 8,
+      time: 1_700_000_008_000,
+      surfaceOp: "append",
+      data: { turn: 1, step: 1, message: { role: "tool", toolCallId: "c1", content: [{ type: "text", text: "ORIGINAL_TOOL_OUTPUT" }] } },
+    },
+    { type: "step/end", seq: 9, time: 1_700_000_009_000, data: { turn: 1, step: 1 } },
+    { type: "turn/end", seq: 10, time: 1_700_000_010_000, data: { turn: 1, reason: { kind: "completed" } } },
+    {
+      type: "compaction/prune",
+      seq: 11,
+      time: 1_700_000_011_000,
+      data: { shadowedRange: { start: 8, end: 8 }, shadowedSeqs: [8], shadowedTokenCount: 12 },
+    },
+    {
+      type: "tool/result",
+      seq: 12,
+      time: 1_700_000_012_000,
+      surfaceOp: { op: "replace", startSeq: 8, endSeq: 8 },
+      sourceEventSeqs: [8],
+      data: { turn: 1, step: 1, message: { role: "tool", toolCallId: "c1", content: [{ type: "text", text: "[pruned tool output]" }] } },
+    },
+    { type: "turn/start", seq: 13, time: 1_700_000_013_000, data: { turn: 2 } },
+    {
+      type: "user/message",
+      seq: 14,
+      time: 1_700_000_014_000,
+      surfaceOp: "append",
+      data: { content: [{ type: "text", text: longUser2 }], source: { kind: "user" } },
+    },
+    { type: "step/start", seq: 15, time: 1_700_000_015_000, data: { turn: 2, step: 1 } },
+    {
+      type: "assistant/message",
+      seq: 16,
+      time: 1_700_000_016_000,
+      surfaceOp: "append",
+      data: { turn: 2, step: 1, message: { role: "assistant", content: [{ type: "text", text: longAssistant2 }] } },
+    },
+    { type: "step/end", seq: 17, time: 1_700_000_017_000, data: { turn: 2, step: 1 } },
+    { type: "turn/end", seq: 18, time: 1_700_000_018_000, data: { turn: 2, reason: { kind: "completed" } } },
+  ];
+  return { header, events };
+}
 
 function buildFixtureSpan(overrides: Partial<ProjectedSpan> = {}): ProjectedSpan {
   const cards: StepCard[] = [
@@ -329,7 +440,7 @@ describe("orchestrator", () => {
     expect(cold.cacheState).toBe("cold");
   });
 
-  it("enforces warm-prefix wire parity on T2-Steer, runs unified downstream Pass-2, and forbids pre-compaction pruning", async () => {
+  it("enforces warm-prefix wire parity on T2-Steer, runs unified downstream Pass-2, and distinguishes DSH prune stubs from prefix mutations", async () => {
     const span = buildFixtureSpan();
     const { primaryLlm, coldLlm, primaryCalls, coldCalls } = makeStubLlms();
 
@@ -372,8 +483,9 @@ describe("orchestrator", () => {
     expect(telemetry.every((t) => !t.truncationRisk)).toBe(true);
     expect(result.diagnosticReceipt.funnel.truncationRiskCount).toBe(0);
 
-    // Pre-compaction pruning MUST throw HotPrefixIntegrityError
-    const prunedSpan = buildFixtureSpan({
+    // A `pruned` node WITHOUT a DSH replacement record is an in-place mutation of a previously
+    // hot prefix and MUST throw HotPrefixIntegrityError.
+    const mutatedSpan = buildFixtureSpan({
       liveSurfacePrefix: [
         ...span.liveSurfacePrefix,
         {
@@ -386,8 +498,64 @@ describe("orchestrator", () => {
       ],
     });
     expect(() =>
-      buildHotPrefixRequest(prunedSpan, DEFAULT_POLICY, "steer", "steering-t2", 1_500),
+      buildHotPrefixRequest(mutatedSpan, DEFAULT_POLICY, "steer", "steering-t2", 1_500),
     ).toThrow(HotPrefixIntegrityError);
+
+    // A DSH tool-result prune-replacement stub (with `replacementSourceSeqs`) is the live surface
+    // itself and is replayed verbatim, never rejected.
+    const stubSpan = buildFixtureSpan({
+      liveSurfacePrefix: [
+        ...span.liveSurfacePrefix,
+        {
+          seq: 14,
+          type: "tool/result",
+          message: { role: "tool", content: [{ type: "text", text: "[pruned]" }] },
+          tokenCount: 10,
+          pruned: true,
+          replacementSourceSeqs: [13],
+        },
+      ],
+    });
+    const stubReq = buildHotPrefixRequest(stubSpan, DEFAULT_POLICY, "steer", "steering-t2", 1_500);
+    expect(stubReq.messages.some((m) => m.content[0]?.type === "text" && m.content[0].text === "[pruned]")).toBe(true);
+  });
+
+  it("replays real DSH prune-replacement stubs on warm steering-t2 without a prefix-integrity failure", async () => {
+    const parsed = buildPrunedSession();
+    const shadowedSeqs = [4, 6, 12, 14, 16];
+    const span = projectSessionSpan(parsed, {
+      startSeq: Math.min(...shadowedSeqs),
+      endSeq: Math.max(...shadowedSeqs),
+      liveUpToSeq: 18,
+      shadowedSeqs,
+      applyPrunesToLiveSurface: true,
+    });
+
+    // The live surface carries the stub in place of the original, and the stub records its source.
+    expect(span.liveSurfacePrefix.some((n) => n.seq === 8)).toBe(false);
+    const stub = span.liveSurfacePrefix.find((n) => n.seq === 12);
+    expect(stub?.pruned).toBe(true);
+    expect(stub?.replacementSourceSeqs).toEqual([8]);
+    expect(stub?.message.content[0]).toEqual({ type: "text", text: "[pruned tool output]" });
+
+    const { primaryLlm, coldLlm, primaryCalls } = makeStubLlms();
+    const orchestrator = new OntoCompactOrchestrator({
+      judgeBackend: makeMockJudge(),
+      primaryLlm,
+      coldLlm,
+      now: () => span.lastActivityTime + 60_000,
+    });
+
+    const result = await orchestrator.compact(span, { cacheState: "warm" });
+    expect(result.steering.status).toBe("applied");
+    expect(primaryCalls).toHaveLength(1);
+    expect(primaryCalls[0]!.purpose).toBe("steering-t2");
+    // The steering request carries the stub verbatim as part of the live prefix (not a failure).
+    expect(
+      primaryCalls[0]!.messages.some(
+        (m) => m.content[0]?.type === "text" && m.content[0].text === "[pruned tool output]",
+      ),
+    ).toBe(true);
   });
 
   it("never calls primaryLlm in cold cacheState or when steering is off, and runs identical unified downstream Pass-2", async () => {

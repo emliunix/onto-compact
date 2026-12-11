@@ -4,7 +4,7 @@
 
 ## Cache-lifecycle routing and task taxonomy
 
-`selectCompactionPlan` maps idle time, route continuity, and token pressure to `hot-burst`, `pre-ttl-idle`, `cold-wake`, or `context-overflow`, determining `cacheState ∈ {"warm", "cold"}`. Both states run the **exact same unified downstream pipeline** (monolithic `runHotPass2` is retired per `design/19`); the sole difference is an optional bounded warm-prefix `T2-Steer` call (`steering-t2`) ahead of Pass 0. `buildHotPrefixRequest` verifies the live prefix has not been mutated or pruned (`HotPrefixIntegrityError`) and mirrors `requestHeader.config`. Every LLM request maps exhaustively via `classifyLlmPurpose` to:
+`selectCompactionPlan` maps idle time, route continuity, and token pressure to `hot-burst`, `pre-ttl-idle`, `cold-wake`, or `context-overflow`, determining `cacheState ∈ {"warm", "cold"}`. Both states run the **exact same unified downstream pipeline** (monolithic `runHotPass2` is retired per `design/19`); the sole difference is an optional bounded warm-prefix `T2-Steer` call (`steering-t2`) ahead of Pass 0. `buildHotPrefixRequest` mirrors `requestHeader.config`, replays DSH tool-result prune-replacement stubs verbatim, and raises `HotPrefixIntegrityError` only on an in-place prefix mutation — a `pruned` node with no DSH replacement record (`replacementSourceSeqs`). Every LLM request maps exhaustively via `classifyLlmPurpose` to:
 
 - **`T2` (prefix-reusing):** `steering-t2`, `pass3-hot` — defaults to `policy.provider`/`policy.model`.
 - **`T3` (compact summarization):** `pass0-cold`, `pass2-episode`, `pass2-categories` — defaults to `policy.coldSummarizer`.

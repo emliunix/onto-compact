@@ -387,13 +387,18 @@ export function projectLiveSurface(
       if (!placed && !surfaceMap.has(event.seq)) {
         orderedSeqs.push(event.seq);
       }
-      surfaceMap.set(event.seq, {
+      const isPruneStub = isReplaceOp(event) && event.type === "tool/result";
+      const node: SurfaceNode = {
         seq: event.seq,
         type: event.type,
         message,
         tokenCount,
-        pruned: isReplaceOp(event) && event.type === "tool/result",
-      });
+        pruned: isPruneStub,
+      };
+      if (isPruneStub && Array.isArray(event.sourceEventSeqs) && event.sourceEventSeqs.length > 0) {
+        node.replacementSourceSeqs = [...event.sourceEventSeqs];
+      }
+      surfaceMap.set(event.seq, node);
 
       if (event.type === "user/message") {
         const txt = extractTextFromBlocks(message.content, false);

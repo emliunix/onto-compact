@@ -453,7 +453,19 @@ export interface SurfaceNode {
   type: string;
   message: DshMessage;
   tokenCount: number;
+  /**
+   * Whether this node is a DSH tool-result prune-replacement stub: a `tool/result` surface
+   * `replace` operation that shadowed an earlier tool result. Such nodes are a faithful part of
+   * the live surface DSH itself replays, not evidence of a prefix mutation.
+   */
   pruned?: boolean;
+  /**
+   * The source seqs of the surface nodes a prune-replacement stub shadowed. Present exactly when
+   * `pruned` is true and the replacement event recorded its sources. `buildHotPrefixRequest`
+   * treats a `pruned` node without this provenance as an in-place mutation of a previously hot
+   * prefix rather than a DSH surface replacement.
+   */
+  replacementSourceSeqs?: readonly number[];
 }
 
 export interface ProjectedSpan {

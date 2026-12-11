@@ -378,8 +378,9 @@ function mergeJevUsageStats(
 /**
  * Build a wire-identical hot-cache `LlmGenerateRequest` mirroring `session.requestHeader().config`
  * (`reasoningEffort`, `temperature`, `tools`, `toolHistory`, `system`, `sessionId`) and the
- * **full unpruned live surface prefix** (`[system, ...allSurfaceNodes]`), forbidding any
- * pre-compaction pruning.
+ * **full live surface prefix** (`[system, ...allSurfaceNodes]`). DSH tool-result prune-replacement
+ * stubs are part of that live surface and are replayed verbatim; only a `pruned` node that lacks a
+ * DSH replacement record (`replacementSourceSeqs`) is treated as an in-place prefix mutation.
  */
 export function buildHotPrefixRequest(
   span: ProjectedSpan,
@@ -390,10 +391,12 @@ export function buildHotPrefixRequest(
   signal?: AbortSignal,
   reasoningEffortOverride?: string,
 ): LlmGenerateRequest {
-  const prunedNode = span.liveSurfacePrefix.find((n) => n.pruned);
-  if (prunedNode) {
+  const mutatedNode = span.liveSurfacePrefix.find(
+    (n) => n.pruned && (n.replacementSourceSeqs === undefined || n.replacementSourceSeqs.length === 0),
+  );
+  if (mutatedNode) {
     throw new HotPrefixIntegrityError(
-      `Hot-cache prefix violated: surface node seq ${prunedNode.seq} was pruned prior to ${purpose}.`,
+      `Hot-cache prefix violated: surface node seq ${mutatedNode.seq} was pruned without a DSH replacement record prior to ${purpose}.`,
     );
   }
 
