@@ -15,6 +15,7 @@ import { describe, expect, it } from "vitest";
 import {
   applySteeredWorkingFactRetirements,
   applyWorkingFactBeliefRevision,
+  extractLiveSurfaceProvenanceEvidence,
   findWorkingFactCandidatePairs,
   instinctSeverityScore,
   isCheapPointerDemotable,
@@ -33,6 +34,7 @@ import type {
   EpisodeRecord,
   InstinctRecord,
   StepCard,
+  SurfaceNode,
   WorkingFactLintDropSummary,
   WorkingFactRecord,
 } from "../../src/types.js";
@@ -1899,5 +1901,206 @@ describe("Normalized provenance lint & bounded PluginReceipt drop telemetry", ()
     );
     expect(remapped).toEqual(new Set(["FACT-12", "FACT-04"]));
     expect(remapSteeredFactIds(["FACT-02", "FACT-CYC-A"], activeIds, archived)).toBeUndefined();
+  });
+
+  it("grounds retained liveSurfacePrefix literals and verified cd/workdir toolCall relative paths while rejecting reasoning, callId UUIDs, and CWD mismatches (r11 Fix 1)", () => {
+    const spanCard: StepCard = {
+      cardId: "card-1",
+      turn: 1,
+      step: 1,
+      time: 1_700_000_000_000,
+      seqRange: { start: 10, end: 20 },
+      seqs: [10, 11, 12, 13, 14],
+      userExcerpts: [],
+      assistantText: "Creating trace script.",
+      toolCalls: [
+        {
+          seq: 11,
+          callId: "call_0441abcd",
+          name: "bash",
+          argsPreview: "cd /app && python3 ...",
+          rawArguments: JSON.stringify({
+            command:
+              "cd /app && python3 - <<'PYEOF'\nsrc = open('vm_trace2.js').read()\nopen('vm_trace3.js', 'w').write(src)\nPYEOF",
+          }),
+        },
+        {
+          seq: 12,
+          callId: "call_mismatch",
+          name: "bash",
+          argsPreview: "cd /app/other && cat secret.txt",
+          rawArguments: JSON.stringify({
+            command: "cd /app/other && cat secret.txt",
+          }),
+        },
+      ],
+      ptcDispatches: [],
+      toolOutputs: [
+        {
+          seq: 13,
+          callId: "call_0441abcd",
+          toolName: "bash",
+          isError: false,
+          preview: "ok",
+          fullText: "ok",
+          tokenCount: 1,
+        },
+        {
+          seq: 14,
+          callId: "call_mismatch",
+          toolName: "bash",
+          isError: false,
+          preview: "cwd=/app/sub\nok",
+          fullText: "cwd=/app/sub\nok",
+          tokenCount: 4,
+        },
+      ],
+      hasError: false,
+      rawTokenCount: 50,
+      cardTokenEstimate: 50,
+    };
+
+    const liveSurface: SurfaceNode[] = [
+      {
+        seq: 1,
+        type: "system/message",
+        tokenCount: 10,
+        message: {
+          role: "system",
+          content: [{ type: "text", text: "System hint 0xdeadbeef /etc/system_only.conf" }],
+        },
+      },
+      {
+        seq: 529,
+        type: "assistant/message",
+        tokenCount: 40,
+        message: {
+          role: "assistant",
+          id: "msg_04419999",
+          content: [
+            { type: "reasoning", text: "Private hypothesis: maybe 0x42d7bc or 0x4A91D4 is wrong" },
+            { type: "text", text: "Checking sprite install at 0x424be0." },
+            {
+              type: "tool-call",
+              callId: "call_live_0441",
+              name: "bash",
+              arguments: JSON.stringify({
+                command: "cd /app && python3 - <<'PYEOF'\nopen('vm_hist2.js','w').write('ok')\nPYEOF",
+              }),
+            },
+            {
+              type: "tool-call",
+              callId: "call_live_mismatch",
+              name: "bash",
+              arguments: JSON.stringify({
+                command: "cd /app/wrong && cat leak.js",
+              }),
+            },
+          ],
+        },
+      },
+      {
+        seq: 530,
+        type: "tool/result",
+        tokenCount: 20,
+        message: {
+          role: "tool",
+          toolCallId: "call_live_0441",
+          content: [{ type: "text", text: "wrote script" }],
+        },
+      },
+      {
+        seq: 531,
+        type: "tool/result",
+        tokenCount: 20,
+        message: {
+          role: "tool",
+          toolCallId: "call_live_mismatch",
+          content: [{ type: "text", text: "Current working directory: /app/right\ndone" }],
+        },
+      },
+    ];
+
+    const liveEvidence = extractLiveSurfaceProvenanceEvidence(liveSurface);
+    const priorCheckpointText = "Current working directory: /app\nNotes mention prior_only.js";
+    const facts: WorkingFactRecord[] = [
+      // 1. Span card toolCall `cd /app && ... open('vm_trace3.js')` (not echoed in toolOutput) -> KEEP
+      makeFact({
+        id: "FACT-CARD-REL",
+        subject: "trace script",
+        claim: "Wrote /app/vm_trace3.js from vm_trace2.js",
+        location: "/app/vm_trace3.js",
+        sourceSeq: 12,
+      }),
+      // 2. Live surface assistant text hex + toolCall `cd /app && ... vm_hist2.js` -> KEEP
+      makeFact({
+        id: "FACT-LIVE-OK",
+        subject: "live trace",
+        claim: "Instrumented 0x424be0 via /app/vm_hist2.js",
+        location: "/app/vm_hist2.js",
+        sourceSeq: 12,
+      }),
+      // 3. Reasoning-only hex 0x42d7bc -> DROP
+      makeFact({
+        id: "FACT-REASONING-HEX",
+        subject: "reasoning guess",
+        claim: "Suspect 0x42d7bc",
+        sourceSeq: 12,
+      }),
+      // 4. callId/toolCallId UUID substring 0x441 -> DROP
+      makeFact({
+        id: "FACT-UUID-HEX",
+        subject: "uuid leak",
+        claim: "Offset 0x441",
+        sourceSeq: 12,
+      }),
+      // 5. System prompt literal -> DROP
+      makeFact({
+        id: "FACT-SYSTEM-LEAK",
+        subject: "sys leak",
+        claim: "Magic 0xdeadbeef in /etc/system_only.conf",
+        sourceSeq: 12,
+      }),
+      // 6. Paired CWD mismatch in span card -> DROP
+      makeFact({
+        id: "FACT-CARD-MISMATCH",
+        subject: "mismatch card",
+        claim: "Read /app/other/secret.txt",
+        sourceSeq: 12,
+      }),
+      // 7. Paired CWD mismatch in live surface -> DROP
+      makeFact({
+        id: "FACT-LIVE-MISMATCH",
+        subject: "mismatch live",
+        claim: "Read /app/wrong/leak.js",
+        sourceSeq: 12,
+      }),
+      // 8. Prose CWD in priorCheckpointText MUST NOT compose relative path -> DROP
+      makeFact({
+        id: "FACT-PROSE-PRIOR",
+        subject: "prose prior",
+        claim: "Uses /app/prior_only.js",
+        sourceSeq: 12,
+      }),
+    ];
+
+    const res = lintWorkingFactsProvenance(
+      facts,
+      new Map([[12, spanCard]]),
+      new Set(),
+      [spanCard],
+      [priorCheckpointText, ...liveEvidence.texts],
+      liveEvidence.cwdUnits,
+    );
+
+    expect(res.kept.map((f) => f.id)).toEqual(["FACT-CARD-REL", "FACT-LIVE-OK"]);
+    expect(res.dropped.map((d) => d.id)).toEqual([
+      "FACT-REASONING-HEX",
+      "FACT-UUID-HEX",
+      "FACT-SYSTEM-LEAK",
+      "FACT-CARD-MISMATCH",
+      "FACT-LIVE-MISMATCH",
+      "FACT-PROSE-PRIOR",
+    ]);
   });
 });

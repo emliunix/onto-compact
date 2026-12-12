@@ -44,6 +44,7 @@ import {
   MAX_EXACT_REFS_PER_INSTINCT,
   MAX_RECHECK_WHEN_CHARS,
   MAX_SUPERSEDED_AUDIT_ENTRIES,
+  type InstinctMergeOptions,
 } from "./instincts.js";
 import { isPinRendered } from "./pins.js";
 import {
@@ -1097,6 +1098,10 @@ export interface SerializeCheckpointOptions {
   } | undefined;
   /** Optional telemetry sink invoked when `workingFacts` is enabled to report trim counts. */
   onWorkingFactsTrim?: ((stats: { demotedToPointer: number; trimmed: number }) => void) | undefined;
+  /** Optional severity-ranking context (`pinnedSeqRanges`/`openSeqRanges`/`closedSeqRanges`) for `hard-clamp` instinct eviction. */
+  instinctRankingContext?:
+    | Pick<InstinctMergeOptions, "pinnedSeqRanges" | "openSeqRanges" | "closedSeqRanges">
+    | undefined;
 }
 
 export function serializeCheckpoint(
@@ -1520,6 +1525,60 @@ export function serializeCheckpoint(
   let built = renderWithBreakdown(working);
   let tokenCount = built.breakdown.total;
 
+  const workingFactsEnabled = options?.workingFacts === true;
+  const maxWorkingFactsTokens = resolveMaxWorkingFactsTokens(
+    maxCheckpointTokens,
+    options?.maxWorkingFactsTokens,
+  );
+  const steeredKeepValueIds = options?.workingFactSteering?.keepValueFactIds;
+  const steeredDemoteIds = options?.workingFactSteering?.demoteToPointerIds;
+  let wfDemotedToPointer = 0;
+  let wfTrimmed = 0;
+
+  // design/19: honor clamped `demoteToPointerIds` strictly when `isCheapPointerDemotable`
+  // permits and the fact is not protected by `keepValueFactIds`.
+  if (
+    workingFactsEnabled &&
+    steeredDemoteIds &&
+    steeredDemoteIds.size > 0 &&
+    working.workingFacts &&
+    working.workingFacts.length > 0
+  ) {
+    let changedDemote = false;
+    const nextFacts = working.workingFacts.map((fact) => {
+      if (
+        steeredDemoteIds.has(fact.id) &&
+        !(steeredKeepValueIds?.has(fact.id) ?? false) &&
+        isCheapPointerDemotable(fact)
+      ) {
+        const demoted = demoteWorkingFactToPointer(fact);
+        if (demoted.kind === "pointer" && fact.kind === "value") {
+          wfDemotedToPointer++;
+          changedDemote = true;
+          return demoted;
+        }
+      }
+      return fact;
+    });
+    if (changedDemote) {
+      working = { ...working, workingFacts: nextFacts };
+      built = renderWithBreakdown(working);
+      tokenCount = built.breakdown.total;
+    }
+  }
+
+  const nonFactProseForSalience = (): string =>
+    [
+      ...working.episodes.map((e) => `${e.title} ${e.summary} ${e.anchors.join(" ")}`),
+      ...working.instincts.map((i) => `${i.trigger} ${i.reflex} ${i.why}`),
+    ].join("\n");
+
+  const openEpisodeProseForMmr = (): string =>
+    working.episodes
+      .filter((e) => e.status === "open")
+      .map((e) => `${e.title}\n${e.summary}\n${e.anchors.join(" ")}`)
+      .join("\n");
+
   // Progressive, priority-ordered budget enforcement: guarantee `tokenCount <= maxCheckpointTokens`.
   // Yield order (measured, goals/01 WS3/WS4): closed-episode narrative first — with the manifest
   // out of the checkpoint there is no model-invisible content left to yield ahead of it, so
@@ -1659,7 +1718,7 @@ export function serializeCheckpoint(
         return cleaned.length > 0 && !`${trigger} ${reflex} ${why}`.includes(cleaned);
       };
       let iterations = 0;
-      while (tokenCount > maxCheckpointTokens && iterations++ < 80) {
+      while (tokenCount > maxCheckpointTokens && iterations++ < 120) {
         let changed = false;
         const laneEntries = enabledLanes
           .map((spec) => [spec.key, working.categorySections?.[spec.key] ?? []] as const)
@@ -1780,8 +1839,30 @@ export function serializeCheckpoint(
               [],
               [],
               working.instincts.length - 1,
+              options?.instinctRankingContext ?? {},
             ).active,
           };
+          changed = true;
+        } else if (workingFactsEnabled && (working.workingFacts?.length ?? 0) > 0) {
+          // Fallback Working-Fact eviction under severe overall checkpoint pressure:
+          // runs only after instincts reach the 8-instinct floor and strictly before
+          // absolute-last-resort instinct core tightening (design/03 INV-06).
+          const facts = working.workingFacts!;
+          const dropId = pickLowestUtilityWorkingFactId(
+            facts,
+            working.episodes,
+            openEpisodeProseForMmr(),
+            steeredKeepValueIds,
+          );
+          const nextFacts = facts.filter((f) => f.id !== dropId);
+          wfTrimmed++;
+          if (nextFacts.length > 0) {
+            working = { ...working, workingFacts: nextFacts };
+          } else {
+            const { workingFacts: _droppedWf, ...rest } = working;
+            void _droppedWf;
+            working = rest;
+          }
           changed = true;
         } else {
           // Absolute last resort, AFTER every lifecycle clause is dropped and severity-ranked
@@ -1838,60 +1919,6 @@ export function serializeCheckpoint(
     });
   }
 
-  const workingFactsEnabled = options?.workingFacts === true;
-  const maxWorkingFactsTokens = resolveMaxWorkingFactsTokens(
-    maxCheckpointTokens,
-    options?.maxWorkingFactsTokens,
-  );
-  const steeredKeepValueIds = options?.workingFactSteering?.keepValueFactIds;
-  const steeredDemoteIds = options?.workingFactSteering?.demoteToPointerIds;
-  let wfDemotedToPointer = 0;
-  let wfTrimmed = 0;
-
-  // design/19: honor clamped `demoteToPointerIds` strictly when `isCheapPointerDemotable`
-  // permits and the fact is not protected by `keepValueFactIds`.
-  if (
-    workingFactsEnabled &&
-    steeredDemoteIds &&
-    steeredDemoteIds.size > 0 &&
-    working.workingFacts &&
-    working.workingFacts.length > 0
-  ) {
-    let changedDemote = false;
-    const nextFacts = working.workingFacts.map((fact) => {
-      if (
-        steeredDemoteIds.has(fact.id) &&
-        !(steeredKeepValueIds?.has(fact.id) ?? false) &&
-        isCheapPointerDemotable(fact)
-      ) {
-        const demoted = demoteWorkingFactToPointer(fact);
-        if (demoted.kind === "pointer" && fact.kind === "value") {
-          wfDemotedToPointer++;
-          changedDemote = true;
-          return demoted;
-        }
-      }
-      return fact;
-    });
-    if (changedDemote) {
-      working = { ...working, workingFacts: nextFacts };
-      built = renderWithBreakdown(working);
-      tokenCount = built.breakdown.total;
-    }
-  }
-
-  const nonFactProseForSalience = (): string =>
-    [
-      ...working.episodes.map((e) => `${e.title} ${e.summary} ${e.anchors.join(" ")}`),
-      ...working.instincts.map((i) => `${i.trigger} ${i.reflex} ${i.why}`),
-    ].join("\n");
-
-  const openEpisodeProseForMmr = (): string =>
-    working.episodes
-      .filter((e) => e.status === "open")
-      .map((e) => `${e.title}\n${e.summary}\n${e.anchors.join(" ")}`)
-      .join("\n");
-
   if (workingFactsEnabled) {
     // yieldRank 25: demote cheap file-backed `value` Working Facts to `pointer` before boilerplate
     // compresses or any sole-carrier fact is evicted (design/18 cost-aware gate).
@@ -1932,13 +1959,14 @@ export function serializeCheckpoint(
 
     // yieldRank 35: strictly AFTER `boilerplate-compress` (30) and BEFORE `open-narrative-tighten` (40),
     // evict lowest net-utility Working Facts (Landlord utility density + MMR redundancy penalty)
-    // until under both `maxWorkingFactsTokens` and `maxCheckpointTokens`.
+    // ONLY when Track 3 exceeds its own `maxWorkingFactsTokens` ceiling; never cannibalize
+    // under-cap Working Facts for overall checkpoint pressure ahead of open-narrative/pin/instinct
+    // trims (severe overall overflow falls back to `hard-clamp` before instinct core tightening).
     stepsById.set("working-facts-trim-low-salience", () => {
       let facts = working.workingFacts ? [...working.workingFacts] : [];
       while (
         facts.length > 0 &&
-        (tokenCount > maxCheckpointTokens ||
-          workingFactsSectionTokens(facts) > maxWorkingFactsTokens)
+        workingFactsSectionTokens(facts) > maxWorkingFactsTokens
       ) {
         const dropId = pickLowestUtilityWorkingFactId(
           facts,

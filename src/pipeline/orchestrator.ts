@@ -22,6 +22,7 @@ import {
   clearMismatchedPremises,
   deduplicateBullets,
   extractDistinctiveLiterals,
+  extractLiveSurfaceProvenanceEvidence,
   filterStaleCrossEpisodeDependencies,
   findWorkingFactCandidatePairs,
   lintWorkingFactsProvenance,
@@ -33,6 +34,7 @@ import {
   parseCheckpoint,
   rankPinsBySalience,
   remapSteeredFactIds,
+  resolveEffectiveMaxInstincts,
   resolveMaxExtraNotesTokens,
   resolveMaxWorkingFactsTokens,
   scopePinnedConstraints,
@@ -499,6 +501,7 @@ export class OntoCompactOrchestrator {
     maxWorkingFactsTokens?: number | undefined;
     workingFactSteering?: SerializeCheckpointOptions["workingFactSteering"];
     onWorkingFactsTrim?: (stats: { demotedToPointer: number; trimmed: number }) => void;
+    instinctRankingContext?: SerializeCheckpointOptions["instinctRankingContext"];
   }): SerializeCheckpointOptions {
     return {
       ...extra,
@@ -1735,11 +1738,15 @@ export class OntoCompactOrchestrator {
     }
 
     // Final instinct merge: supersession lifecycle + resurrection guard + consolidation + severity eviction.
+    const effectiveMaxInstincts =
+      this.policy.workingFacts === true
+        ? resolveEffectiveMaxInstincts(this.policy.maxInstincts, appliedKnobs.budgetProfile)
+        : this.policy.maxInstincts;
     const mergeResult = mergeAndEnforceInstinctCap(
       consolidationPriorInput,
       distilledInstincts,
       supersessionDecisions,
-      this.policy.maxInstincts,
+      effectiveMaxInstincts,
       {
         ...(priorManifest.supersededInstincts ? { priorSuperseded: priorManifest.supersededInstincts } : {}),
         currentTurn,
@@ -1799,7 +1806,10 @@ export class OntoCompactOrchestrator {
       const prompt = buildPass2RecoverPrompt(
         coveredList,
         payload,
-        Math.min(10, Math.max(1, this.policy.maxInstincts - Math.min(mergedInstincts.length, this.policy.maxInstincts - 1))),
+        Math.min(
+          10,
+          Math.max(1, effectiveMaxInstincts - Math.min(mergedInstincts.length, effectiveMaxInstincts - 1)),
+        ),
       );
       const recoverRoute = resolveCategoryModelRoute("pass2-recover", this.policy);
       const req: LlmGenerateRequest = {
@@ -1836,13 +1846,13 @@ export class OntoCompactOrchestrator {
         const recovered = recProv.instincts;
         if (recovered.length > 0) {
           const before = mergedInstincts.length;
-          const room = Math.max(0, this.policy.maxInstincts - before);
+          const room = Math.max(0, effectiveMaxInstincts - before);
           const accepted = recovered.slice(0, Math.max(room, 1));
           const recoveredMerge = mergeAndEnforceInstinctCap(
             mergedInstincts,
             accepted,
             [],
-            this.policy.maxInstincts,
+            effectiveMaxInstincts,
             { currentTurn, ...rankingContext },
           );
           mergedInstincts = recoveredMerge.active;
@@ -2167,13 +2177,19 @@ export class OntoCompactOrchestrator {
     if (this.policy.workingFacts === true) {
       const priorFacts = priorManifest.workingFacts ?? [];
       const inheritedIds = new Set(priorFacts.map((f) => f.id));
-      const extraEvidenceTexts = span.priorCheckpointText ? [span.priorCheckpointText] : [];
+      const liveSurfaceEvidence = extractLiveSurfaceProvenanceEvidence(span.liveSurfacePrefix);
+      const extraEvidenceTexts: string[] = [];
+      if (span.priorCheckpointText) extraEvidenceTexts.push(span.priorCheckpointText);
+      if (liveSurfaceEvidence.texts.length > 0) {
+        extraEvidenceTexts.push(...liveSurfaceEvidence.texts);
+      }
       const linted = lintWorkingFactsProvenance(
         authoredWorkingFacts,
         (seq) => seqToCard(seq),
         inheritedIds,
         span.cards,
         extraEvidenceTexts,
+        liveSurfaceEvidence.cwdUnits,
       );
       workingFactsLintDropped = linted.dropped.length;
       if (linted.dropped.length > 0) {
@@ -2341,6 +2357,7 @@ export class OntoCompactOrchestrator {
       this.serializeOptions({
         homePrefix,
         uuidIndex,
+        instinctRankingContext: rankingContext,
         ...(steeredWfCap !== undefined ? { maxWorkingFactsTokens: steeredWfCap } : {}),
         ...(workingFactSteering !== undefined ? { workingFactSteering } : {}),
         onWorkingFactsTrim: (stats) => {

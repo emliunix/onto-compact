@@ -4,6 +4,7 @@
  */
 import { trimAtBoundary } from "../projection/tokens.js";
 import type {
+  CompactionKnobBudgetProfile,
   InstinctEvictionReason,
   InstinctMergeStats,
   InstinctRecord,
@@ -28,6 +29,38 @@ export const MAX_EVIDENCE_SEQS_PER_INSTINCT = 4;
 /** Lifecycle conditions are concise by contract so a 6k clamp cannot spend the budget on them. */
 export const MAX_APPLIES_WHILE_CHARS = 140;
 export const MAX_RECHECK_WHEN_CHARS = 120;
+
+/**
+ * Budget-profile multipliers applied to `maxInstincts` when Track 3 Working Facts is active:
+ * `fact-heavy` scales the instinct cap to 60% (floor 8) so Track 3 facts and Extra Notes retain
+ * headroom under the checkpoint cap, while `balanced` and `rule-heavy` keep the configured cap.
+ */
+export const INSTINCT_BUDGET_PROFILE_RATIOS: Readonly<
+  Record<CompactionKnobBudgetProfile, number>
+> = {
+  "fact-heavy": 0.6,
+  balanced: 1.0,
+  "rule-heavy": 1.0,
+};
+
+/** Floor applied when `budgetProfile` scales `maxInstincts` down. */
+export const MIN_STEERED_MAX_INSTINCTS = 8;
+
+/**
+ * Resolve the effective instinct cap for a compaction pass.
+ * When `budgetProfile` is omitted, `"balanced"`, or `"rule-heavy"`, returns `configuredMaxInstincts`
+ * unchanged. When `"fact-heavy"`, scales to `min(base, max(8, round(base * 0.6)))` (`15` at `25`).
+ */
+export function resolveEffectiveMaxInstincts(
+  configuredMaxInstincts: number,
+  budgetProfile?: CompactionKnobBudgetProfile,
+): number {
+  const base = Math.max(1, Math.floor(configuredMaxInstincts));
+  if (!budgetProfile) return base;
+  const ratio = INSTINCT_BUDGET_PROFILE_RATIOS[budgetProfile];
+  if (ratio >= 1.0) return base;
+  return Math.min(base, Math.max(MIN_STEERED_MAX_INSTINCTS, Math.round(base * ratio)));
+}
 
 
 

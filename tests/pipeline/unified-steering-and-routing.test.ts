@@ -2701,5 +2701,166 @@ ${JSON.stringify({
       expect(res.checkpoint.renderedText).toContain("-> /app/scene.h:1-40");
       expect(res.checkpoint.renderedText).not.toContain("-> 0x16c4");
     });
+
+    it("couples budgetProfile='fact-heavy' to effective maxInstincts and widens provenance lint with liveSurfacePrefix (r11 Fix 1 & Fix 2A)", async () => {
+      // Build a span whose liveSurfacePrefix carries a retained tool call with `cd /app && node vm_trace3.js`
+      // (stdout omits filename) and a retained assistant message stating `0x16c4`, plus a reasoning-only
+      // hex literal `0xdeadbeef` and a toolCall callId UUID that MUST NOT ground working facts.
+      const baseSpan = buildFixtureSpan();
+      const span: ProjectedSpan = {
+        ...baseSpan,
+        liveSurfacePrefix: [
+          ...baseSpan.liveSurfacePrefix,
+          {
+            seq: 50,
+            type: "assistant/message",
+            tokenCount: 40,
+            message: {
+              role: "assistant",
+              content: [
+                { type: "reasoning", text: "Internal guess only: 0xdeadbeef" },
+                { type: "text", text: "Verified jump table offset 0x16c4 in live trace." },
+                {
+                  type: "tool-call",
+                  id: "call-0xfeedcafe",
+                  callId: "call-0xfeedcafe",
+                  name: "bash",
+                  arguments: JSON.stringify({
+                    command: "cd /app && node vm_trace3.js",
+                  }),
+                },
+              ],
+            },
+          },
+          {
+            seq: 51,
+            type: "tool/result",
+            tokenCount: 10,
+            message: {
+              role: "tool",
+              toolCallId: "call-0xfeedcafe",
+              content: [{ type: "text", text: "OK frames=120\n" }],
+            },
+          },
+        ],
+      };
+
+      const distinctDomains = [
+        "alpha_shader", "bravo_lexer", "charlie_parser", "delta_linker", "echo_raster",
+        "foxtrot_audio", "golf_network", "hotel_crypto", "india_storage", "juliet_cache",
+        "kilo_scheduler", "lima_allocator", "mike_decoder", "november_encoder", "oscar_blit",
+        "papa_physics", "quebec_camera", "romeo_input", "sierra_font", "tango_atlas",
+        "uniform_scene", "victor_profiler",
+      ];
+      const twentyTwoInstincts = distinctDomains.map((domain, i) => ({
+        scope: "session" as const,
+        trigger: `modifying ${domain} subsystem in /app/${domain}.c`,
+        reflex: `validate ${domain} checksum table_${i + 1} explicitly`,
+        why: `${domain} corrupts frame output when unchecked`,
+        anchorSeq: span.cards[0]!.seqRange.start,
+      }));
+
+      const makeOrch = (budgetProfile: "fact-heavy" | "balanced") =>
+        new OntoCompactOrchestrator({
+          policy: {
+            workingFacts: true,
+            maxCheckpointTokens: 6_000,
+            maxInstincts: 25,
+            steering: "auto",
+          },
+          primaryLlm: {
+            async generate(req): Promise<LlmGenerateResponse> {
+              expect(req.purpose).toBe("steering-t2");
+              return {
+                text: JSON.stringify({
+                  budgetProfile,
+                  openEpisodeIds: ["EP-1"],
+                }),
+              };
+            },
+          },
+          coldLlm: {
+            async generate(req): Promise<LlmGenerateResponse> {
+              if (req.purpose === "pass0-cold") {
+                return {
+                  text: JSON.stringify({
+                    episodes: [
+                      {
+                        id: "EP-1",
+                        title: "Trace VM",
+                        inclusionCriteria: "Trace VM execution",
+                        status: "open",
+                      },
+                    ],
+                    priorEpisodeUpdates: [],
+                    instinctGuidance: "",
+                  }),
+                };
+              }
+              if (req.purpose === "pass2-episode") {
+                return {
+                  text: JSON.stringify({
+                    title: "Trace VM",
+                    status: "open",
+                    summary: "Traced VM execution.",
+                    anchors: ["/app/vm_trace3.js"],
+                    workingFacts: [
+                      {
+                        subject: "vm_trace3.js",
+                        kind: "value",
+                        claim: "Trace runner /app/vm_trace3.js verified jump table offset 0x16c4.",
+                        location: "/app/vm_trace3.js",
+                        epistemicStatus: "verified",
+                        reDerivationTier: "high",
+                        sourceSeq: span.cards[0]!.seqRange.start,
+                        producedByEpisode: "EP-1",
+                        activeForEpisodes: ["EP-1"],
+                      },
+                      {
+                        subject: "hallucinated reasoning literal",
+                        kind: "value",
+                        claim: "Unverified offset 0xdeadbeef from reasoning block.",
+                        epistemicStatus: "verified",
+                        reDerivationTier: "high",
+                        sourceSeq: span.cards[0]!.seqRange.start,
+                        producedByEpisode: "EP-1",
+                        activeForEpisodes: ["EP-1"],
+                      },
+                      {
+                        subject: "callId leak",
+                        kind: "value",
+                        claim: "Invocation 0xfeedcafe completed.",
+                        epistemicStatus: "verified",
+                        reDerivationTier: "high",
+                        sourceSeq: span.cards[0]!.seqRange.start,
+                        producedByEpisode: "EP-1",
+                        activeForEpisodes: ["EP-1"],
+                      },
+                    ],
+                  }),
+                };
+              }
+              if (req.purpose === "pass2-instinct") {
+                return { text: JSON.stringify({ instincts: twentyTwoInstincts }) };
+              }
+              return { text: JSON.stringify({ instincts: [] }) };
+            },
+          },
+          now: () => span.lastActivityTime + 1_000,
+        });
+
+      const factHeavyRes = await makeOrch("fact-heavy").compact(span, { cacheState: "warm" });
+      // Fix 2A: budgetProfile='fact-heavy' caps effective maxInstincts to 15 (25 * 0.6)
+      expect(factHeavyRes.checkpoint.manifest.instincts.length).toBeLessThanOrEqual(15);
+      expect(factHeavyRes.checkpoint.manifest.instincts.length).toBe(15);
+      // Fix 1: liveSurfacePrefix grounded `/app/vm_trace3.js` + `0x16c4`, while rejecting reasoning `0xdeadbeef` and callId UUID
+      const survivingFacts = factHeavyRes.checkpoint.manifest.workingFacts ?? [];
+      expect(survivingFacts.map((f) => f.subject)).toEqual(["vm_trace3.js"]);
+      expect(factHeavyRes.diagnosticReceipt.probeActivity?.workingFactsLintDropped).toBe(2);
+
+      // Contrast: budgetProfile='balanced' keeps configured maxInstincts (25) -> all 22 survive
+      const balancedRes = await makeOrch("balanced").compact(span, { cacheState: "warm" });
+      expect(balancedRes.checkpoint.manifest.instincts.length).toBe(22);
+    });
   });
 });

@@ -10,6 +10,7 @@ import type {
   EpisodeStatus,
   ReDerivationTier,
   StepCard,
+  SurfaceNode,
   WorkingFactCandidatePair,
   WorkingFactEpistemicStatus,
   WorkingFactRecord,
@@ -1478,9 +1479,14 @@ function stepCardFullTextForProvenance(card: StepCard): string {
   return stripAnsi(parts.join("\n"));
 }
 
-interface ScopedCwdEvidenceUnit {
+export interface ScopedCwdEvidenceUnit {
   cwd: string;
   raw: string;
+}
+
+export interface LiveSurfaceProvenanceEvidence {
+  texts: string[];
+  cwdUnits: ScopedCwdEvidenceUnit[];
 }
 
 interface EvidenceTextBlock {
@@ -1674,28 +1680,152 @@ function resolveScopedUnitCwd(
   return outputCwds[0] ?? parsedArgs.workdir;
 }
 
+function makeScopedCwdUnit(
+  outputText: string,
+  callArgsText: string,
+): ScopedCwdEvidenceUnit | undefined {
+  if (!outputText && !callArgsText) return undefined;
+  const cwd = resolveScopedUnitCwd(outputText, callArgsText);
+  if (!cwd) return undefined;
+  const rawParts: string[] = [];
+  if (outputText) rawParts.push(outputText);
+  if (callArgsText) {
+    rawParts.push(callArgsText);
+    const parsedArgs = parseToolCallArgsForCwd(callArgsText);
+    if (parsedArgs.commandText && parsedArgs.commandText !== callArgsText) {
+      rawParts.push(parsedArgs.commandText);
+    }
+  }
+  if (rawParts.length === 0) return undefined;
+  return { cwd, raw: rawParts.join("\n") };
+}
+
 function buildCardCwdUnits(card: StepCard): ScopedCwdEvidenceUnit[] {
   const units: ScopedCwdEvidenceUnit[] = [];
   const callsById = new Map<string, string>();
+  const toolCalls: Array<{ callId?: string; args: string }> = [];
   for (const tc of card.toolCalls) {
     const args = stripAnsi(tc.rawArguments || tc.argsPreview || "");
     if (tc.callId) callsById.set(tc.callId, args);
+    if (args) toolCalls.push({ ...(tc.callId ? { callId: tc.callId } : {}), args });
   }
+  const matchedCallIds = new Set<string>();
   for (const out of card.toolOutputs) {
+    if (out.callId) matchedCallIds.add(out.callId);
     const raw = stripAnsi(out.fullText || out.preview || "");
-    if (!raw) continue;
     const callArgs = out.callId ? callsById.get(out.callId) ?? "" : "";
-    const cwd = resolveScopedUnitCwd(raw, callArgs);
-    if (cwd) units.push({ cwd, raw });
+    const unit = makeScopedCwdUnit(raw, callArgs);
+    if (unit) units.push(unit);
+  }
+  for (const tc of toolCalls) {
+    if (tc.callId) {
+      if (matchedCallIds.has(tc.callId)) continue;
+      const unit = makeScopedCwdUnit("", tc.args);
+      if (unit) units.push(unit);
+    } else if (card.toolOutputs.length === 0) {
+      const unit = makeScopedCwdUnit("", tc.args);
+      if (unit) units.push(unit);
+    }
   }
   for (const ptc of card.ptcDispatches) {
     const raw = stripAnsi(ptc.fullOutput || ptc.outputPreview || "");
-    if (!raw) continue;
     const callArgs = stripAnsi(ptc.rawArguments || ptc.argsPreview || "");
-    const cwd = resolveScopedUnitCwd(raw, callArgs);
-    if (cwd) units.push({ cwd, raw });
+    const unit = makeScopedCwdUnit(raw, callArgs);
+    if (unit) units.push(unit);
   }
   return units;
+}
+
+/**
+ * Extract provenance-safe text blocks and scoped CWD evidence units from `span.liveSurfacePrefix`
+ * (retained live-tail user/assistant/tool messages visible to `T2-Steer` and the author).
+ *
+ * Strictly excludes `system`/`developer` prompts, `reasoning` blocks (never ground reasoning-only
+ * hex), and `callId`/`id`/`toolCallId` fields (never ground UUID substrings).
+ */
+export function extractLiveSurfaceProvenanceEvidence(
+  nodes: readonly SurfaceNode[],
+): LiveSurfaceProvenanceEvidence {
+  const texts: string[] = [];
+  const cwdUnits: ScopedCwdEvidenceUnit[] = [];
+  const callsById = new Map<string, string>();
+  const toolCalls: Array<{ callId?: string; args: string }> = [];
+  const toolOutputs: Array<{ callId?: string; raw: string }> = [];
+
+  for (const node of nodes) {
+    const msg = node.message;
+    if (!msg || msg.role === "system" || msg.role === "developer") continue;
+    const blocks = Array.isArray(msg.content) ? msg.content : [];
+    const nodeTextParts: string[] = [];
+
+    for (const block of blocks) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "reasoning" || block.type === "image") continue;
+      if (block.type === "text" && typeof block.text === "string") {
+        const clean = stripAnsi(block.text);
+        if (clean) {
+          texts.push(clean);
+          nodeTextParts.push(clean);
+        }
+      } else if (block.type === "tool-call") {
+        if (typeof block.name === "string" && block.name.length > 0) {
+          texts.push(block.name);
+        }
+        const rawArgs =
+          typeof block.arguments === "string"
+            ? stripAnsi(block.arguments)
+            : block.arguments && typeof block.arguments === "object"
+              ? stripAnsi(JSON.stringify(block.arguments))
+              : "";
+        if (rawArgs) {
+          texts.push(rawArgs);
+        }
+        const callId =
+          typeof block.callId === "string" && block.callId.length > 0
+            ? block.callId
+            : typeof block.id === "string" && block.id.length > 0
+              ? block.id
+              : undefined;
+        if (callId) {
+          callsById.set(callId, rawArgs);
+        }
+        if (rawArgs) {
+          toolCalls.push({ ...(callId ? { callId } : {}), args: rawArgs });
+        }
+      }
+    }
+
+    if (msg.role === "tool") {
+      const raw = nodeTextParts.join("\n");
+      const callId =
+        typeof msg.toolCallId === "string" && msg.toolCallId.length > 0
+          ? msg.toolCallId
+          : undefined;
+      if (raw || callId) {
+        toolOutputs.push({ ...(callId ? { callId } : {}), raw });
+      }
+    }
+  }
+
+  const matchedCallIds = new Set<string>();
+  for (const out of toolOutputs) {
+    if (out.callId) matchedCallIds.add(out.callId);
+    const callArgs = out.callId ? callsById.get(out.callId) ?? "" : "";
+    const unit = makeScopedCwdUnit(out.raw, callArgs);
+    if (unit) cwdUnits.push(unit);
+  }
+  for (const tc of toolCalls) {
+    if (tc.callId) {
+      if (matchedCallIds.has(tc.callId)) continue;
+      const unit = makeScopedCwdUnit("", tc.args);
+      if (unit) cwdUnits.push(unit);
+    } else if (toolOutputs.length === 0) {
+      const unit = makeScopedCwdUnit("", tc.args);
+      if (unit) cwdUnits.push(unit);
+    }
+  }
+
+  return { texts, cwdUnits };
 }
 
 function escapeRegExp(str: string): string {
@@ -1902,6 +2032,7 @@ export function lintWorkingFactsProvenance(
   inheritedIds: ReadonlySet<string> = new Set(),
   allSpanCards?: readonly StepCard[],
   extraEvidenceTexts?: readonly string[],
+  extraCwdUnits?: readonly ScopedCwdEvidenceUnit[],
 ): WorkingFactProvenanceLintResult {
   const lookupCard = (seq: number): StepCard | undefined => {
     if (typeof cardsBySeq === "function") return cardsBySeq(seq);
@@ -1938,15 +2069,23 @@ export function lintWorkingFactsProvenance(
   };
   let extraCombinedCache: EvidenceTextBlock | undefined;
   const getExtraCombined = (): EvidenceTextBlock | undefined => {
-    if (!extraEvidenceTexts || extraEvidenceTexts.length === 0) return undefined;
+    const hasTexts = Boolean(extraEvidenceTexts && extraEvidenceTexts.length > 0);
+    const hasUnits = Boolean(extraCwdUnits && extraCwdUnits.length > 0);
+    if (!hasTexts && !hasUnits) return undefined;
     if (!extraCombinedCache) {
-      const raw = stripAnsi(
-        extraEvidenceTexts
-          .filter((t) => typeof t === "string" && t.length > 0)
-          .join("\n"),
-      );
-      if (raw.length === 0) return undefined;
-      extraCombinedCache = { raw, lower: raw.toLowerCase() };
+      const raw = hasTexts
+        ? stripAnsi(
+            extraEvidenceTexts!
+              .filter((t) => typeof t === "string" && t.length > 0)
+              .join("\n"),
+          )
+        : "";
+      if (raw.length === 0 && !hasUnits) return undefined;
+      extraCombinedCache = {
+        raw,
+        lower: raw.toLowerCase(),
+        ...(hasUnits ? { cwdUnits: extraCwdUnits! } : {}),
+      };
     }
     return extraCombinedCache;
   };
@@ -1977,8 +2116,13 @@ export function lintWorkingFactsProvenance(
         );
       }
     }
-    // Also allow literals verified in supplied extra evidence (e.g. `priorCheckpointText`).
-    if (missingLiterals.length > 0 && extraEvidenceTexts && extraEvidenceTexts.length > 0) {
+    // Also allow literals verified in supplied extra evidence (e.g. `priorCheckpointText`
+    // and retained `liveSurfacePrefix` messages/tool calls/outputs).
+    if (
+      missingLiterals.length > 0 &&
+      ((extraEvidenceTexts && extraEvidenceTexts.length > 0) ||
+        (extraCwdUnits && extraCwdUnits.length > 0))
+    ) {
       const extraText = getExtraCombined();
       if (extraText) {
         missingLiterals = missingLiterals.filter(

@@ -7,6 +7,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   DEFAULT_MAX_WORKING_FACTS_RATIO,
+  INSTINCT_BUDGET_PROFILE_RATIOS,
+  MIN_STEERED_MAX_INSTINCTS,
   demoteWorkingFactToPointer,
   lintWorkingFactsProvenance,
   mergeAndEnforceInstinctCap,
@@ -16,6 +18,7 @@ import {
   rankAnchorsBySalience,
   rankPinsBySalience,
   rankWorkingFactsBySalience,
+  resolveEffectiveMaxInstincts,
   resolveMaxWorkingFactsTokens,
   sanitizeFactSubject,
   sanitizeNoteTopic,
@@ -1145,5 +1148,197 @@ describe("P1-2 extraNotes bug fixes", () => {
     expect(pressured.tokenCount).toBeLessThanOrEqual(cap);
     expect(pressured.renderedText).toContain("0x401000 gamma=1.25");
     expect(pressured.manifest.instincts[0]!.why.length).toBeLessThanOrEqual(110);
+  });
+});
+
+describe("r11 Fix 2A, Fix 2C, and trim-gate interaction", () => {
+  it("resolveEffectiveMaxInstincts scales fact-heavy to 0.6x with floor 8 and leaves balanced/rule-heavy unchanged (Fix 2A)", () => {
+    expect(INSTINCT_BUDGET_PROFILE_RATIOS).toEqual({
+      "fact-heavy": 0.6,
+      balanced: 1.0,
+      "rule-heavy": 1.0,
+    });
+    expect(MIN_STEERED_MAX_INSTINCTS).toBe(8);
+    expect(resolveEffectiveMaxInstincts(25, "fact-heavy")).toBe(15);
+    expect(resolveEffectiveMaxInstincts(25, "balanced")).toBe(25);
+    expect(resolveEffectiveMaxInstincts(25, "rule-heavy")).toBe(25);
+    expect(resolveEffectiveMaxInstincts(25, undefined)).toBe(25);
+    // Floor at 8 for small bases, never exceeding configured base (minimum 1)
+    expect(resolveEffectiveMaxInstincts(10, "fact-heavy")).toBe(8);
+    expect(resolveEffectiveMaxInstincts(5, "fact-heavy")).toBe(5);
+    expect(resolveEffectiveMaxInstincts(0, "fact-heavy")).toBe(1);
+  });
+
+  it("serializeCheckpoint hard-clamp preserves instinctRankingContext so open/pinned instincts outrank closed ones (Fix 2C)", () => {
+    // 14 instincts total:
+    // - 6 anchored strictly inside closed seq range [50, 60] with higher lastConfirmedTurn (4)
+    // - 8 anchored strictly inside open+pinned seq range [1, 10] with lower lastConfirmedTurn (2)
+    // Without instinctRankingContext, closed instincts win on recency.
+    // With instinctRankingContext forwarded into hard-clamp, open+pinned (+9) vs closed (-4)
+    // flips retention so every open+pinned instinct survives ahead of closed-only instincts.
+    const closedInstincts = Array.from({ length: 6 }, (_, i) =>
+      makeInstinct({
+        id: `INST-CLOSED-${i + 1}`,
+        scope: "session",
+        trigger: `closed legacy step ${i + 1} in /app/old_${i}.c`,
+        reflex: `legacy closed rule ${i + 1} with long description ${"detail ".repeat(12)}`,
+        why: `closed rationale ${i + 1}`,
+        anchorSeq: 50 + i,
+        lastConfirmedTurn: 4,
+      }),
+    );
+    const activeInstincts = Array.from({ length: 8 }, (_, i) =>
+      makeInstinct({
+        id: `INST-OPEN-${i + 1}`,
+        scope: "session",
+        trigger: `active pinned step ${i + 1} in /app/cur_${i}.c`,
+        reflex: `active open rule ${i + 1} with long description ${"detail ".repeat(12)}`,
+        why: `open rationale ${i + 1}`,
+        anchorSeq: 1 + i,
+        lastConfirmedTurn: 2,
+      }),
+    );
+    const manifest: CheckpointManifest = {
+      schemaVersion: 2,
+      episodes: [
+        makeEpisode({ id: "EP-OPEN", status: "open", seqRanges: [{ start: 1, end: 10 }] }),
+        makeEpisode({ id: "EP-CLOSED", status: "closed", seqRanges: [{ start: 50, end: 60 }] }),
+      ],
+      instincts: [...closedInstincts, ...activeInstincts],
+      pinnedConstraints: [],
+    };
+    const full = serializeCheckpoint(manifest, 6_000, { workingFacts: true });
+    // Choose a cap tight enough to force hard-clamp instinct eviction down to ~8-10 instincts
+    const cap = Math.floor(full.tokenCount * 0.62);
+    const withoutContext = serializeCheckpoint(manifest, cap, { workingFacts: true });
+    const withContext = serializeCheckpoint(manifest, cap, {
+      workingFacts: true,
+      instinctRankingContext: {
+        pinnedSeqRanges: [{ start: 1, end: 10 }],
+        openSeqRanges: [{ start: 1, end: 10 }],
+        closedSeqRanges: [{ start: 50, end: 60 }],
+      },
+    });
+    expect(withContext.tokenCount).toBeLessThanOrEqual(cap);
+    expect(withContext.manifest.instincts.length).toBeLessThan(manifest.instincts.length);
+    const keptWith = new Set(withContext.manifest.instincts.map((i) => i.id));
+    const keptWithout = new Set(withoutContext.manifest.instincts.map((i) => i.id));
+    // With ranking context, every open+pinned instinct survives ahead of closed-only instincts
+    for (const inst of activeInstincts) {
+      expect(keptWith.has(inst.id)).toBe(true);
+    }
+    const keptClosedWith = closedInstincts.filter((i) => keptWith.has(i.id)).length;
+    const keptClosedWithout = closedInstincts.filter((i) => keptWithout.has(i.id)).length;
+    expect(keptClosedWith).toBeLessThan(keptClosedWithout);
+  });
+
+  it("does not evict under-cap Working Facts at yieldRank 35 for non-fact checkpoint bloat, but falls back in hard-clamp before instinct core tightening", () => {
+    // Working facts are non-pointerable hex facts staying WELL UNDER maxWorkingFactsTokens (1200).
+    // Meanwhile open narrative + verbose instinct boilerplate pushes total tokens over cap.
+    const nonPointerFacts: WorkingFactRecord[] = [
+      makeFact({
+        id: "FACT-01",
+        subject: "/app/orig:.rodata",
+        kind: "value",
+        claim: "0x16c4 jump table stride=8",
+        location: "0x16c4",
+        reDerivationTier: "high",
+        activeForEpisodes: ["EP-1"],
+      }),
+      makeFact({
+        id: "FACT-02",
+        subject: "/app/orig:.text",
+        kind: "value",
+        claim: "0x4012a0 checksum poly=0xedb88320",
+        location: "0x4012a0",
+        reDerivationTier: "high",
+        activeForEpisodes: ["EP-1"],
+      }),
+    ];
+    const manifest: CheckpointManifest = {
+      schemaVersion: 2,
+      episodes: [
+        makeEpisode({
+          id: "EP-1",
+          status: "open",
+          summary: [
+            "Open work on /app/orig binary.",
+            ...Array.from({ length: 14 }, (_, i) => `- Substep ${i + 1}: verified intermediate buffer state ${"padding ".repeat(8)}`),
+          ].join("\n"),
+        }),
+      ],
+      instincts: Array.from({ length: 10 }, (_, i) =>
+        makeInstinct({
+          id: `INST-${i + 1}`,
+          trigger: `step ${i + 1} in /app/m${i}.c`,
+          reflex: `apply verified invariant ${i + 1}`,
+          why: "verbose instinct rationale boilerplate ".repeat(14),
+          appliesWhile: "verbose applies while clause ".repeat(8),
+          recheckWhen: "verbose recheck trigger ".repeat(8),
+        }),
+      ),
+      pinnedConstraints: [],
+      workingFacts: nonPointerFacts,
+    };
+
+    const full = serializeCheckpoint(manifest, 6_000, {
+      workingFacts: true,
+      maxWorkingFactsTokens: 1_200,
+    });
+    // Moderate pressure: over total cap by ~300 tokens, easily resolved by tightening open narrative
+    // and instinct boilerplate. Under-cap Working Facts MUST NOT be evicted at yieldRank 35.
+    const moderateCap = full.tokenCount - 300;
+    const moderate = serializeCheckpoint(manifest, moderateCap, {
+      workingFacts: true,
+      maxWorkingFactsTokens: 1_200,
+    });
+    expect(moderate.tokenCount).toBeLessThanOrEqual(moderateCap);
+    expect(moderate.manifest.workingFacts?.map((f) => f.id)).toEqual(["FACT-01", "FACT-02"]);
+
+    // Extreme pressure: even after open-narrative tighten, boilerplate elimination, and instinct
+    // trim down to 8, total still exceeds cap — hard-clamp MUST fall back to evicting Working
+    // Facts BEFORE tightening instinct cores so tokenCount <= cap still holds.
+    const extremeManifest: CheckpointManifest = {
+      schemaVersion: 2,
+      episodes: [makeEpisode({ id: "EP-1", status: "open", summary: "Open work on /app/orig." })],
+      instincts: Array.from({ length: 8 }, (_, i) =>
+        makeInstinct({
+          id: `INST-${i + 1}`,
+          trigger: `unique trigger ${i + 1} on /app/mod${i}.c`,
+          reflex: `unique mandatory reflex rule ${i + 1} preserve exact framing`,
+          why: "",
+        }),
+      ),
+      pinnedConstraints: [],
+      workingFacts: Array.from({ length: 12 }, (_, i) =>
+        makeFact({
+          id: `FACT-${String(i + 1).padStart(2, "0")}`,
+          subject: `/app/orig:sym_${i + 1}`,
+          kind: "value",
+          claim: `0x${(0x1000 + i * 0x10).toString(16)} decoded constant table entry ${i + 1} with payload`,
+          location: `0x${(0x1000 + i * 0x10).toString(16)}`,
+          reDerivationTier: "high",
+          activeForEpisodes: ["EP-1"],
+        }),
+      ),
+    };
+    const extremeFull = serializeCheckpoint(extremeManifest, 6_000, {
+      workingFacts: true,
+      maxWorkingFactsTokens: 2_000,
+    });
+    // Trim ~120 tokens below full (all 12 facts are well under maxWorkingFactsTokens=2000, and
+    // there are only 8 instincts so instinct count cannot shrink further above 8).
+    const extremeCap = extremeFull.tokenCount - 120;
+    const extreme = serializeCheckpoint(extremeManifest, extremeCap, {
+      workingFacts: true,
+      maxWorkingFactsTokens: 2_000,
+    });
+    expect(extreme.tokenCount).toBeLessThanOrEqual(extremeCap);
+    // Hard-clamp evicted Working Facts while keeping all 8 instinct cores intact
+    expect((extreme.manifest.workingFacts ?? []).length).toBeLessThan(12);
+    expect(extreme.manifest.instincts.length).toBe(8);
+    expect(extreme.manifest.instincts[0]!.reflex).toBe(
+      "unique mandatory reflex rule 1 preserve exact framing",
+    );
   });
 });
