@@ -13,8 +13,21 @@ import {
   resolveCategoryModelRoute,
   selectCompactionPlan,
 } from "../../src/pipeline/orchestrator.js";
-import { clampCompactionKnobs, countBlockedPinMutations, parseSteeringKnobsResponse } from "../../src/pipeline/parsers.js";
-import { parseCheckpoint, ShrinkInvariantError } from "../../src/memory/index.js";
+import {
+  clampCompactionKnobs,
+  countBlockedPinMutations,
+  parseEpisodeSummaryResponse,
+  parsePass0Ontology,
+  parseSteeringKnobsResponse,
+  parseWorkingFactItems,
+} from "../../src/pipeline/parsers.js";
+import { buildColdPass2EpisodePrompt } from "../../src/pipeline/prompts.js";
+import {
+  mergeEpisodes,
+  parseCheckpoint,
+  resolveMaxWorkingFactsTokens,
+  ShrinkInvariantError,
+} from "../../src/memory/index.js";
 import { validateDiagnosticReceipt } from "../../src/pipeline/diagnostics.js";
 import { projectSessionSpan } from "../../src/projection/projector.js";
 import { AUTHORING_MAX_OUTPUT_TOKENS } from "../../src/types.js";
@@ -1955,6 +1968,512 @@ ${JSON.stringify({
       expect(clamped.extraNotesFocus).toBeDefined();
       expect(clamped.extraNotesFocus!.length).toBeLessThanOrEqual(160);
       expect(longFocus.startsWith(`${clamped.extraNotesFocus!} `)).toBe(true);
+    });
+
+    it("honors steered fact-heavy maxWorkingFactsTokens (2400 tok) without overwriting it to 1800 tok and reports workingFactsTrimmed accurately (r8 P0-1)", async () => {
+      // Build 36 distinct verified Working Facts (~2,100 tokens total):
+      // > 1,800 tok default cap (balanced), < 2,400 tok steered cap (fact-heavy).
+      const priorFacts: NonNullable<CheckpointManifest["workingFacts"]> = Array.from(
+        { length: 36 },
+        (_, i) => {
+          const idx = String(i + 1).padStart(2, "0");
+          const hex = `0x${(0x3100 + i * 16).toString(16)}`;
+          return {
+            id: `FACT-${idx}`,
+            subject: `/app/orig:rodata_const_${idx}`,
+            kind: "value" as const,
+            claim: `Address ${hex} holds IEEE-754 float table entry ${idx} for scene geometry lighting, surface normal reflection, shadow bias attenuation, and material reflectance calibration`,
+            location: `/app/orig@${hex}`,
+            epistemicStatus: "verified" as const,
+            sourceSeq: 5,
+            producedByEpisode: "E1",
+            activeForEpisodes: ["E1"],
+            reDerivationTier: "high" as const,
+            lastConfirmedTurn: 1,
+          };
+        },
+      );
+      const priorManifest: CheckpointManifest = {
+        schemaVersion: 2,
+        episodes: [
+          {
+            id: "E1",
+            title: "Reverse-engineer /app/orig",
+            status: "open",
+            summary: "Decoding /app/orig .rodata constants.",
+            anchors: ["/app/orig"],
+            seqRanges: [{ start: 1, end: 8 }],
+            lastUpdatedTurn: 1,
+          },
+        ],
+        instincts: [],
+        pinnedConstraints: [],
+        workingFacts: priorFacts,
+      };
+      // Serialize prior checkpoint with generous cap so all 32 facts round-trip into priorManifest.
+      const priorCkpt = (await import("../../src/memory/index.js")).serializeCheckpoint(
+        priorManifest,
+        12_000,
+        { workingFacts: true, maxWorkingFactsTokens: 4_000 },
+      );
+      expect(priorCkpt.manifest.workingFacts).toHaveLength(36);
+
+      const runWithProfile = async (budgetProfile: "fact-heavy" | "balanced") => {
+        const span = buildFixtureSpan({
+          priorCheckpointText: priorCkpt.renderedText,
+          priorCheckpointManifest: priorCkpt.manifestArtifact,
+          shadowedRouteTokenCount: 20_000,
+        });
+        const orch = new OntoCompactOrchestrator({
+          policy: {
+            workingFacts: true,
+            maxCheckpointTokens: 6_000,
+          },
+          primaryLlm: {
+            async generate(): Promise<LlmGenerateResponse> {
+              return {
+                text: JSON.stringify({
+                  budgetProfile,
+                  nextMilestone: "Verify /app/render.ppm",
+                }),
+                usage: { inputTokens: 8_000, outputTokens: 80, cacheReadTokens: 7_500 },
+              };
+            },
+          },
+          coldLlm: {
+            async generate(req): Promise<LlmGenerateResponse> {
+              if (req.purpose === "pass0-cold") {
+                return {
+                  text: JSON.stringify({
+                    episodes: [
+                      { id: "E1", title: "Reverse-engineer /app/orig", inclusionCriteria: "Decode", status: "open" },
+                    ],
+                    priorEpisodeUpdates: [],
+                    instinctGuidance: "Preserve /app/orig constants.",
+                  }),
+                };
+              }
+              if (req.purpose === "pass2-episode") {
+                return {
+                  text: JSON.stringify({
+                    title: "Reverse-engineer /app/orig",
+                    status: "open",
+                    summary: "Continuing /app/orig decode.",
+                    anchors: ["/app/orig"],
+                    workingFacts: [],
+                  }),
+                };
+              }
+              return { text: JSON.stringify({ instincts: [] }) };
+            },
+          },
+          now: () => span.lastActivityTime + 30_000,
+        });
+        return orch.compact(span, { cacheState: "warm" });
+      };
+
+      const factHeavyRes = await runWithProfile("fact-heavy");
+      const balancedRes = await runWithProfile("balanced");
+
+      // Under balanced (1,800 tok cap), trimming MUST occur and workingFactsTrimmed MUST match the evicted count.
+      const balancedCount = balancedRes.checkpoint.manifest.workingFacts?.length ?? 0;
+      expect(balancedCount).toBeLessThan(36);
+      expect(balancedRes.diagnosticReceipt.probeActivity?.workingFactsTrimmed).toBe(36 - balancedCount);
+
+      // Under fact-heavy (2,400 tok steered cap), ALL 36 facts fit
+      // and workingFactsTrimmed accurately reflects 0 trimmed.
+      const factHeavyCount = factHeavyRes.checkpoint.manifest.workingFacts?.length ?? 0;
+      expect(factHeavyCount).toBe(36);
+      expect(factHeavyRes.diagnosticReceipt.probeActivity?.workingFactsTrimmed).toBe(0);
+    });
+
+    it("uses epDef.id in Pass-2 prompt schema and canonicalizes hallucinated producedByEpisode/activeForEpisodes IDs (r8 P0-2)", () => {
+      const prompt = buildColdPass2EpisodePrompt({
+        epDef: { id: "E1", title: "Decode binary", inclusionCriteria: "Decode", status: "open" },
+        otherOpen: [],
+        factIds: [],
+        lengthDirective: "Keep concise.",
+        cardsPayload: "T01-S01 card",
+        extraNotesEnabled: false,
+        workingFactsEnabled: true,
+      });
+      expect(prompt).toContain('"producedByEpisode":"E1","activeForEpisodes":["E1"]');
+      expect(prompt).not.toContain('"producedByEpisode":"ep-1"');
+      expect(prompt).not.toContain('"activeForEpisodes":["ep-1"]');
+
+      const parsed = parseEpisodeSummaryResponse(
+        JSON.stringify({
+          title: "Decode binary",
+          status: "open",
+          summary: "Decoded constants.",
+          anchors: ["/app/orig"],
+          workingFacts: [
+            {
+              subject: "/app/orig:eps",
+              kind: "value",
+              claim: "eps=0x38d1b717",
+              epistemicStatus: "verified",
+              sourceSeq: 12,
+              producedByEpisode: "ep-1",
+              activeForEpisodes: ["ep-1", "E2", "ghost-ep", "E2"],
+            },
+          ],
+        }),
+        { id: "E1", title: "Decode binary", inclusionCriteria: "Decode", status: "open" },
+        [],
+        new Set(["E1", "E2"]),
+      );
+      expect(parsed.workingFacts).toHaveLength(1);
+      expect(parsed.workingFacts![0]!.producedByEpisode).toBe("E1");
+      expect(parsed.workingFacts![0]!.activeForEpisodes).toEqual(["E2"]);
+
+      // When ALL activeForEpisodes are hallucinated (e.g. ["ep-1"]), falls back to [defaultEpisodeId] ("E1")
+      const parsedAllGhost = parseEpisodeSummaryResponse(
+        JSON.stringify({
+          title: "Decode binary",
+          status: "open",
+          summary: "Decoded constants.",
+          anchors: ["/app/orig"],
+          workingFacts: [
+            {
+              subject: "/app/orig:scale",
+              kind: "value",
+              claim: "scale=0x437ffd71",
+              epistemicStatus: "verified",
+              sourceSeq: 14,
+              producedByEpisode: "ep-1",
+              activeForEpisodes: ["ep-1"],
+            },
+          ],
+        }),
+        { id: "E1", title: "Decode binary", inclusionCriteria: "Decode", status: "open" },
+        [],
+        new Set(["E1"]),
+      );
+      expect(parsedAllGhost.workingFacts![0]!.producedByEpisode).toBe("E1");
+      expect(parsedAllGhost.workingFacts![0]!.activeForEpisodes).toEqual(["E1"]);
+    });
+
+    it("honors explicit policy.maxWorkingFactsTokens over steered budgetProfile (#04 P0-1-A)", () => {
+      // resolveMaxWorkingFactsTokens: explicit positive finite configured cap MUST beat budgetProfile.
+      expect(resolveMaxWorkingFactsTokens(6_000, 900, "fact-heavy")).toBe(900);
+      expect(resolveMaxWorkingFactsTokens(6_000, undefined, "fact-heavy")).toBe(2_400);
+      expect(resolveMaxWorkingFactsTokens(6_000, 0, "fact-heavy")).toBe(2_400);
+
+      // clampCompactionKnobs: when policy.maxWorkingFactsTokens is an explicit positive finite number,
+      // clamped knobs omit budgetProfile so receipt appliedKnobs stays truthful.
+      const span = buildFixtureSpan();
+      const clampedExplicit = clampCompactionKnobs(
+        { budgetProfile: "fact-heavy", nextMilestone: "Check /app/orig" },
+        span,
+        undefined,
+        { maxCheckpointTokens: 6_000, maxWorkingFactsTokens: 900 },
+      );
+      expect(clampedExplicit.budgetProfile).toBeUndefined();
+      expect(clampedExplicit.nextMilestone).toBe("Check /app/orig");
+
+      const clampedDefault = clampCompactionKnobs(
+        { budgetProfile: "fact-heavy", nextMilestone: "Check /app/orig" },
+        span,
+        undefined,
+        { maxCheckpointTokens: 6_000 },
+      );
+      expect(clampedDefault.budgetProfile).toBe("fact-heavy");
+    });
+
+    it("remaps Working Fact episode IDs across mergeEpisodes consolidation/cap compaction and excludes zero-card ontology episodes (#05 P0-2-A)", async () => {
+      // 1. Direct mergeEpisodes unit check: overlap consolidation AND cap compaction fire onEpisodeRemap.
+      const remaps: Array<[string, string]> = [];
+      const merged = mergeEpisodes(
+        [
+          {
+            id: "EP-OLD",
+            title: "Decode ray tracer binary",
+            status: "open",
+            summary: "Started decoding /app/orig",
+            anchors: ["/app/orig", "/app/render.ppm"],
+            seqRanges: [{ start: 1, end: 10 }],
+            lastUpdatedTurn: 1,
+          },
+          {
+            id: "EP-CLOSED-1",
+            title: "Setup toolchain",
+            status: "closed",
+            summary: "Installed gcc",
+            anchors: ["/usr/bin/gcc"],
+            seqRanges: [{ start: 11, end: 15 }],
+            lastUpdatedTurn: 1,
+          },
+          {
+            id: "EP-CLOSED-2",
+            title: "Verify sandbox",
+            status: "closed",
+            summary: "Checked disk space",
+            anchors: ["/tmp/check"],
+            seqRanges: [{ start: 16, end: 20 }],
+            lastUpdatedTurn: 1,
+          },
+        ],
+        [
+          {
+            id: "EP-NEW-DUP",
+            title: "Decode ray tracer binary",
+            status: "open",
+            summary: "Decoded sphere constants in /app/orig",
+            anchors: ["/app/orig", "/app/render.ppm"],
+            seqRanges: [{ start: 21, end: 30 }],
+            lastUpdatedTurn: 2,
+          },
+        ],
+        [],
+        2,
+        {
+          maxEpisodes: 2, // Force cap compaction of the two closed episodes
+          onEpisodeRemap: (fromId, toId) => remaps.push([fromId, toId]),
+        },
+      );
+      expect(remaps.some(([from, to]) => from === "EP-NEW-DUP" && to === "EP-OLD")).toBe(true);
+      expect(remaps.some(([from, to]) => from === "EP-CLOSED-1" && to === "EP-CLOSED-2")).toBe(true);
+      expect(merged.map((e) => e.id)).toEqual(["EP-OLD", "EP-CLOSED-2"]);
+
+      // 2. End-to-end orchestrator check:
+      // - Pass-0 proposes a zero-card ghost episode ("EP-EMPTY") alongside an active overlapping episode ("EP-NEW-DUP")
+      // - Pass-2 fact cites "EP-EMPTY" in activeForEpisodes (must be rejected because zero-card)
+      // - mergeEpisodes consolidates "EP-NEW-DUP" -> "EP-PRIOR" and remaps the fact's producedByEpisode & activeForEpisodes
+      const priorManifest: CheckpointManifest = {
+        schemaVersion: 1,
+        episodes: [
+          {
+            id: "EP-PRIOR",
+            title: "Reverse-engineer /app/orig",
+            status: "open",
+            summary: "Started inspecting /app/orig.",
+            anchors: ["/app/orig"],
+            seqRanges: [{ start: 1, end: 5 }],
+            lastUpdatedTurn: 1,
+          },
+        ],
+        instincts: [],
+        pinnedConstraints: [],
+        workingFacts: [],
+      };
+      const priorCkpt = (await import("../../src/memory/index.js")).serializeCheckpoint(
+        priorManifest,
+        6_000,
+        { workingFacts: true },
+      );
+      const span = buildFixtureSpan({
+        priorCheckpointText: priorCkpt.renderedText,
+        priorCheckpointManifest: priorCkpt.manifestArtifact,
+      });
+
+      const orch = new OntoCompactOrchestrator({
+        policy: { workingFacts: true, maxCheckpointTokens: 6_000, steering: "off" },
+        primaryLlm: {
+          async generate(): Promise<LlmGenerateResponse> {
+            throw new Error("primaryLlm must not be called when steering is off");
+          },
+        },
+        coldLlm: {
+          async generate(req): Promise<LlmGenerateResponse> {
+            if (req.purpose === "pass0-cold") {
+              return {
+                text: JSON.stringify({
+                  episodes: [
+                    { id: "EP-NEW-DUP", title: "Reverse-engineer /app/orig", inclusionCriteria: "Decode /app/orig", status: "open" },
+                    { id: "EP-EMPTY", title: "Unrelated packaging task", inclusionCriteria: "Only zip archive packaging", status: "open" },
+                  ],
+                  priorEpisodeUpdates: [],
+                  instinctGuidance: "",
+                }),
+              };
+            }
+            if (req.purpose === "pass2-episode") {
+              return {
+                text: JSON.stringify({
+                  title: "Reverse-engineer /app/orig",
+                  status: "open",
+                  summary: "Verified /app/orig constants.",
+                  anchors: ["/app/orig"],
+                  workingFacts: [
+                    {
+                      subject: "/app/orig:eps",
+                      kind: "value",
+                      claim: "Inspected /app/orig binary",
+                      epistemicStatus: "verified",
+                      sourceSeq: span.cards[0]!.seqRange.start,
+                      producedByEpisode: "EP-NEW-DUP",
+                      activeForEpisodes: ["EP-NEW-DUP", "EP-EMPTY"],
+                    },
+                  ],
+                }),
+              };
+            }
+            return { text: JSON.stringify({ instincts: [] }) };
+          },
+        },
+        now: () => span.lastActivityTime + 30_000,
+      });
+
+      const res = await orch.compact(span, { cacheState: "cold" });
+      const finalEpIds = new Set(res.checkpoint.manifest.episodes.map((e) => e.id));
+      expect(finalEpIds.has("EP-PRIOR")).toBe(true);
+      expect(finalEpIds.has("EP-NEW-DUP")).toBe(false);
+      expect(finalEpIds.has("EP-EMPTY")).toBe(false);
+
+      const facts = res.checkpoint.manifest.workingFacts ?? [];
+      expect(facts).toHaveLength(1);
+      expect(facts[0]!.producedByEpisode).toBe("EP-PRIOR");
+      // EP-EMPTY was excluded from Pass-2 validEpisodeIds, and EP-NEW-DUP remapped to EP-PRIOR
+      expect(facts[0]!.activeForEpisodes).toEqual(["EP-PRIOR"]);
+    });
+
+    it("preserves explicit activeForEpisodes: [] as HEAD semantics and enforces explicit empty validEpisodeIds (#06 P0-2-B, #07 P0-2-C)", () => {
+      // Explicit empty activeForEpisodes: [] means HEAD semantics (`undefined`), NOT `[defaultEpisodeId]`.
+      const parsedEmptyActive = parseWorkingFactItems(
+        [
+          {
+            subject: "/app/orig:head_fact",
+            kind: "value",
+            claim: "eps=0x38d1b717",
+            epistemicStatus: "verified",
+            sourceSeq: 12,
+            producedByEpisode: "E1",
+            activeForEpisodes: [],
+          },
+        ],
+        "E1",
+        12,
+        1,
+        new Set(["E1", "E2"]),
+      );
+      expect(parsedEmptyActive).toHaveLength(1);
+      expect(parsedEmptyActive[0]!.activeForEpisodes).toBeUndefined();
+
+      // Explicit empty validEpisodeIds (`new Set()`) MUST still enforce membership (falling back to defaultEpisodeId).
+      const parsedEmptyValidSet = parseWorkingFactItems(
+        [
+          {
+            subject: "/app/orig:ghost_fact",
+            kind: "value",
+            claim: "eps=0x38d1b717",
+            epistemicStatus: "verified",
+            sourceSeq: 12,
+            producedByEpisode: "ep-ghost",
+            activeForEpisodes: ["ep-ghost"],
+          },
+        ],
+        "E1",
+        12,
+        1,
+        new Set(),
+      );
+      expect(parsedEmptyValidSet).toHaveLength(1);
+      expect(parsedEmptyValidSet[0]!.producedByEpisode).toBe("E1");
+      expect(parsedEmptyValidSet[0]!.activeForEpisodes).toEqual(["E1"]);
+
+      // parseEpisodeSummaryResponse guarantees def.id is valid even when validEpisodeIds is omitted or empty.
+      const parsedSummary = parseEpisodeSummaryResponse(
+        JSON.stringify({
+          title: "Decode",
+          status: "open",
+          summary: "Done.",
+          anchors: ["/app/orig"],
+          workingFacts: [
+            {
+              subject: "/app/orig:k",
+              kind: "value",
+              claim: "k=1",
+              epistemicStatus: "verified",
+              sourceSeq: 12,
+              producedByEpisode: "ep-1",
+              activeForEpisodes: ["ep-1"],
+            },
+          ],
+        }),
+        { id: "E1", title: "Decode", inclusionCriteria: "Decode", status: "open" },
+        [],
+        new Set(),
+      );
+      expect(parsedSummary.workingFacts![0]!.producedByEpisode).toBe("E1");
+      expect(parsedSummary.workingFacts![0]!.activeForEpisodes).toEqual(["E1"]);
+    });
+
+    it("deduplicates duplicate Pass-0 episode IDs and prevents stale or cyclic episode remaps (OC-01)", () => {
+      const span = buildFixtureSpan();
+      const ontology = parsePass0Ontology(
+        JSON.stringify({
+          episodes: [
+            {
+              id: "ep-dup",
+              title: "Audio Engine Setup",
+              inclusionCriteria: "audio mixer config",
+              status: "closed",
+            },
+            {
+              id: "ep-dup",
+              title: "Shader Pipeline Rewrite",
+              inclusionCriteria: "fragment shader compilation",
+              status: "open",
+            },
+          ],
+        }),
+        span,
+        [],
+        "cold",
+      );
+      expect(ontology.episodes).toHaveLength(1);
+      expect(ontology.episodes[0]!.id).toBe("ep-dup");
+      expect(ontology.episodes[0]!.status).toBe("open");
+      expect(ontology.episodes[0]!.inclusionCriteria).toContain("fragment shader compilation");
+
+      // Even if mergeEpisodes is called directly with duplicate IDs in newEpisodes where the
+      // first consolidates into prior "ep-prior" and the second survives as "ep-dup",
+      // onEpisodeRemap must never emit a stale remap for a surviving ID or a 2-cycle.
+      const remaps = new Map<string, string>();
+      const merged = mergeEpisodes(
+        [
+          {
+            id: "ep-prior",
+            title: "Audio Engine Setup",
+            status: "closed",
+            summary: "Configured audio engine.",
+            anchors: ["/app/audio.c"],
+            seqRanges: [{ start: 1, end: 5 }],
+            lastUpdatedTurn: 1,
+          },
+        ],
+        [
+          {
+            id: "ep-dup",
+            title: "Audio Engine Setup",
+            status: "closed",
+            summary: "Tweaked audio engine.",
+            anchors: ["/app/audio.c"],
+            seqRanges: [{ start: 6, end: 8 }],
+            lastUpdatedTurn: 2,
+          },
+          {
+            id: "ep-dup",
+            title: "Completely Unrelated Quantum Solver",
+            status: "open",
+            summary: "Implemented solver.",
+            anchors: ["/app/solver.py"],
+            seqRanges: [{ start: 9, end: 12 }],
+            lastUpdatedTurn: 3,
+          },
+        ],
+        [],
+        3,
+        {
+          maxEpisodes: 1,
+          onEpisodeRemap: (fromId, toId) => remaps.set(fromId, toId),
+        },
+      );
+      expect(merged.map((e) => e.id)).toEqual(["ep-dup"]);
+      // Surviving "ep-dup" must NOT appear as a remap source; only dropped "ep-prior" -> "ep-dup".
+      expect(remaps.has("ep-dup")).toBe(false);
+      expect(remaps.get("ep-prior")).toBe("ep-dup");
     });
   });
 });

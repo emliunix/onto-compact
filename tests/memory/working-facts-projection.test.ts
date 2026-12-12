@@ -1045,4 +1045,564 @@ describe("Normalized provenance lint & bounded PluginReceipt drop telemetry", ()
       reason: "steered_retire",
     });
   });
+
+  it("recalls asymmetric umbrella-fact contradictions via specific features + Szymkiewicz-Simpson overlap while DF-capping broad corpus-wide paths (r8 P1-1)", () => {
+    const umbrellaFact = makeFact({
+      id: "FACT-UMBRELLA",
+      subject: "/app/orig raytracer functions",
+      claim:
+        "In /app/orig: main@0x1100 loops 400x300 pixels, ray_create@0x15be computes dir=(u*aspect*2, v*2, -1) with NO normalize, sphere_intersect@0x165e computes oc=center-origin with disc=b*b-4*a*c, trace_ray@0x1820 returns sky gradient (0.5, 0.7, 1.0) on miss, write_ppm@0x1940 outputs P3.",
+      location: "/app/orig",
+      sourceSeq: 40,
+      lastConfirmedTurn: 1,
+    });
+    const corrRayCreate = makeFact({
+      id: "FACT-CORR-RAY",
+      subject: "/app/orig:ray_create",
+      claim: "ray_create@0x15be DOES call vector_normalize on dir before returning",
+      location: "/app/orig",
+      sourceSeq: 120,
+      lastConfirmedTurn: 2,
+    });
+    const corrSphere = makeFact({
+      id: "FACT-CORR-SPHERE",
+      subject: "/app/orig:sphere_intersect",
+      claim: "sphere_intersect@0x165e computes oc=origin-center (not center-origin)",
+      location: "/app/orig",
+      sourceSeq: 124,
+      lastConfirmedTurn: 2,
+    });
+    const corrTrace = makeFact({
+      id: "FACT-CORR-TRACE",
+      subject: "/app/orig:trace_ray",
+      claim: "trace_ray@0x1820 returns black (0, 0, 0) on miss, not sky gradient",
+      location: "/app/orig",
+      sourceSeq: 128,
+      lastConfirmedTurn: 2,
+    });
+    const corrWrite = makeFact({
+      id: "FACT-CORR-PPM",
+      subject: "/app/orig:write_ppm",
+      claim: "write_ppm@0x1940 writes binary P6 header instead of ASCII P3",
+      location: "/app/orig",
+      sourceSeq: 132,
+      lastConfirmedTurn: 2,
+    });
+    // Two completely unrelated facts that only share the broad corpus-wide path `/app/orig`
+    const unrelatedA = makeFact({
+      id: "FACT-UNREL-A",
+      subject: "/app/orig build flags",
+      claim: "Compiled with gcc -O2 -lm on x86_64 Linux",
+      location: "/app/orig",
+      sourceSeq: 10,
+      lastConfirmedTurn: 1,
+    });
+    const unrelatedB = makeFact({
+      id: "FACT-UNREL-B",
+      subject: "/app/orig file size",
+      claim: "ELF binary size is 16720 bytes and stripped",
+      location: "/app/orig",
+      sourceSeq: 14,
+      lastConfirmedTurn: 1,
+    });
+
+    const facts = [
+      umbrellaFact,
+      corrRayCreate,
+      corrSphere,
+      corrTrace,
+      corrWrite,
+      unrelatedA,
+      unrelatedB,
+    ];
+
+    const pairs = findWorkingFactCandidatePairs(facts, undefined, 12);
+    const pairKeys = new Set(
+      pairs.map((p) => [p.olderId, p.newerId].sort().join("|")),
+    );
+
+    // All 4 real umbrella contradictions MUST be recalled.
+    expect(pairKeys.has("FACT-CORR-RAY|FACT-UMBRELLA")).toBe(true);
+    expect(pairKeys.has("FACT-CORR-SPHERE|FACT-UMBRELLA")).toBe(true);
+    expect(pairKeys.has("FACT-CORR-TRACE|FACT-UMBRELLA")).toBe(true);
+    expect(pairKeys.has("FACT-CORR-PPM|FACT-UMBRELLA")).toBe(true);
+
+    // Unrelated facts sharing ONLY the high-DF broad path `/app/orig` MUST NOT pair up.
+    expect(pairKeys.has("FACT-UNREL-A|FACT-UNREL-B")).toBe(false);
+    expect(pairKeys.has("FACT-CORR-RAY|FACT-UNREL-A")).toBe(false);
+    expect(pairKeys.has("FACT-CORR-SPHERE|FACT-UNREL-B")).toBe(false);
+  });
+
+  it("matches CWD-prefixed absolute paths against relative filenames in evidence while rejecting ungrounded or substring-trapped paths (r8 P2-1)", () => {
+    const cwdCard = makeCard("T01-S02", 8, 12, {
+      toolOutputs: [
+        {
+          seq: 12,
+          callId: "c-ls",
+          toolName: "bash",
+          isError: false,
+          preview: 'Current working directory: "/app"\nimage.c  ./src/ray.c  subimage.c',
+          fullText: 'Current working directory: "/app"\nimage.c  ./src/ray.c  subimage.c\ncompiled image.c -> orig',
+          tokenCount: 25,
+        },
+      ],
+    });
+    const cardsBySeq = new Map<number, StepCard>([[12, cwdCard]]);
+
+    const validRel = makeFact({
+      id: "FACT-REL-OK",
+      subject: "/app/image.c",
+      claim: "Main source at /app/image.c and ray helper at /app/src/ray.c:42",
+      location: "/app/image.c",
+      sourceSeq: 12,
+    });
+    const ungroundedPath = makeFact({
+      id: "FACT-REL-MISS",
+      subject: "/app/other.c",
+      claim: "Config defined in /app/other.c",
+      location: "/app/other.c",
+      sourceSeq: 12,
+    });
+    const substringTrap = makeFact({
+      id: "FACT-REL-TRAP",
+      subject: "/app/image.cpp",
+      claim: "Header compiled from /app/image.cpp",
+      location: "/app/image.cpp",
+      sourceSeq: 12,
+    });
+
+    const res = lintWorkingFactsProvenance(
+      [validRel, ungroundedPath, substringTrap],
+      cardsBySeq,
+      new Set(),
+      [cwdCard],
+    );
+    expect(res.kept.map((f) => f.id)).toEqual(["FACT-REL-OK"]);
+    expect(res.dropped.map((d) => d.id)).toEqual(["FACT-REL-MISS", "FACT-REL-TRAP"]);
+    expect(res.dropped[0]!.missingLiterals).toEqual(["/app/other.c"]);
+    expect(res.dropped[1]!.missingLiterals).toEqual(["/app/image.cpp"]);
+  });
+
+  it("recalls hot hex/symbol anchors in >40% of small/medium fact sets and blocks vacuous single-anchor matches (#08 P1-1-HOT-ENTITY, #13 P1-1-TIER-A-VACUOUS)", () => {
+    // 12 facts where 6 share `0x38d1b717` (50% > old 40% cap)
+    const hotFacts: WorkingFactRecord[] = [
+      makeFact({
+        id: "FACT-HOT-OLD",
+        subject: "ray_trace epsilon threshold",
+        claim: "ray_trace uses epsilon 0x38d1b717 for hit distance floor",
+        sourceSeq: 10,
+        lastConfirmedTurn: 1,
+      }),
+      makeFact({
+        id: "FACT-HOT-NEW",
+        subject: "ray_trace epsilon update",
+        claim: "ray_trace replaced epsilon 0x38d1b717 with 1e-6 for hit distance floor",
+        sourceSeq: 20,
+        lastConfirmedTurn: 2,
+      }),
+      // Shares ONLY `0x38d1b717` with zero independent corroborating tokens -> MUST NOT pair via single-anchor Tier A
+      makeFact({
+        id: "FACT-HOT-UNRELATED",
+        subject: "checksum seed",
+        claim: "crc32 table seeded by 0x38d1b717 during bootstrap",
+        sourceSeq: 22,
+        lastConfirmedTurn: 2,
+      }),
+    ];
+    for (let i = 0; i < 9; i++) {
+      hotFacts.push(
+        makeFact({
+          id: `FACT-PAD-${i}`,
+          subject: `unrelated_pad_${i}`,
+          claim: i < 3
+            ? `padding note ${i} mentions 0x38d1b717 alpha_${i} beta_${i}`
+            : `padding note ${i} mentions gamma_${i} delta_${i}`,
+          sourceSeq: 30 + i,
+          lastConfirmedTurn: 1,
+        }),
+      );
+    }
+
+    const pairs = findWorkingFactCandidatePairs(hotFacts, undefined, 24);
+    const pairKeys = new Set(pairs.map((p) => [p.olderId, p.newerId].sort().join("|")));
+
+    // Contradictory pair with shared hot hex anchor + independent corroborating tokens (`ray_trace`, `epsilon`, `hit`, `distance`, `floor`) MUST recall.
+    expect(pairKeys.has("FACT-HOT-NEW|FACT-HOT-OLD")).toBe(true);
+    // Single-anchor pair with NO independent non-anchor corroborating tokens MUST NOT recall.
+    expect(pairKeys.has("FACT-HOT-OLD|FACT-HOT-UNRELATED")).toBe(false);
+    expect(pairKeys.has("FACT-HOT-NEW|FACT-HOT-UNRELATED")).toBe(false);
+  });
+
+  it("prevents noisy newly-authored Tier B/C pairs from evicting inherited Tier A contradictions (#09 P1-1-FLOOD)", () => {
+    const inheritedOld = makeFact({
+      id: "FACT-INH-OLD",
+      subject: "sphere_center coordinates",
+      claim: "sphere_center at 0x402010 has radius 0x3f800000 and material diffuse",
+      sourceSeq: 5,
+      lastConfirmedTurn: 1,
+    });
+    const inheritedNew = makeFact({
+      id: "FACT-INH-NEW",
+      subject: "sphere_center coordinates revised",
+      claim: "sphere_center at 0x402010 has radius 0x3f800000 and material specular",
+      sourceSeq: 8,
+      lastConfirmedTurn: 1,
+    });
+    const facts: WorkingFactRecord[] = [inheritedOld, inheritedNew];
+    const newlyAuthored = new Set<string>();
+    // Add 10 newly authored noisy Tier B/C pairs sharing overlapping prose tokens (no specific anchors)
+    for (let i = 0; i < 10; i++) {
+      const a = makeFact({
+        id: `FACT-NOISE-A-${i}`,
+        subject: `render pipeline stage ${i}`,
+        claim: `lighting shader stage ${i} computes ambient reflection normal vector pixel output`,
+        sourceSeq: 50 + i * 2,
+        lastConfirmedTurn: 2,
+      });
+      const b = makeFact({
+        id: `FACT-NOISE-B-${i}`,
+        subject: `render pipeline stage ${i} variant`,
+        claim: `lighting shader stage ${i} computes ambient reflection normal vector gamma output`,
+        sourceSeq: 51 + i * 2,
+        lastConfirmedTurn: 2,
+      });
+      facts.push(a, b);
+      newlyAuthored.add(a.id);
+      newlyAuthored.add(b.id);
+    }
+
+    const pairs = findWorkingFactCandidatePairs(facts, newlyAuthored, 4);
+    const pairKeys = new Set(pairs.map((p) => [p.olderId, p.newerId].sort().join("|")));
+    expect(pairKeys.has("FACT-INH-NEW|FACT-INH-OLD")).toBe(true);
+  });
+
+  it("enforces path boundaries, dotted/root/ANSI/parent-relative CWD resolution, and scoped per-tool-unit CWD provenance (#10-#12, #14, #15)", () => {
+    const cardA = makeCard("T01-S01", 10, 14, {
+      assistantText: 'Current working directory: "/tmp/fake_prose"\nMentioned /app/foobar and /app/image.cpp',
+      toolCalls: [
+        { seq: 11, callId: "call-workdir", name: "bash", argsPreview: '{"workdir":"/workspace/v1.2","command":"ls"}', rawArguments: '{"workdir":"/workspace/v1.2","command":"ls"}' },
+        { seq: 12, callId: "call-cd-ok", name: "bash", argsPreview: '{"command":"cd /app/build && cat ../src/main.c"}', rawArguments: '{"command":"cd /app/build && cat ../src/main.c"}' },
+        { seq: 13, callId: "call-cd-bad", name: "bash", argsPreview: '{"command":"echo hi && cd /tmp/other_dir && ls"}', rawArguments: '{"command":"echo hi && cd /tmp/other_dir && ls"}' },
+      ],
+      toolOutputs: [
+        {
+          seq: 11,
+          callId: "call-workdir",
+          toolName: "bash",
+          isError: false,
+          preview: "\x1b[32ma.c\x1b[0m  ./a  sub/a  ./test  test",
+          fullText: "\x1b[32ma.c\x1b[0m  ./a  sub/a  ./test  running test suite",
+          tokenCount: 20,
+        },
+        {
+          seq: 12,
+          callId: "call-cd-ok",
+          toolName: "bash",
+          isError: false,
+          preview: "opened ../src/main.c and /app/src/main.c:42 and /app/lib.c.",
+          fullText: "opened ../src/main.c and /app/src/main.c:42 and /app/lib.c. and running bareword",
+          tokenCount: 20,
+        },
+        {
+          seq: 13,
+          callId: "call-cd-bad",
+          toolName: "bash",
+          isError: false,
+          preview: "secret.c",
+          fullText: "secret.c",
+          tokenCount: 5,
+        },
+        {
+          seq: 14,
+          callId: "call-root",
+          toolName: "bash",
+          isError: false,
+          preview: 'Current working directory: "/"\netc/hosts',
+          fullText: 'Current working directory: "/"\netc/hosts\nCurrent working directory: "/app"\nonly_app.c',
+          tokenCount: 15,
+        },
+      ],
+    });
+    const cardB = makeCard("T01-S02", 20, 21, {
+      toolOutputs: [
+        {
+          seq: 21,
+          callId: "call-no-cwd",
+          toolName: "bash",
+          isError: false,
+          preview: "orphan.c",
+          fullText: "orphan.c",
+          tokenCount: 5,
+        },
+      ],
+    });
+    const cardsBySeq = new Map<number, StepCard>([
+      [11, cardA],
+      [12, cardA],
+      [13, cardA],
+      [14, cardA],
+      [21, cardB],
+    ]);
+
+    const cases: WorkingFactRecord[] = [
+      // PASS: dotted CWD + ANSI escape stripping + 1-char files (`a.c`, `./a`, `sub/a`) + explicit `./test`
+      makeFact({
+        id: "PASS-DOTTED-ANSI-ONECHAR",
+        subject: "/workspace/v1.2/a.c",
+        claim: "Checked /workspace/v1.2/a.c, /workspace/v1.2/a, /workspace/v1.2/sub/a, and /workspace/v1.2/test",
+        sourceSeq: 11,
+      }),
+      // PASS: leading absolute `cd /app/build && ...` resolves POSIX `../src/main.c` -> `/app/src/main.c`
+      // plus boundary-valid `/app/src/main.c` (from `:42`), `/app/lib.c` (from trailing `.`), and parent dir `/app/src`
+      makeFact({
+        id: "PASS-CD-PARENT-BOUNDARY",
+        subject: "/app/src/main.c",
+        claim: "Built /app/src/main.c and /app/lib.c under /app/src",
+        sourceSeq: 12,
+      }),
+      // FAIL (#14): `/app/foo` must NOT substring-match `/app/foobar`
+      makeFact({
+        id: "FAIL-PREFIX-FOO",
+        subject: "/app/foo",
+        claim: "Inspected /app/foo binary",
+        sourceSeq: 11,
+      }),
+      // FAIL (#14): `/app/image.c` must NOT substring-match `/app/image.cpp`
+      makeFact({
+        id: "FAIL-PREFIX-EXT",
+        subject: "/app/image.c",
+        claim: "Compiled /app/image.c",
+        sourceSeq: 11,
+      }),
+      // FAIL (#11): bare extensionless single-segment word `bareword` without `./bareword` must NOT match `/app/build/bareword`
+      makeFact({
+        id: "FAIL-BARE-WORD",
+        subject: "/app/build/bareword",
+        claim: "Executed /app/build/bareword",
+        sourceSeq: 12,
+      }),
+      // FAIL (#12): non-leading `cd` in `echo hi && cd /tmp/other_dir && ls` must NOT resolve `/tmp/other_dir/secret.c`
+      makeFact({
+        id: "FAIL-NONLEADING-CD",
+        subject: "/tmp/other_dir/secret.c",
+        claim: "Read /tmp/other_dir/secret.c",
+        sourceSeq: 13,
+      }),
+      // FAIL (#12): multi-CWD output (both `/` and `/app` in one toolOutput) is ambiguous and must NOT resolve
+      makeFact({
+        id: "FAIL-MULTI-CWD",
+        subject: "/etc/hosts",
+        claim: "Read /etc/hosts",
+        sourceSeq: 14,
+      }),
+      // FAIL (#12): assistant prose CWD `/tmp/fake_prose` must NOT compose with tool output files
+      makeFact({
+        id: "FAIL-PROSE-CWD",
+        subject: "/tmp/fake_prose/a.c",
+        claim: "Edited /tmp/fake_prose/a.c",
+        sourceSeq: 11,
+      }),
+      // FAIL (#12): cross-card CWD composition (cardA's `/workspace/v1.2` + cardB's `orphan.c`) must NOT pass
+      makeFact({
+        id: "FAIL-CROSS-CARD",
+        subject: "/workspace/v1.2/orphan.c",
+        claim: "Inspected /workspace/v1.2/orphan.c",
+        sourceSeq: 21,
+      }),
+    ];
+
+    const res = lintWorkingFactsProvenance(cases, cardsBySeq, new Set(), [cardA, cardB]);
+    expect(res.kept.map((f) => f.id)).toEqual([
+      "PASS-DOTTED-ANSI-ONECHAR",
+      "PASS-CD-PARENT-BOUNDARY",
+    ]);
+    expect(res.dropped.map((d) => d.id)).toEqual([
+      "FAIL-PREFIX-FOO",
+      "FAIL-PREFIX-EXT",
+      "FAIL-BARE-WORD",
+      "FAIL-NONLEADING-CD",
+      "FAIL-MULTI-CWD",
+      "FAIL-PROSE-CWD",
+      "FAIL-CROSS-CARD",
+    ]);
+
+    // Also verify single root CWD `/` works cleanly when unambiguous
+    const rootOnlyCard = makeCard("T01-S03", 30, 30, {
+      toolOutputs: [
+        {
+          seq: 30,
+          callId: "call-root-only",
+          toolName: "bash",
+          isError: false,
+          preview: 'Current working directory: "/"\netc/hosts',
+          fullText: 'Current working directory: "/"\netc/hosts',
+          tokenCount: 10,
+        },
+      ],
+    });
+    const rootRes = lintWorkingFactsProvenance(
+      [
+        makeFact({
+          id: "PASS-ROOT-CWD",
+          subject: "/etc/hosts",
+          claim: "Checked /etc/hosts",
+          sourceSeq: 30,
+        }),
+      ],
+      new Map([[30, rootOnlyCard]]),
+      new Set(),
+      [rootOnlyCard],
+    );
+    expect(rootRes.kept.map((f) => f.id)).toEqual(["PASS-ROOT-CWD"]);
+  });
+
+  it("parses formatRawPtcArguments key:value lines and fails closed on truncated JSON args (wf-cwd-ptc-and-truncated-json-args)", () => {
+    const ptcValidCard = makeCard("T02-S01", 40, 40, {
+      ptcDispatches: [
+        {
+          seq: 40,
+          rootCallId: "root-40",
+          subCallId: "sub-40",
+          name: "bash",
+          argsPreview: '{"workdir":"/app/build","command":"cd /app/build && cat main.c"}',
+          rawArguments: "workdir: /app/build\ncommand: cd /app/build && cat main.c",
+          outputPreview: "main.c\nint main() { return 0; }",
+          fullOutput: "main.c\nint main() { return 0; }",
+          isError: false,
+        },
+      ],
+    });
+    const ptcMismatchCard = makeCard("T02-S02", 41, 41, {
+      ptcDispatches: [
+        {
+          seq: 41,
+          rootCallId: "root-41",
+          subCallId: "sub-41",
+          name: "bash",
+          argsPreview: '{"command":"cd /tmp/other && ls"}',
+          rawArguments: "command: cd /tmp/other && ls",
+          outputPreview: "Current working directory: /app\nsecret.c",
+          fullOutput: "Current working directory: /app\nsecret.c",
+          isError: false,
+        },
+      ],
+    });
+    const ptcMultilineNonLeadingCd = makeCard("T02-S03", 42, 42, {
+      ptcDispatches: [
+        {
+          seq: 42,
+          rootCallId: "root-42",
+          subCallId: "sub-42",
+          name: "bash",
+          argsPreview: '{"workdir":"/app/build","command":"cat a.c\\ncd /tmp/other\\nls"}',
+          rawArguments: "workdir: /app/build\ncommand: cat a.c\ncd /tmp/other\nls",
+          outputPreview: "secret.c",
+          fullOutput: "secret.c",
+          isError: false,
+        },
+      ],
+    });
+    const truncatedJsonCard = makeCard("T02-S04", 43, 43, {
+      toolCalls: [
+        {
+          seq: 43,
+          callId: "call-trunc-json",
+          name: "bash",
+          argsPreview: '{"workdir":"/app/build","command":"cd /tmp/other && cat secret.c',
+          rawArguments: '{"workdir":"/app/build","command":"cd /tmp/other && cat secret.c',
+        },
+      ],
+      toolOutputs: [
+        {
+          seq: 43,
+          callId: "call-trunc-json",
+          toolName: "bash",
+          isError: false,
+          preview: "secret.c",
+          fullText: "secret.c",
+          tokenCount: 4,
+        },
+      ],
+    });
+
+    const allCards = [ptcValidCard, ptcMismatchCard, ptcMultilineNonLeadingCd, truncatedJsonCard];
+    const seqMap = new Map<number, StepCard>([
+      [40, ptcValidCard],
+      [41, ptcMismatchCard],
+      [42, ptcMultilineNonLeadingCd],
+      [43, truncatedJsonCard],
+    ]);
+
+    const res = lintWorkingFactsProvenance(
+      [
+        makeFact({
+          id: "PASS-PTC-KV",
+          subject: "/app/build/main.c",
+          claim: "Inspected /app/build/main.c",
+          sourceSeq: 40,
+        }),
+        makeFact({
+          id: "FAIL-PTC-CD-MISMATCH",
+          subject: "/app/secret.c",
+          claim: "Found /app/secret.c",
+          sourceSeq: 41,
+        }),
+        makeFact({
+          id: "FAIL-PTC-MULTILINE-CD",
+          subject: "/app/build/secret.c",
+          claim: "Found /app/build/secret.c",
+          sourceSeq: 42,
+        }),
+        makeFact({
+          id: "FAIL-TRUNCATED-JSON",
+          subject: "/app/build/secret.c",
+          claim: "Found /app/build/secret.c",
+          sourceSeq: 43,
+        }),
+      ],
+      seqMap,
+      new Set(),
+      allCards,
+    );
+    expect(res.kept.map((f) => f.id)).toEqual(["PASS-PTC-KV"]);
+    expect(res.dropped.map((d) => d.subject)).toEqual([
+      "/app/secret.c",
+      "/app/build/secret.c",
+      "/app/build/secret.c",
+    ]);
+  });
+
+  it("prevents single-anchor Tier A false pairing on 3-char normalized hex 0x0000..0x000f and Tier B false pairing on CamelCase path sub-tokens", () => {
+    const hexA = makeFact({
+      id: "WF-HEX-A",
+      subject: "flags:alpha",
+      claim: "Sentinel value 0x0000 disables checksum validation",
+      sourceSeq: 10,
+    });
+    const hexB = makeFact({
+      id: "WF-HEX-B",
+      subject: "offset:beta",
+      claim: "Cursor starts 0x0000 bytes into archive header",
+      sourceSeq: 20,
+    });
+    const hexPairs = findWorkingFactCandidatePairs([hexA, hexB], new Set(["WF-HEX-B"]));
+    expect(hexPairs).toEqual([]);
+
+    const camelA = makeFact({
+      id: "WF-CAMEL-A",
+      subject: "ui:layout",
+      claim:
+        "Padding margin border header footer sidebar /src/MyWidget/RenderView.ts",
+      sourceSeq: 30,
+    });
+    const camelB = makeFact({
+      id: "WF-CAMEL-B",
+      subject: "perf:fps",
+      claim:
+        "Frame budget latency throttle scheduler pipeline queue worker thread cache buffer socket stream packet codec parser lexer compiler linker loader mapper reducer filter sorter merger index shard replica quorum leader /src/MyWidget/RenderView.ts",
+      sourceSeq: 40,
+    });
+    const camelPairs = findWorkingFactCandidatePairs([camelA, camelB], new Set(["WF-CAMEL-B"]));
+    expect(camelPairs).toEqual([]);
+  });
 });

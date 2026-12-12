@@ -165,7 +165,7 @@ export function parsePass0Ontology(
     return buildFallbackOntology(span, priorEpisodes, cacheState);
   }
 
-  const episodes: EpisodeDefinition[] = [];
+  const episodesById = new Map<string, EpisodeDefinition>();
   for (const item of parsed["episodes"]) {
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
@@ -178,11 +178,24 @@ export function parsePass0Ontology(
     const status: EpisodeTransition =
       rawStatus === "closed" || rawStatus === "reopened" ? rawStatus : "open";
     if (id.length > 0 && id.toLowerCase() !== "noise" && title.toLowerCase() !== "noise") {
-      episodes.push({ id, title, inclusionCriteria, status });
+      const existing = episodesById.get(id);
+      if (!existing) {
+        episodesById.set(id, { id, title, inclusionCriteria, status });
+      } else {
+        if (
+          inclusionCriteria.length > 0 &&
+          !existing.inclusionCriteria.includes(inclusionCriteria)
+        ) {
+          existing.inclusionCriteria = `${existing.inclusionCriteria}; ${inclusionCriteria}`;
+        }
+        if (existing.status === "closed" && status !== "closed") {
+          existing.status = status;
+        }
+      }
     }
   }
 
-  const sanitized = sanitizeEpisodeMenu(episodes);
+  const sanitized = sanitizeEpisodeMenu([...episodesById.values()]);
   const priorEpisodeUpdates: PriorEpisodeUpdate[] = [];
   if (Array.isArray(parsed["priorEpisodeUpdates"])) {
     for (const item of parsed["priorEpisodeUpdates"]) {
@@ -342,6 +355,7 @@ export function parseEpisodeSummaryResponse(
   rawText: string,
   def: EpisodeDefinition,
   bucketCards: readonly StepCard[],
+  validEpisodeIds?: ReadonlySet<string>,
 ): {
   episode: EpisodeRecord;
   crossEpisodeDependencies: string[];
@@ -423,7 +437,13 @@ export function parseEpisodeSummaryResponse(
     crossEpisodeDependencies,
     activeNextSteps,
     extraNotes: parseExtraNoteItems(parsed["extraNotes"], maxTurn),
-    workingFacts: parseWorkingFactItems(parsed["workingFacts"], def.id, defaultSeq, maxTurn),
+    workingFacts: parseWorkingFactItems(
+      parsed["workingFacts"],
+      def.id,
+      defaultSeq,
+      maxTurn,
+      validEpisodeIds && validEpisodeIds.size > 0 ? validEpisodeIds : new Set([def.id]),
+    ),
   };
 }
 
@@ -432,6 +452,7 @@ export function parseWorkingFactItems(
   defaultEpisodeId: string | undefined,
   defaultSeq: number,
   turn: number,
+  validEpisodeIds?: ReadonlySet<string>,
 ): WorkingFactRecord[] {
   if (!Array.isArray(raw)) return [];
   const validKinds = new Set<WorkingFactKind>(["value", "pointer"]);
@@ -470,15 +491,39 @@ export function parseWorkingFactItems(
         : typeof rec["anchorSeq"] === "number" && Number.isFinite(rec["anchorSeq"])
           ? rec["anchorSeq"]
           : defaultSeq;
-    const producedByEpisode =
+    const enforceValidEpisodes = validEpisodeIds !== undefined;
+    const rawProducedBy =
       typeof rec["producedByEpisode"] === "string" && rec["producedByEpisode"].trim().length > 0
         ? rec["producedByEpisode"].trim()
-        : defaultEpisodeId;
-    const activeForEpisodes = Array.isArray(rec["activeForEpisodes"])
-      ? rec["activeForEpisodes"].map((e) => String(e).trim()).filter(Boolean)
-      : producedByEpisode
-        ? [producedByEpisode]
         : undefined;
+    const producedByEpisode =
+      rawProducedBy !== undefined && (!enforceValidEpisodes || validEpisodeIds.has(rawProducedBy))
+        ? rawProducedBy
+        : defaultEpisodeId;
+    const rawActiveFor = Array.isArray(rec["activeForEpisodes"])
+      ? rec["activeForEpisodes"].map((e) => String(e).trim()).filter(Boolean)
+      : undefined;
+    let activeForEpisodes: string[] | undefined;
+    if (rawActiveFor === undefined) {
+      activeForEpisodes = producedByEpisode ? [producedByEpisode] : undefined;
+    } else if (rawActiveFor.length === 0) {
+      // Explicit empty array (`[]`) preserves global/unbound consumer semantics.
+      activeForEpisodes = undefined;
+    } else {
+      const filteredActiveFor = Array.from(
+        new Set(
+          enforceValidEpisodes
+            ? rawActiveFor.filter((e) => validEpisodeIds.has(e))
+            : rawActiveFor,
+        ),
+      );
+      activeForEpisodes =
+        filteredActiveFor.length > 0
+          ? filteredActiveFor
+          : producedByEpisode
+            ? [producedByEpisode]
+            : undefined;
+    }
     const rawTier = String(rec["reDerivationTier"] ?? "").toLowerCase() as ReDerivationTier;
     const reDerivationTier = validTiers.has(rawTier) ? rawTier : undefined;
     const supersedesId =
@@ -815,9 +860,8 @@ export function clampCompactionKnobs(
   raw: CompactionKnobs | undefined,
   span: Pick<ProjectedSpan, "shadowedSeqs">,
   priorManifest?: Pick<CheckpointManifest, "episodes" | "workingFacts">,
-  _policy?: Pick<CacheLifecyclePolicy, "maxCheckpointTokens" | "maxWorkingFactsTokens">,
+  policy?: Pick<CacheLifecyclePolicy, "maxCheckpointTokens" | "maxWorkingFactsTokens">,
 ): CompactionKnobs {
-  void _policy;
   if (!raw) return {};
   const out: CompactionKnobs = {};
 
@@ -876,8 +920,15 @@ export function clampCompactionKnobs(
     if (retire.length > 0) out.retireFactIds = retire;
   }
 
-  // 4. budgetProfile: strictly validated against enum.
+  // 4. budgetProfile: strictly validated against enum; omitted when an explicit
+  //    operator `policy.maxWorkingFactsTokens` cap is configured so steering never
+  //    claims an applied profile that cannot take effect.
+  const hasExplicitWorkingFactsCap =
+    typeof policy?.maxWorkingFactsTokens === "number" &&
+    Number.isFinite(policy.maxWorkingFactsTokens) &&
+    policy.maxWorkingFactsTokens > 0;
   if (
+    !hasExplicitWorkingFactsCap &&
     typeof raw.budgetProfile === "string" &&
     VALID_BUDGET_PROFILES.has(raw.budgetProfile as CompactionKnobBudgetProfile)
   ) {

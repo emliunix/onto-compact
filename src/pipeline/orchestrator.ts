@@ -495,6 +495,8 @@ export class OntoCompactOrchestrator {
   private serializeOptions(extra: {
     homePrefix?: string | undefined;
     uuidIndex?: UuidEvidenceIndex | undefined;
+    maxWorkingFactsTokens?: number | undefined;
+    workingFactSteering?: SerializeCheckpointOptions["workingFactSteering"];
     onWorkingFactsTrim?: (stats: { demotedToPointer: number; trimmed: number }) => void;
   }): SerializeCheckpointOptions {
     return {
@@ -515,10 +517,12 @@ export class OntoCompactOrchestrator {
       ...(this.policy.workingFacts === true
         ? {
             workingFacts: true as const,
-            maxWorkingFactsTokens: resolveMaxWorkingFactsTokens(
-              this.policy.maxCheckpointTokens,
-              this.policy.maxWorkingFactsTokens,
-            ),
+            maxWorkingFactsTokens:
+              extra.maxWorkingFactsTokens ??
+              resolveMaxWorkingFactsTokens(
+                this.policy.maxCheckpointTokens,
+                this.policy.maxWorkingFactsTokens,
+              ),
           }
         : {}),
     };
@@ -1005,6 +1009,7 @@ export class OntoCompactOrchestrator {
     let instinctConsolidationCalls = 0;
     let extraNotesPruneCalls = 0;
     let workingFactsDemotedToPointer = 0;
+    let workingFactsTrimmed = 0;
     let workingFactsRetired = 0;
     let workingFactsLintDropped = 0;
     let workingFactsLintDrops: WorkingFactLintDropSummary[] = [];
@@ -1035,6 +1040,10 @@ export class OntoCompactOrchestrator {
       const openEpisodeTitles = activeEpisodesToSummarize
         .filter((e) => e.status !== "closed")
         .map((e) => `${e.id} (${e.title})`);
+      const validEpisodeIds = new Set<string>([
+        ...activeEpisodesToSummarize.map((e) => e.id),
+        ...priorManifest.episodes.map((e) => e.id),
+      ]);
 
       const episodePromises = activeEpisodesToSummarize.map(async (epDef) => {
         const bucketIds = scan.episodeBuckets.get(epDef.id) ?? [];
@@ -1125,7 +1134,12 @@ export class OntoCompactOrchestrator {
         const res = await coldLlm.generate(req);
         pass2InputTokens += res.usage?.inputTokens ?? estimateTextTokens(prompt);
         pass2OutputTokens += res.usage?.outputTokens ?? estimateTextTokens(res.text);
-        const parsedEp = parseEpisodeSummaryResponse(res.text, epDef, bucketCards);
+        const parsedEp = parseEpisodeSummaryResponse(
+          res.text,
+          epDef,
+          bucketCards,
+          validEpisodeIds,
+        );
         if (this.policy.extraNotes === true && parsedEp.extraNotes.length > 0) {
           authoredExtraNotes.push(...parsedEp.extraNotes);
         }
@@ -1445,12 +1459,18 @@ export class OntoCompactOrchestrator {
     }
 
     // Merge Episodes + Instincts + immutable JEV Pinned Constraints
+    const rawEpisodeRemap = new Map<string, string>();
     const mergedEpisodes = mergeEpisodes(
       priorManifest.episodes,
       summarizedEpisodes,
       ontology.priorEpisodeUpdates,
       currentTurn,
-      { maxEpisodes: this.policy.maxEpisodes ?? DEFAULT_MAX_EPISODES },
+      {
+        maxEpisodes: this.policy.maxEpisodes ?? DEFAULT_MAX_EPISODES,
+        onEpisodeRemap: (fromId, toId) => {
+          if (fromId !== toId) rawEpisodeRemap.set(fromId, toId);
+        },
+      },
     );
 
     // Anti-premature closure & wake-continuity guard (Track C):
@@ -2162,10 +2182,51 @@ export class OntoCompactOrchestrator {
           missingLiterals: [...d.missingLiterals],
         }));
       }
+      const survivingEpisodeIds = new Set(mergedEpisodes.map((e) => e.id));
+      const resolveCanonicalEpisodeId = (id: string): string => {
+        if (survivingEpisodeIds.has(id)) return id;
+        let cur = id;
+        const seen = new Set<string>([cur]);
+        while (rawEpisodeRemap.has(cur) && !survivingEpisodeIds.has(cur)) {
+          const next = rawEpisodeRemap.get(cur)!;
+          if (seen.has(next)) break;
+          seen.add(next);
+          cur = next;
+        }
+        return cur;
+      };
+      const remapFactEpisodes = <
+        T extends { producedByEpisode?: string; activeForEpisodes?: string[] },
+      >(
+        fact: T,
+      ): T => {
+        if (rawEpisodeRemap.size === 0) return fact;
+        const nextProduced =
+          fact.producedByEpisode !== undefined
+            ? resolveCanonicalEpisodeId(fact.producedByEpisode)
+            : undefined;
+        const nextActive = fact.activeForEpisodes
+          ? Array.from(new Set(fact.activeForEpisodes.map(resolveCanonicalEpisodeId)))
+          : undefined;
+        const producedChanged = nextProduced !== fact.producedByEpisode;
+        const activeChanged =
+          nextActive !== undefined &&
+          (nextActive.length !== fact.activeForEpisodes!.length ||
+            nextActive.some((id, idx) => id !== fact.activeForEpisodes![idx]));
+        if (!producedChanged && !activeChanged) return fact;
+        return {
+          ...fact,
+          ...(nextProduced !== undefined ? { producedByEpisode: nextProduced } : {}),
+          ...(nextActive !== undefined ? { activeForEpisodes: nextActive } : {}),
+        };
+      };
+      const remappedPriorFacts = priorFacts.map(remapFactEpisodes);
+      const remappedPriorArchived = (priorManifest.archivedWorkingFacts ?? []).map(remapFactEpisodes);
+      const remappedKeptFacts = linted.kept.map(remapFactEpisodes);
       const wfMerged = mergeWorkingFacts(
-        priorFacts,
-        priorManifest.archivedWorkingFacts ?? [],
-        linted.kept,
+        remappedPriorFacts,
+        remappedPriorArchived,
+        remappedKeptFacts,
         mergedEpisodes,
         currentTurn,
       );
@@ -2263,6 +2324,7 @@ export class OntoCompactOrchestrator {
         ...(workingFactSteering !== undefined ? { workingFactSteering } : {}),
         onWorkingFactsTrim: (stats) => {
           workingFactsDemotedToPointer += stats.demotedToPointer;
+          workingFactsTrimmed += stats.trimmed;
         },
       }),
     );
@@ -2389,6 +2451,7 @@ export class OntoCompactOrchestrator {
             extraNotesPruneCalls,
             workingFactsAuthored: authoredWorkingFacts.length,
             workingFactsDemotedToPointer,
+            workingFactsTrimmed,
             workingFactsRetired,
             workingFactsLintDropped,
             userScopeDowngrades,

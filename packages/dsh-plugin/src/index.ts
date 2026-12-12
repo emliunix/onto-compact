@@ -20,6 +20,7 @@ import type { BasicCompactionConfig } from "@deepseek-ai/dsh-compaction-basic";
 import type { CompactionResult } from "@deepseek-ai/dsh-compaction";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import type { CommandId } from "@deepseek-ai/dsh-commands";
+import type { Message } from "@deepseek-ai/dsh-llm";
 import { appendPluginRecord, SessionSeq } from "@deepseek-ai/dsh-session";
 import type { Session } from "@deepseek-ai/dsh-session";
 import {
@@ -30,6 +31,7 @@ import {
   estimateTextTokens,
   OntoCompactOrchestrator,
   parseCheckpoint,
+  projectLiveSurface,
   projectSessionSpan,
 } from "onto-compact";
 import type {
@@ -317,6 +319,260 @@ export function resolvePluginConfig(
   };
 }
 
+function isReplaceSurfaceOp(event: DshEvent): boolean {
+  const op = event.surfaceOp;
+  return op === "replace" || (typeof op === "object" && op !== null && op.op === "replace");
+}
+
+function replaceTargetsAtOrBefore(event: DshEvent, cutoffSeq: number): boolean {
+  const op = event.surfaceOp;
+  if (typeof op === "object" && op !== null && op.op === "replace") {
+    if (op.startSeq <= cutoffSeq || op.endSeq <= cutoffSeq) return true;
+  }
+  if (
+    Array.isArray(event.sourceEventSeqs) &&
+    event.sourceEventSeqs.some((s) => typeof s === "number" && s <= cutoffSeq)
+  ) {
+    return true;
+  }
+  return op === "replace";
+}
+
+function replaceCoversSeq(event: DshEvent, targetSeq: number): boolean {
+  const op = event.surfaceOp;
+  if (typeof op === "object" && op !== null && op.op === "replace") {
+    if (targetSeq >= op.startSeq && targetSeq <= op.endSeq) return true;
+  }
+  if (Array.isArray(event.sourceEventSeqs) && event.sourceEventSeqs.includes(targetSeq)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * When projecting a prefix truncated at `liveUpToSeq`, strip any `compaction/prune` or
+ * `compaction/summary` (or individual shadowed seqs) whose paired replacement surface event
+ * (`tool/result` stub or checkpoint `user/message`) lies past `liveUpToSeq`. Without this guard,
+ * cutting between a compaction record and its replacement event deletes live nodes without
+ * inserting their replacements (producing unanswered tool calls or a `[system]`-only surface).
+ */
+function stripSplitCompactionsAtBoundary(
+  events: readonly DshEvent[],
+  liveUpToSeq: number,
+): readonly DshEvent[] {
+  const futureReplaces = events.filter(
+    (e) => e.seq > liveUpToSeq && isReplaceSurfaceOp(e),
+  );
+  if (futureReplaces.length === 0) return events;
+
+  const futureToolReplaces = futureReplaces.filter((e) => e.type === "tool/result");
+  const futureSummaryReplaces = futureReplaces.filter((e) => e.type === "user/message");
+  if (futureToolReplaces.length === 0 && futureSummaryReplaces.length === 0) return events;
+
+  const prefixReplaces = events.filter(
+    (e) => e.seq <= liveUpToSeq && isReplaceSurfaceOp(e),
+  );
+
+  const sanitized: DshEvent[] = [];
+  for (const event of events) {
+    if (event.seq > liveUpToSeq) break;
+    if (event.type === "compaction/prune" && futureToolReplaces.length > 0) {
+      const shadowed = event.data?.["shadowedSeqs"];
+      if (Array.isArray(shadowed)) {
+        const keptShadowed = shadowed.filter((s): s is number => {
+          if (typeof s !== "number") return false;
+          const replacedInPrefix = prefixReplaces.some(
+            (r) => r.seq > event.seq && r.type === "tool/result" && replaceCoversSeq(r, s),
+          );
+          if (replacedInPrefix) return true;
+          const replacedInFuture = futureToolReplaces.some(
+            (r) => replaceCoversSeq(r, s) || r.surfaceOp === "replace",
+          );
+          return !replacedInFuture;
+        });
+        if (keptShadowed.length === 0) continue;
+        if (keptShadowed.length !== shadowed.length) {
+          sanitized.push({
+            ...event,
+            data: {
+              ...event.data,
+              shadowedSeqs: keptShadowed,
+            },
+          });
+          continue;
+        }
+      }
+    } else if (event.type === "compaction/summary" && futureSummaryReplaces.length > 0) {
+      const shadowed = Array.isArray(event.data?.["shadowedSeqs"])
+        ? (event.data["shadowedSeqs"] as unknown[]).filter((s): s is number => typeof s === "number")
+        : [];
+      const hasPrefixCheckpoint = prefixReplaces.some(
+        (r) =>
+          r.seq > event.seq &&
+          r.type === "user/message" &&
+          (shadowed.length === 0 ||
+            r.surfaceOp === "replace" ||
+            shadowed.some((s) => replaceCoversSeq(r, s))),
+      );
+      if (!hasPrefixCheckpoint) {
+        const hasFutureCheckpoint = futureSummaryReplaces.some(
+          (r) =>
+            shadowed.length === 0 ||
+            r.surfaceOp === "replace" ||
+            shadowed.some((s) => replaceCoversSeq(r, s)),
+        );
+        if (hasFutureCheckpoint) continue;
+      }
+    }
+    sanitized.push(event);
+  }
+  return sanitized;
+}
+
+/**
+ * Reconstruct the full live-surface message prefix for `T2-Steer` warm KV-cache reuse (design/19).
+ *
+ * `BasicCompactionEngine.summarize()` supplies only `[system, ...shadowedSeqs]` (omitting the kept
+ * tail) and runs after `pruneSession()` may have replaced earlier `tool/result` nodes with stubs.
+ * Either truncation before the provider's prior-turn cache breakpoint or post-assistant prune
+ * mutation of cached prefix nodes (`seq <= lastAssistantSeq`) invalidates KV-cache prefix reuse
+ * (`cacheReadTokens === 0`).
+ *
+ * When a post-assistant `compaction/prune` mutated cached prefix nodes (`<= lastAssistantSeq`,
+ * with no intervening `compaction/summary`), roll back ONLY those prefix-mutating prunes while
+ * keeping both pre-assistant prunes (already cached by the provider) and post-assistant prunes
+ * targeting uncached post-assistant `tool/result` nodes (`> lastAssistantSeq`). Honor
+ * `liveUpToSeq` whenever it precedes the session tail; otherwise use `session.deriveMessages()`,
+ * falling back to `fallbackMessages` only for minimal test stubs that lack `deriveMessages`.
+ */
+export function buildWarmPrefixMessages(
+  session: Session,
+  events: readonly DshEvent[],
+  liveUpToSeq: number,
+  fallbackMessages: readonly Message[],
+): readonly Message[] {
+  const hasDeriveMessages =
+    typeof (session as { deriveMessages?: unknown }).deriveMessages === "function";
+  const hasDeriveEventMessage =
+    typeof (session as { deriveEventMessage?: unknown }).deriveEventMessage === "function";
+  const hasEventAt = typeof (session as { eventAt?: unknown }).eventAt === "function";
+
+  const deriveSurfaceMessages = (surfaceSeqs: readonly number[]): Message[] => {
+    const derived: Message[] = [];
+    for (const seq of surfaceSeqs) {
+      const ev = session.eventAt(SessionSeq(seq));
+      if (!ev) continue;
+      const msg = session.deriveEventMessage(ev);
+      if (msg !== null) derived.push(msg);
+    }
+    return derived;
+  };
+
+  const sessionSeq =
+    typeof (session as { seq?: unknown }).seq === "number"
+      ? (session as { seq: number }).seq
+      : undefined;
+  const truncatedByLiveUpTo =
+    events.some((event) => event.seq > liveUpToSeq) ||
+    (sessionSeq !== undefined && events.length > 0 && liveUpToSeq < sessionSeq - 1);
+  const boundarySafeEvents = truncatedByLiveUpTo
+    ? stripSplitCompactionsAtBoundary(events, liveUpToSeq)
+    : events;
+
+  let lastAssistantSeq = -1;
+  for (const event of boundarySafeEvents) {
+    if (event.seq > liveUpToSeq) break;
+    if (event.type === "assistant/message") {
+      lastAssistantSeq = event.seq;
+    }
+  }
+
+  let hasPostAssistantPrefixPrune = false;
+  let hasPostAssistantSummary = false;
+  if (lastAssistantSeq >= 0) {
+    for (const event of boundarySafeEvents) {
+      if (event.seq <= lastAssistantSeq) continue;
+      if (event.seq > liveUpToSeq) break;
+      if (event.type === "compaction/summary") {
+        hasPostAssistantSummary = true;
+      } else if (event.type === "compaction/prune") {
+        const shadowed = event.data?.["shadowedSeqs"];
+        if (
+          Array.isArray(shadowed) &&
+          shadowed.some((s) => typeof s === "number" && s <= lastAssistantSeq)
+        ) {
+          hasPostAssistantPrefixPrune = true;
+        }
+      } else if (
+        isReplaceSurfaceOp(event) &&
+        event.type === "tool/result" &&
+        replaceTargetsAtOrBefore(event, lastAssistantSeq)
+      ) {
+        hasPostAssistantPrefixPrune = true;
+      }
+    }
+  }
+
+  if (
+    hasPostAssistantPrefixPrune &&
+    !hasPostAssistantSummary &&
+    lastAssistantSeq >= 0 &&
+    hasEventAt &&
+    hasDeriveEventMessage
+  ) {
+    const prefixSafeEvents: DshEvent[] = [];
+    for (const event of boundarySafeEvents) {
+      if (event.seq > liveUpToSeq) break;
+      if (event.seq <= lastAssistantSeq) {
+        prefixSafeEvents.push(event);
+        continue;
+      }
+      if (event.type === "compaction/prune") {
+        const shadowed = event.data?.["shadowedSeqs"];
+        if (Array.isArray(shadowed)) {
+          const postAssistantOnly = shadowed.filter(
+            (s): s is number => typeof s === "number" && s > lastAssistantSeq,
+          );
+          if (postAssistantOnly.length > 0) {
+            prefixSafeEvents.push({
+              ...event,
+              data: {
+                ...event.data,
+                shadowedSeqs: postAssistantOnly,
+              },
+            });
+          }
+        }
+        continue;
+      }
+      if (isReplaceSurfaceOp(event) && replaceTargetsAtOrBefore(event, lastAssistantSeq)) {
+        continue;
+      }
+      prefixSafeEvents.push(event);
+    }
+    const surface = projectLiveSurface(prefixSafeEvents, liveUpToSeq, {
+      applyPrunes: true,
+    }).surface;
+    const derived = deriveSurfaceMessages(surface.map((node) => node.seq));
+    if (derived.length > 0) return derived;
+  }
+
+  if (truncatedByLiveUpTo && hasEventAt && hasDeriveEventMessage) {
+    const surface = projectLiveSurface(boundarySafeEvents, liveUpToSeq, {
+      applyPrunes: true,
+    }).surface;
+    const derived = deriveSurfaceMessages(surface.map((node) => node.seq));
+    if (derived.length > 0) return derived;
+  }
+
+  if (hasDeriveMessages) {
+    const derived = session.deriveMessages();
+    if (derived.length > 0) return derived;
+  }
+
+  return fallbackMessages;
+}
+
 export class OntoCompactEngine extends BasicCompactionEngine {
   // Inherit the base class's exact inject list so host runtime additions (e.g. `sessionProjections`
   // in DSH 0.2.3-alpha.2) are never dropped by a hardcoded subset.
@@ -441,15 +697,24 @@ export class OntoCompactEngine extends BasicCompactionEngine {
       T4: this.pluginConfig.models?.reasoning ?? sessionRoute,
     };
 
+    const prefixMatchesSession =
+      categoryRoutes.T2.provider === sessionRoute.provider &&
+      categoryRoutes.T2.model === sessionRoute.model;
     const toolHistory =
+      prefixMatchesSession &&
       typeof (session as { toolHistory?: () => unknown }).toolHistory === "function"
         ? (session as { toolHistory: () => import("@deepseek-ai/dsh-llm").GenerateOptions["toolHistory"] }).toolHistory()
         : undefined;
-    const routedReasoningEffort = session.requestHeader()?.config?.reasoningEffort;
+    const routedReasoningEffort = prefixMatchesSession
+      ? session.requestHeader()?.config?.reasoningEffort
+      : undefined;
+    const warmPrefixMessages = prefixMatchesSession
+      ? buildWarmPrefixMessages(session, events, liveUpToSeq, input.messages)
+      : [];
     const warmPrefix =
-      input.messages.length > 0
+      prefixMatchesSession && warmPrefixMessages.length > 0
         ? {
-            messages: input.messages,
+            messages: warmPrefixMessages,
             ...(input.tools !== undefined ? { tools: input.tools } : {}),
             ...(toolHistory !== undefined ? { toolHistory } : {}),
             ...(routedReasoningEffort !== undefined ? { reasoningEffort: routedReasoningEffort } : {}),
@@ -465,7 +730,8 @@ export class OntoCompactEngine extends BasicCompactionEngine {
     });
     const cacheTtlMs = DEFAULT_POLICY.cacheTtlMs;
     const cacheState: CacheState =
-      input.messages.length > 0 &&
+      prefixMatchesSession &&
+      warmPrefixMessages.length > 0 &&
       (span.lastActivityTime <= 0 || startedAt - span.lastActivityTime <= cacheTtlMs)
         ? "warm"
         : "cold";

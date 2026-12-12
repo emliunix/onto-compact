@@ -49,6 +49,7 @@ export interface PluginReceiptProbeActivity {
   extraNotesPruneCalls: number;
   workingFactsAuthored: number;
   workingFactsDemotedToPointer: number;
+  workingFactsTrimmed?: number;
   workingFactsRetired: number;
   workingFactsLintDropped: number;
   userScopeDowngrades?: number;
@@ -185,6 +186,9 @@ function normalizePluginProbeActivity(
     workingFactsRetired: raw.workingFactsRetired,
     workingFactsLintDropped: raw.workingFactsLintDropped,
   };
+  if (raw.workingFactsTrimmed !== undefined) {
+    out.workingFactsTrimmed = raw.workingFactsTrimmed;
+  }
   if (raw.userScopeDowngrades !== undefined) {
     out.userScopeDowngrades = raw.userScopeDowngrades;
   }

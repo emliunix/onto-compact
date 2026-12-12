@@ -183,21 +183,22 @@ export const MAX_STEERED_WORKING_FACTS_TOKENS = 2_400;
 
 /**
  * Default Track 3 Working Facts budget: `min(1800, floor(maxCheckpointTokens * 0.30))`.
- * When `budgetProfile` is supplied by clamped `T2-Steer` knobs (design/19), maps strictly
- * within `[0.22, 0.40]` of `maxCheckpointTokens`, hard-capped at `2400`.
+ * Explicit positive `configured` (`policy.maxWorkingFactsTokens`) always takes precedence.
+ * When `configured` is omitted and `budgetProfile` is supplied by clamped `T2-Steer` knobs
+ * (design/19), maps strictly within `[0.22, 0.40]` of `maxCheckpointTokens`, hard-capped at `2400`.
  */
 export function resolveMaxWorkingFactsTokens(
   maxCheckpointTokens: number,
   configured?: number,
   budgetProfile?: CompactionKnobBudgetProfile,
 ): number {
+  if (typeof configured === "number" && Number.isFinite(configured) && configured > 0) {
+    return Math.floor(configured);
+  }
   const cap = Number.isFinite(maxCheckpointTokens) ? maxCheckpointTokens : 6_000;
   if (budgetProfile !== undefined && budgetProfile in WORKING_FACTS_BUDGET_PROFILE_RATIOS) {
     const ratio = WORKING_FACTS_BUDGET_PROFILE_RATIOS[budgetProfile];
     return Math.min(MAX_STEERED_WORKING_FACTS_TOKENS, Math.round(cap * ratio));
-  }
-  if (typeof configured === "number" && Number.isFinite(configured) && configured > 0) {
-    return Math.floor(configured);
   }
   return Math.min(1_800, Math.floor(cap * DEFAULT_MAX_WORKING_FACTS_RATIO));
 }
@@ -711,70 +712,125 @@ const WF_BLOCKER_STOPWORDS = new Set([
   "verified", "measured", "derived", "hypothesis", "falsified", "updated", "current",
 ]);
 
-function setJaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+function setIntersectionSize(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
   if (a.size === 0 || b.size === 0) return 0;
   const [small, large] = a.size <= b.size ? [a, b] : [b, a];
   let inter = 0;
   for (const item of small) {
     if (large.has(item)) inter++;
   }
+  return inter;
+}
+
+function setJaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  const inter = setIntersectionSize(a, b);
   if (inter === 0) return 0;
-  return inter / (a.size + b.size - inter);
+  const union = a.size + b.size - inter;
+  return union > 0 ? inter / union : 0;
 }
 
 function extractFactBlockingFeatures(fact: WorkingFactRecord): {
-  distinctive: Set<string>;
+  specific: Set<string>;
+  broad: Set<string>;
   contentTokens: Set<string>;
+  featureTokens: Map<string, Set<string>>;
 } {
-  const distinctive = new Set<string>();
+  const specific = new Set<string>();
+  const broad = new Set<string>();
   const contentTokens = new Set<string>();
+  const featureTokens = new Map<string, Set<string>>();
   const text = `${fact.subject} ${fact.claim}${fact.location ? ` ${fact.location}` : ""}`;
 
-  // 1. Normalized hex addresses.
+  const normalizeContentToken = (raw: string): string | undefined => {
+    const low = raw.toLowerCase();
+    if (low.length < 4 || WF_BLOCKER_STOPWORDS.has(low)) return undefined;
+    if (/^\d+$/.test(low)) return undefined;
+    return low;
+  };
+  const recordFeatureToken = (featureKey: string, rawToken: string) => {
+    const tok = normalizeContentToken(rawToken);
+    if (!tok) return;
+    let bucket = featureTokens.get(featureKey);
+    if (!bucket) {
+      bucket = new Set<string>();
+      featureTokens.set(featureKey, bucket);
+    }
+    bucket.add(tok);
+  };
+  const recordFeatureTokensFromText = (featureKey: string, fragment: string) => {
+    for (const m of fragment.matchAll(/[a-zA-Z0-9_]+/g)) {
+      const tok = m[0];
+      recordFeatureToken(featureKey, tok);
+      if (tok.includes("_")) {
+        for (const part of tok.split("_")) recordFeatureToken(featureKey, part);
+      }
+      const camelSplit = tok.replace(/([a-z0-9])([A-Z])/g, "$1 $2");
+      if (camelSplit !== tok) {
+        for (const part of camelSplit.split(/\s+/)) recordFeatureToken(featureKey, part);
+      }
+    }
+  };
+
+  // 1. Normalized hex addresses (high-IDF entity anchors).
   for (const m of text.matchAll(/\b0x[0-9a-f]{3,}\b/gi)) {
-    const norm = m[0].toLowerCase().replace(/^0x0+(?=[0-9a-f])/, "0x");
-    distinctive.add(`hex:${norm}`);
-    contentTokens.add(norm);
+    const rawHex = m[0].toLowerCase();
+    const norm = rawHex.replace(/^0x0+(?=[0-9a-f])/, "0x");
+    const key = `hex:${norm}`;
+    specific.add(key);
+    const normTok = normalizeContentToken(norm);
+    if (normTok) contentTokens.add(normTok);
+    recordFeatureToken(key, norm);
+    recordFeatureToken(key, rawHex);
   }
 
-  // 2. Workspace paths & basenames.
+  // 2. Workspace paths & basenames (broad container scopes — DF-capped separately from entity anchors).
   for (const m of text.matchAll(/\/(?:[\w.+-]+\/)+[\w.+-]+/g)) {
-    const cleaned = m[0].replace(/[.,;:]+$/, "").toLowerCase();
+    const cleanedRaw = m[0].replace(/[.,;:]+$/, "");
+    const cleaned = cleanedRaw.toLowerCase();
     if (cleaned.length >= 4) {
-      distinctive.add(`path:${cleaned}`);
-      const base = cleaned.slice(cleaned.lastIndexOf("/") + 1);
+      const pathKey = `path:${cleaned}`;
+      broad.add(pathKey);
+      recordFeatureTokensFromText(pathKey, cleanedRaw);
+      const baseRaw = cleanedRaw.slice(cleanedRaw.lastIndexOf("/") + 1);
+      const base = baseRaw.toLowerCase();
       if (base.length >= 3) {
-        distinctive.add(`base:${base}`);
+        const baseKey = `base:${base}`;
+        broad.add(baseKey);
+        recordFeatureTokensFromText(baseKey, baseRaw);
       }
     }
   }
 
-  // 3. Identifiers / symbols (snake_case, camelCase, colon-scoped handles).
+  // 3. Identifiers / symbols (snake_case, camelCase, colon-scoped handles — high-IDF entity anchors).
   for (const m of text.matchAll(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/gi)) {
-    distinctive.add(`sym:${m[0].toLowerCase()}`);
+    const key = `sym:${m[0].toLowerCase()}`;
+    specific.add(key);
+    recordFeatureTokensFromText(key, m[0]);
   }
   for (const m of text.matchAll(/\b[a-z]+[A-Z][a-zA-Z0-9]*\b/g)) {
-    distinctive.add(`sym:${m[0].toLowerCase()}`);
+    const key = `sym:${m[0].toLowerCase()}`;
+    specific.add(key);
+    recordFeatureTokensFromText(key, m[0]);
   }
   const colonIdx = fact.subject.indexOf(":");
   if (colonIdx >= 0) {
-    const rhs = fact.subject
+    const rhsRaw = fact.subject
       .slice(colonIdx + 1)
       .trim()
-      .toLowerCase()
       .replace(/^\.+/, "");
+    const rhs = rhsRaw.toLowerCase();
     if (rhs.length >= 3) {
-      distinctive.add(`sym:${rhs}`);
+      const key = `sym:${rhs}`;
+      specific.add(key);
+      recordFeatureTokensFromText(key, rhsRaw);
     }
   }
 
   // 4. Content tokens (len >= 4), splitting snake_case and camelCase identifiers so drifted
   //    phrasing (`sphere_center` vs `sphere center`) shares tokens cleanly.
   const addContentToken = (raw: string) => {
-    const low = raw.toLowerCase();
-    if (low.length < 4 || WF_BLOCKER_STOPWORDS.has(low)) return;
-    if (/^\d+$/.test(low)) return;
-    contentTokens.add(low);
+    const tok = normalizeContentToken(raw);
+    if (tok) contentTokens.add(tok);
   };
   for (const m of text.matchAll(/[a-zA-Z0-9_]+/g)) {
     const tok = m[0];
@@ -788,14 +844,15 @@ function extractFactBlockingFeatures(fact: WorkingFactRecord): {
     }
   }
 
-  return { distinctive, contentTokens };
+  return { specific, broad, contentTokens, featureTokens };
 }
 
 /**
  * Inverted-index candidate blocker for Track 3 belief revision (design/18).
- * Builds posting lists over normalized hex addresses, workspace paths/basenames,
- * identifiers/symbols, and content tokens (len >= 4), returning up to `maxPairs`
- * `(olderId, newerId)` pairs ordered by `sourceSeq` ascending (tie-break by `id`).
+ * Partitions distinctive features into high-IDF entity anchors (`hex:*`, `sym:*`) vs broad
+ * container scopes (`path:*`, `base:*`) with document-frequency caps, and qualifies pairs using
+ * both Jaccard similarity and asymmetric Szymkiewicz-Simpson overlap (`inter / min(|A|, |B|)`)
+ * so focused facts are not diluted out against multi-symbol umbrella facts.
  */
 export function findWorkingFactCandidatePairs(
   facts: readonly WorkingFactRecord[],
@@ -806,6 +863,8 @@ export function findWorkingFactCandidatePairs(
 
   const features = facts.map((f) => extractFactBlockingFeatures(f));
   const postings = new Map<string, number[]>();
+  const specificDf = new Map<string, number>();
+  const broadDf = new Map<string, number>();
   const addPosting = (key: string, idx: number) => {
     let list = postings.get(key);
     if (!list) {
@@ -817,17 +876,32 @@ export function findWorkingFactCandidatePairs(
 
   for (let i = 0; i < facts.length; i++) {
     const feat = features[i]!;
-    for (const d of feat.distinctive) addPosting(`d:${d}`, i);
+    for (const s of feat.specific) {
+      addPosting(`s:${s}`, i);
+      specificDf.set(s, (specificDf.get(s) ?? 0) + 1);
+    }
+    for (const b of feat.broad) {
+      addPosting(`b:${b}`, i);
+      broadDf.set(b, (broadDf.get(b) ?? 0) + 1);
+    }
     for (const t of feat.contentTokens) addPosting(`t:${t}`, i);
   }
 
   const candidateIndices = new Map<string, [number, number]>();
   const genericTokenCap =
     facts.length >= 20 ? Math.ceil(facts.length * 0.5) : facts.length;
+  const broadCap =
+    facts.length >= 6 ? Math.max(4, Math.ceil(facts.length * 0.5)) : facts.length;
+  // Keep hot entity anchors (`hex:*`, `sym:*`) eligible on small/medium fact sets while IDF
+  // still ranks rarer anchors higher; only cap truly corpus-universal symbols (>75% of >=20 facts).
+  const specificCap =
+    facts.length >= 20 ? Math.ceil(facts.length * 0.75) : facts.length;
 
   for (const [key, list] of postings) {
     if (list.length < 2) continue;
     if (key.startsWith("t:") && list.length > genericTokenCap) continue;
+    if (key.startsWith("b:") && list.length > broadCap) continue;
+    if (key.startsWith("s:") && list.length > specificCap) continue;
     for (let a = 0; a < list.length; a++) {
       const i = list[a]!;
       for (let b = a + 1; b < list.length; b++) {
@@ -858,26 +932,112 @@ export function findWorkingFactCandidatePairs(
     const featA = features[i]!;
     const featB = features[j]!;
 
-    const sharedFeatures: string[] = [];
-    const [smallD, largeD] =
-      featA.distinctive.size <= featB.distinctive.size
-        ? [featA.distinctive, featB.distinctive]
-        : [featB.distinctive, featA.distinctive];
-    for (const d of smallD) {
-      if (largeD.has(d)) sharedFeatures.push(d);
+    const sharedSpecificAll: string[] = [];
+    const sharedSpecificNonUbiq: string[] = [];
+    const [smallS, largeS] =
+      featA.specific.size <= featB.specific.size
+        ? [featA.specific, featB.specific]
+        : [featB.specific, featA.specific];
+    for (const s of smallS) {
+      if (largeS.has(s)) {
+        sharedSpecificAll.push(s);
+        if ((specificDf.get(s) ?? 0) <= specificCap) {
+          sharedSpecificNonUbiq.push(s);
+        }
+      }
     }
-    sharedFeatures.sort();
 
-    const tokenJaccard = setJaccard(featA.contentTokens, featB.contentTokens);
-    const qualified =
-      (sharedFeatures.length >= 1 && tokenJaccard >= 0.15) || tokenJaccard >= 0.35;
-    if (!qualified) continue;
+    const sharedBroadAll: string[] = [];
+    const sharedBroadNonUbiq: string[] = [];
+    const [smallB, largeB] =
+      featA.broad.size <= featB.broad.size
+        ? [featA.broad, featB.broad]
+        : [featB.broad, featA.broad];
+    for (const b of smallB) {
+      if (largeB.has(b)) {
+        sharedBroadAll.push(b);
+        if ((broadDf.get(b) ?? 0) <= broadCap) {
+          sharedBroadNonUbiq.push(b);
+        }
+      }
+    }
+
+    const sharedFeatures = [...sharedSpecificAll, ...sharedBroadAll].sort();
+
+    const inter = setIntersectionSize(featA.contentTokens, featB.contentTokens);
+    const union = featA.contentTokens.size + featB.contentTokens.size - inter;
+    const minSize = Math.min(featA.contentTokens.size, featB.contentTokens.size);
+    const tokenJaccard = union > 0 ? inter / union : 0;
+    const tokenOverlap = minSize > 0 ? inter / minSize : 0;
+
+    const countSharedContentExcluding = (keys: readonly string[]): number => {
+      if (keys.length === 0) return inter;
+      const excluded = new Set<string>();
+      for (const k of keys) {
+        const toksA = featA.featureTokens.get(k);
+        if (toksA) for (const t of toksA) excluded.add(t);
+        const toksB = featB.featureTokens.get(k);
+        if (toksB) for (const t of toksB) excluded.add(t);
+      }
+      const [smallT, largeT] =
+        featA.contentTokens.size <= featB.contentTokens.size
+          ? [featA.contentTokens, featB.contentTokens]
+          : [featB.contentTokens, featA.contentTokens];
+      let count = 0;
+      for (const t of smallT) {
+        if (!excluded.has(t) && largeT.has(t)) count++;
+      }
+      return count;
+    };
+
+    const nonAnchorInter =
+      sharedSpecificNonUbiq.length === 1
+        ? countSharedContentExcluding(sharedSpecificNonUbiq)
+        : inter;
+    const nonBroadInter =
+      sharedBroadNonUbiq.length >= 1
+        ? countSharedContentExcluding(sharedBroadNonUbiq)
+        : inter;
+
+    // 3-tier qualification:
+    //   Tier A (specific entity anchors — hex/symbol): 2+ non-ubiquitous anchors, OR 1 with at least
+    //     one independent non-anchor corroborating content token plus modest overlap/Jaccard.
+    //   Tier B (broad workspace path/basename): non-ubiquitous broad anchor with Jaccard >= 0.15 or
+    //     high asymmetric containment backed by >= 3 independent non-broad tokens (minSize >= 6).
+    //   Tier C (lexical only): high Jaccard OR strong asymmetric containment (>= 4 shared, minSize >= 6).
+    const tierA =
+      sharedSpecificNonUbiq.length >= 2 ||
+      (sharedSpecificNonUbiq.length === 1 &&
+        nonAnchorInter >= 1 &&
+        (tokenOverlap >= 0.12 || tokenJaccard >= 0.08));
+    const tierB =
+      sharedBroadNonUbiq.length >= 1 &&
+      (tokenJaccard >= 0.15 || (tokenOverlap >= 0.4 && nonBroadInter >= 3 && minSize >= 6));
+    const tierC =
+      tokenJaccard >= 0.35 || (tokenOverlap >= 0.55 && inter >= 4 && minSize >= 6);
+    if (!tierA && !tierB && !tierC) continue;
 
     const involvesNew =
       hasNewFilter && (newlyAuthoredIds!.has(older.id) || newlyAuthoredIds!.has(newer.id))
         ? 1
         : 0;
-    const score = tokenJaccard + Math.min(sharedFeatures.length, 4) * 0.25 + involvesNew;
+    const idf = (df: number) => Math.log(1 + facts.length / Math.max(1, df));
+    const specificWeight =
+      sharedSpecificNonUbiq
+        .map((s) => idf(specificDf.get(s) ?? 1))
+        .sort((a, b) => b - a)
+        .slice(0, 4)
+        .reduce((sum, w) => sum + w, 0) * 0.45;
+    const broadWeight =
+      sharedBroadNonUbiq
+        .map((b) => idf(broadDf.get(b) ?? 1))
+        .sort((a, b) => b - a)
+        .slice(0, 2)
+        .reduce((sum, w) => sum + w, 0) * 0.15;
+    // Bounded additive preference for newly-authored pairs so noisy new Tier B/C pairs
+    // cannot evict high-evidence inherited Tier A contradictions.
+    const score =
+      0.6 * tokenJaccard + 0.4 * tokenOverlap + specificWeight + broadWeight + involvesNew * 0.35;
     scored.push({
       olderId: older.id,
       newerId: newer.id,
@@ -894,8 +1054,8 @@ export function findWorkingFactCandidatePairs(
 
   scored.sort(
     (a, b) =>
-      b.involvesNew - a.involvesNew ||
       b.sortScore - a.sortScore ||
+      b.involvesNew - a.involvesNew ||
       b.sortJaccard - a.sortJaccard ||
       a.olderId.localeCompare(b.olderId) ||
       a.newerId.localeCompare(b.newerId),
@@ -1180,6 +1340,12 @@ export interface WorkingFactProvenanceLintResult {
   dropped: WorkingFactLintDrop[];
 }
 
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+function stripAnsi(text: string): string {
+  return text.includes("\x1b") ? text.replace(ANSI_CSI_RE, "") : text;
+}
+
 function stepCardFullTextForProvenance(card: StepCard): string {
   const parts: string[] = [];
   for (const u of card.userExcerpts) {
@@ -1203,7 +1369,12 @@ function stepCardFullTextForProvenance(card: StepCard): string {
     if (out.fullText) parts.push(out.fullText);
     else if (out.preview) parts.push(out.preview);
   }
-  return parts.join("\n");
+  return stripAnsi(parts.join("\n"));
+}
+
+interface ScopedCwdEvidenceUnit {
+  cwd: string;
+  raw: string;
 }
 
 interface EvidenceTextBlock {
@@ -1211,6 +1382,272 @@ interface EvidenceTextBlock {
   lower: string;
   numbers?: number[];
   hexDumpRanges?: ReadonlyArray<readonly [bigint, bigint]>;
+  cwdUnits?: readonly ScopedCwdEvidenceUnit[];
+}
+
+const EVIDENCE_CWD_PATTERNS = [
+  /current\s+working\s+directory\s*:\s*["']?(\/[^\s"',;)\]]*)["']?/gi,
+  /\bcwd\s*[:=]\s*["']?(\/[^\s"',;)\]]*)["']?/gi,
+] as const;
+
+function normalizeEvidenceCwd(rawPath: string): string | undefined {
+  const trimmed = rawPath.trim().replace(/[.,;:]+$/, "");
+  if (!trimmed.startsWith("/")) return undefined;
+  if (/^\/+$/.test(trimmed)) return "/";
+  const cleaned = trimmed.replace(/\/+$/, "");
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function extractExplicitCwdsFromText(text: string): string[] {
+  const seen = new Set<string>();
+  for (const re of EVIDENCE_CWD_PATTERNS) {
+    re.lastIndex = 0;
+    for (const m of text.matchAll(re)) {
+      const norm = normalizeEvidenceCwd(m[1]!);
+      if (norm) seen.add(norm);
+    }
+  }
+  return [...seen];
+}
+
+const PTC_COMMAND_KEY_RE = /^(?:command|cmd|[a-z0-9_]+_(?:command|cmd))$/i;
+const KNOWN_PTC_ARG_KEY_RE =
+  /^(workdir|cwd|command|cmd|[a-z0-9_]+_(?:command|cmd)|timeout|timeout_ms|yield_time_ms|description|env|shell|stdin|max_output_chars|background|pty|login|path|file_path|args|argv|script|code|input|justification|sandbox_permissions|prefix_rule):(?: (.*))?$/i;
+
+function parseToolCallArgsForCwd(argsText: string): {
+  workdir?: string;
+  commandText?: string;
+  ambiguous?: boolean;
+} {
+  const trimmed = argsText.trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rawDir =
+          typeof parsed["workdir"] === "string"
+            ? parsed["workdir"]
+            : typeof parsed["cwd"] === "string"
+              ? parsed["cwd"]
+              : undefined;
+        let workdir: string | undefined;
+        if (rawDir !== undefined && rawDir.trim().length > 0) {
+          workdir = normalizeEvidenceCwd(rawDir);
+          if (!workdir) return { ambiguous: true };
+        }
+        const cmdValues: string[] = [];
+        for (const [k, v] of Object.entries(parsed)) {
+          if (PTC_COMMAND_KEY_RE.test(k) && typeof v === "string" && v.trim().length > 0) {
+            cmdValues.push(v);
+          }
+        }
+        if (cmdValues.length > 1) return { ambiguous: true };
+        const commandText = cmdValues[0];
+        return {
+          ...(workdir !== undefined ? { workdir } : {}),
+          ...(commandText !== undefined ? { commandText } : {}),
+        };
+      }
+      return { ambiguous: true };
+    } catch {
+      // Truncated or malformed JSON arguments: fail closed rather than silently
+      // trusting workdir while missing a shell `cd` inside an unparsed JSON string.
+      return { ambiguous: true };
+    }
+  }
+
+  // `formatRawPtcArguments` serializes object arguments as `key: value` lines (and
+  // `boundHeadTail` inserts `...[truncated` if arguments exceed 16k chars).
+  const lines = trimmed.split(/\r?\n/);
+  const firstLineKey = /^([a-zA-Z_][a-zA-Z0-9_-]*):(?: (.*))?$/.exec(lines[0]!);
+  if (firstLineKey) {
+    if (trimmed.includes("...[truncated")) {
+      return { ambiguous: true };
+    }
+    const fields = new Map<string, string[]>();
+    let currentKey: string | undefined;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      const m =
+        i === 0
+          ? firstLineKey
+          : currentKey !== undefined && PTC_COMMAND_KEY_RE.test(currentKey)
+            ? KNOWN_PTC_ARG_KEY_RE.exec(line)
+            : /^([a-zA-Z_][a-zA-Z0-9_-]*):(?: (.*))?$/.exec(line);
+      if (m) {
+        currentKey = m[1]!.toLowerCase();
+        const val = m[2] ?? "";
+        const bucket = fields.get(currentKey) ?? [];
+        bucket.push(val);
+        fields.set(currentKey, bucket);
+      } else if (currentKey !== undefined) {
+        const bucket = fields.get(currentKey)!;
+        bucket[bucket.length - 1] = `${bucket[bucket.length - 1]!}\n${line}`;
+      }
+    }
+    const rawDirs = [...(fields.get("workdir") ?? []), ...(fields.get("cwd") ?? [])]
+      .map((v) => v.trim().replace(/^["']|["']$/g, ""))
+      .filter((v) => v.length > 0);
+    let workdir: string | undefined;
+    for (const rawDir of rawDirs) {
+      const norm = normalizeEvidenceCwd(rawDir);
+      if (!norm) return { ambiguous: true };
+      if (workdir && workdir !== norm) return { ambiguous: true };
+      workdir = norm;
+    }
+    const rawCmds: string[] = [];
+    for (const [k, vals] of fields) {
+      if (PTC_COMMAND_KEY_RE.test(k)) {
+        for (const v of vals) {
+          if (v.trim().length > 0) rawCmds.push(v);
+        }
+      }
+    }
+    if (rawCmds.length > 1) return { ambiguous: true };
+    const commandText = rawCmds[0];
+    return {
+      ...(workdir !== undefined ? { workdir } : {}),
+      ...(commandText !== undefined ? { commandText } : {}),
+    };
+  }
+
+  return { commandText: trimmed };
+}
+
+function inspectShellCd(
+  commandText: string | undefined,
+): { status: "none" } | { status: "ambiguous" } | { status: "absolute"; cwd: string } {
+  if (!commandText || !/\bcd\b/.test(commandText)) return { status: "none" };
+  const cdWithArgRe =
+    /(?:^|[;&|\n(]|\|\||&&)\s*cd(?:\s+(?:--|-L|-P))?\s+("[^"]+"|'[^']+'|[^\s;&|\n)]+)/g;
+  const bareCdRe = /(?:^|[;&|\n(]|\|\||&&)\s*cd(?=\s*(?:$|[;&|\n)]))/g;
+  const matches = [...commandText.matchAll(cdWithArgRe)];
+  const bareMatches = [...commandText.matchAll(bareCdRe)];
+  if (bareMatches.length > 0) return { status: "ambiguous" };
+  if (matches.length === 0) return { status: "none" };
+  if (matches.length > 1) return { status: "ambiguous" };
+  // Only trust a single absolute `cd` when it occurs at the very start of the command
+  // so earlier commands in a pipeline/chain cannot emit paths under a different CWD.
+  if (!/^\s*cd\b/.test(commandText)) return { status: "ambiguous" };
+  let target = matches[0]![1]!.trim();
+  if (
+    (target.startsWith('"') && target.endsWith('"')) ||
+    (target.startsWith("'") && target.endsWith("'"))
+  ) {
+    target = target.slice(1, -1);
+  }
+  if (
+    !target.startsWith("/") ||
+    /[$`*?\[\]]/.test(target) ||
+    /(?:^|\/)\.\.(?:$|\/)/.test(target)
+  ) {
+    return { status: "ambiguous" };
+  }
+  const normalized = normalizeEvidenceCwd(target);
+  return normalized ? { status: "absolute", cwd: normalized } : { status: "ambiguous" };
+}
+
+function resolveScopedUnitCwd(
+  outputText: string,
+  callArgsText: string,
+): string | undefined {
+  const outputCwds = extractExplicitCwdsFromText(outputText);
+  if (outputCwds.length > 1) return undefined;
+  const parsedArgs = parseToolCallArgsForCwd(callArgsText);
+  if (parsedArgs.ambiguous) return undefined;
+  const cdInfo = inspectShellCd(parsedArgs.commandText);
+  if (cdInfo.status === "ambiguous") return undefined;
+  if (cdInfo.status === "absolute") {
+    if (outputCwds.length === 1 && outputCwds[0] !== cdInfo.cwd) return undefined;
+    return cdInfo.cwd;
+  }
+  if (outputCwds.length === 1 && parsedArgs.workdir && outputCwds[0] !== parsedArgs.workdir) {
+    return undefined;
+  }
+  return outputCwds[0] ?? parsedArgs.workdir;
+}
+
+function buildCardCwdUnits(card: StepCard): ScopedCwdEvidenceUnit[] {
+  const units: ScopedCwdEvidenceUnit[] = [];
+  const callsById = new Map<string, string>();
+  for (const tc of card.toolCalls) {
+    const args = stripAnsi(tc.rawArguments || tc.argsPreview || "");
+    if (tc.callId) callsById.set(tc.callId, args);
+  }
+  for (const out of card.toolOutputs) {
+    const raw = stripAnsi(out.fullText || out.preview || "");
+    if (!raw) continue;
+    const callArgs = out.callId ? callsById.get(out.callId) ?? "" : "";
+    const cwd = resolveScopedUnitCwd(raw, callArgs);
+    if (cwd) units.push({ cwd, raw });
+  }
+  for (const ptc of card.ptcDispatches) {
+    const raw = stripAnsi(ptc.fullOutput || ptc.outputPreview || "");
+    if (!raw) continue;
+    const callArgs = stripAnsi(ptc.rawArguments || ptc.argsPreview || "");
+    const cwd = resolveScopedUnitCwd(raw, callArgs);
+    if (cwd) units.push({ cwd, raw });
+  }
+  return units;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function pathLiteralAppearsInText(pathLit: string, text: string): boolean {
+  const re = new RegExp(
+    `(?:^|[^\\w./-])${escapeRegExp(pathLit)}(?:$|[^\\w.-]|\\.(?:$|[^\\w-]))`,
+  );
+  return re.test(text);
+}
+
+function relativePathAppearsInUnit(candidatePath: string, unit: ScopedCwdEvidenceUnit): boolean {
+  const normPath = normalizeEvidenceCwd(candidatePath);
+  if (!normPath || normPath === "/") return false;
+  const cwdSegs = unit.cwd === "/" ? [] : unit.cwd.split("/").filter(Boolean);
+  const candSegs = normPath.split("/").filter(Boolean);
+  if (candSegs.length === 0) return false;
+
+  // 1. Descendant path under `unit.cwd` (`cwd` segments are a strict prefix of `candidatePath`).
+  const isDescendant =
+    candSegs.length > cwdSegs.length &&
+    cwdSegs.every((seg, idx) => candSegs[idx] === seg);
+  if (isDescendant) {
+    const rel = candSegs.slice(cwdSegs.length).join("/");
+    if (rel.length === 0) return false;
+    // Bare single-segment extensionless children (e.g. `test`, `orig`, `a`) require an explicit
+    // `./` prefix so ordinary English prose or command tokens cannot ground hallucinated paths.
+    const isBareSingleExtensionless =
+      !rel.includes("/") && !/\.[a-z0-9]{1,8}$/i.test(rel);
+    const prefixRe = isBareSingleExtensionless ? "\\./" : "(?:\\./)?";
+    const relRe = new RegExp(
+      `(?:^|[^\\w./-])${prefixRe}${escapeRegExp(rel)}(?:$|[^\\w.-]|\\.(?:$|[^\\w-]))`,
+    );
+    return relRe.test(unit.raw);
+  }
+
+  // 2. POSIX parent-relative path (`../` or `../../`, sharing >= 1 non-root ancestor segment).
+  let common = 0;
+  while (
+    common < cwdSegs.length &&
+    common < candSegs.length &&
+    cwdSegs[common] === candSegs[common]
+  ) {
+    common++;
+  }
+  const upCount = cwdSegs.length - common;
+  const downSegs = candSegs.slice(common);
+  if (common >= 1 && upCount >= 1 && upCount <= 2 && downSegs.length >= 1) {
+    const rel = `${"../".repeat(upCount)}${downSegs.join("/")}`;
+    const relRe = new RegExp(
+      `(?:^|[^\\w./-])${escapeRegExp(rel)}(?:$|[^\\w.-]|\\.(?:$|[^\\w-]))`,
+    );
+    return relRe.test(unit.raw);
+  }
+
+  return false;
 }
 
 const OBJDUMP_ROW_RE =
@@ -1333,14 +1770,23 @@ function literalAppearsInEvidence(lit: string, evidence: EvidenceTextBlock): boo
     }
     return false;
   }
-  if (raw.includes(lit)) return true;
-  // Workspace path `:line` / `:start-end` suffix stripping (`/app/image.c:1-42` -> `/app/image.c`).
+  // Workspace paths: boundary-checked exact / `:line`-stripped matching, plus scoped
+  // per-tool-output / per-PTC-dispatch CWD-relative composition (never across prose or cards).
   if (lit.startsWith("/")) {
+    if (pathLiteralAppearsInText(lit, raw)) return true;
     const stripped = lit.replace(/:\d+(?:[:-]\d+)*$/, "");
-    if (stripped !== lit && stripped.length > 0 && raw.includes(stripped)) {
+    if (stripped !== lit && stripped.length > 0 && pathLiteralAppearsInText(stripped, raw)) {
       return true;
     }
+    const candidatePath = stripped.length > 0 ? stripped : lit;
+    if (evidence.cwdUnits && evidence.cwdUnits.length > 0) {
+      for (const unit of evidence.cwdUnits) {
+        if (relativePathAppearsInUnit(candidatePath, unit)) return true;
+      }
+    }
+    return false;
   }
+  if (raw.includes(lit)) return true;
   return false;
 }
 
@@ -1364,12 +1810,23 @@ export function lintWorkingFactsProvenance(
   const kept: WorkingFactRecord[] = [];
   const dropped: WorkingFactLintDrop[] = [];
   const cardTextCache = new Map<string, EvidenceTextBlock>();
+  const getCardEvidence = (card: StepCard): EvidenceTextBlock => {
+    let cached = cardTextCache.get(card.cardId);
+    if (!cached) {
+      const raw = stepCardFullTextForProvenance(card);
+      cached = { raw, lower: raw.toLowerCase(), cwdUnits: buildCardCwdUnits(card) };
+      cardTextCache.set(card.cardId, cached);
+    }
+    return cached;
+  };
   let spanCombinedCache: EvidenceTextBlock | undefined;
   const getSpanCombined = (): EvidenceTextBlock | undefined => {
     if (!allSpanCards || allSpanCards.length === 0) return undefined;
     if (!spanCombinedCache) {
-      const raw = allSpanCards.map((c) => stepCardFullTextForProvenance(c)).join("\n");
-      spanCombinedCache = { raw, lower: raw.toLowerCase() };
+      const cardBlocks = allSpanCards.map((c) => getCardEvidence(c));
+      const raw = cardBlocks.map((b) => b.raw).join("\n");
+      const cwdUnits = cardBlocks.flatMap((b) => b.cwdUnits ?? []);
+      spanCombinedCache = { raw, lower: raw.toLowerCase(), cwdUnits };
     }
     return spanCombinedCache;
   };
@@ -1377,9 +1834,11 @@ export function lintWorkingFactsProvenance(
   const getExtraCombined = (): EvidenceTextBlock | undefined => {
     if (!extraEvidenceTexts || extraEvidenceTexts.length === 0) return undefined;
     if (!extraCombinedCache) {
-      const raw = extraEvidenceTexts
-        .filter((t) => typeof t === "string" && t.length > 0)
-        .join("\n");
+      const raw = stripAnsi(
+        extraEvidenceTexts
+          .filter((t) => typeof t === "string" && t.length > 0)
+          .join("\n"),
+      );
       if (raw.length === 0) return undefined;
       extraCombinedCache = { raw, lower: raw.toLowerCase() };
     }
@@ -1396,16 +1855,11 @@ export function lintWorkingFactsProvenance(
       kept.push(fact);
       continue;
     }
-    let cached = cardTextCache.get(card.cardId);
-    if (!cached) {
-      const raw = stepCardFullTextForProvenance(card);
-      cached = { raw, lower: raw.toLowerCase() };
-      cardTextCache.set(card.cardId, cached);
-    }
+    const cached = getCardEvidence(card);
     const payload = fact.location ? `${fact.claim} ${fact.location}` : fact.claim;
     const extracted = extractTechnicalLiterals(payload);
     let missingLiterals = extracted.filter(
-      (lit) => !literalAppearsInEvidence(lit, cached!),
+      (lit) => !literalAppearsInEvidence(lit, cached),
     );
     // Allow legitimate multi-card consolidated Working Facts when every literal is evidenced
     // somewhere in the compacted span.

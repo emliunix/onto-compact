@@ -1610,6 +1610,7 @@ export interface CompactionDiagnosticReceipt {
     extraNotesPruneCalls: number;
     workingFactsAuthored: number;
     workingFactsDemotedToPointer: number;
+    workingFactsTrimmed?: number;
     workingFactsRetired: number;
     workingFactsLintDropped: number;
     userScopeDowngrades?: number;

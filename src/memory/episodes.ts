@@ -212,6 +212,8 @@ export const DEFAULT_MAX_EPISODES = 8;
 export interface MergeEpisodesOptions {
   /** Maximum retained episodes after deduplication and compaction (default `DEFAULT_MAX_EPISODES`). */
   maxEpisodes?: number;
+  /** Optional callback invoked whenever an episode ID is consolidated or compacted into a surviving canonical ID. */
+  onEpisodeRemap?: (fromId: string, toId: string) => void;
 }
 
 const EPISODE_TITLE_STOPWORDS = new Set([
@@ -493,6 +495,7 @@ export function mergeEpisodes(
     updateMap.set(u.id, u.status);
   }
 
+  const pendingRemaps = new Map<string, string>();
   const byId = new Map<string, EpisodeRecord>();
   for (const prior of priorEpisodes) {
     const transition = updateMap.get(prior.id);
@@ -523,11 +526,15 @@ export function mergeEpisodes(
         seqRanges: mergeSeqRanges([], next.seqRanges),
         anchors: [...new Set(next.anchors)],
       });
+      pendingRemaps.delete(next.id);
       continue;
     }
 
     const canonicalId = existing.id;
     const isOverlapConsolidation = canonicalId !== next.id;
+    if (isOverlapConsolidation) {
+      pendingRemaps.set(next.id, canonicalId);
+    }
     const transition = updateMap.get(canonicalId) ?? updateMap.get(next.id);
     const status =
       transition === "reopened" || next.status === "open"
@@ -654,11 +661,37 @@ export function mergeEpisodes(
     const aIsOlder =
       epA.lastUpdatedTurn < epB.lastUpdatedTurn ||
       (epA.lastUpdatedTurn === epB.lastUpdatedTurn && episodeMaxSeqEnd(epA) <= episodeMaxSeqEnd(epB));
-    const compacted = aIsOlder ? compactTwoEpisodes(epA, epB) : compactTwoEpisodes(epB, epA);
+    const older = aIsOlder ? epA : epB;
+    const newer = aIsOlder ? epB : epA;
+    const compacted = compactTwoEpisodes(older, newer);
+    if (older.id !== compacted.id) {
+      pendingRemaps.set(older.id, compacted.id);
+    }
+    if (newer.id !== compacted.id) {
+      pendingRemaps.set(newer.id, compacted.id);
+    }
     const keepIdx = Math.min(i, j);
     const dropIdx = Math.max(i, j);
     result[keepIdx] = compacted;
     result.splice(dropIdx, 1);
+  }
+
+  if (options?.onEpisodeRemap && pendingRemaps.size > 0) {
+    const survivingIds = new Set(result.map((e) => e.id));
+    for (const fromId of pendingRemaps.keys()) {
+      if (survivingIds.has(fromId)) continue;
+      let cur = fromId;
+      const seen = new Set<string>([cur]);
+      while (pendingRemaps.has(cur) && !survivingIds.has(cur)) {
+        const next = pendingRemaps.get(cur)!;
+        if (seen.has(next)) break;
+        seen.add(next);
+        cur = next;
+      }
+      if (cur !== fromId && survivingIds.has(cur)) {
+        options.onEpisodeRemap(fromId, cur);
+      }
+    }
   }
 
   return result;
