@@ -2006,8 +2006,9 @@ function literalAppearsInEvidence(lit: string, evidence: EvidenceTextBlock): boo
     }
     return false;
   }
-  // Workspace paths: boundary-checked exact / `:line`-stripped matching, plus scoped
-  // per-tool-output / per-PTC-dispatch CWD-relative composition (never across prose or cards).
+  // Workspace paths: boundary-checked exact / `:line`-stripped / trailing-slash directory
+  // matching, plus scoped per-tool-output / per-PTC-dispatch CWD-relative composition
+  // (never across prose or cards).
   if (lit.startsWith("/")) {
     if (pathLiteralAppearsInText(lit, raw)) return true;
     const stripped = lit.replace(/:\d+(?:[:-]\d+)*$/, "");
@@ -2015,6 +2016,14 @@ function literalAppearsInEvidence(lit: string, evidence: EvidenceTextBlock): boo
       return true;
     }
     const candidatePath = stripped.length > 0 ? stripped : lit;
+    const dirStripped = candidatePath.replace(/\/+$/, "");
+    if (
+      dirStripped !== candidatePath &&
+      dirStripped.length > 1 &&
+      pathLiteralAppearsInText(dirStripped, raw)
+    ) {
+      return true;
+    }
     if (evidence.cwdUnits && evidence.cwdUnits.length > 0) {
       for (const unit of evidence.cwdUnits) {
         if (relativePathAppearsInUnit(candidatePath, unit)) return true;

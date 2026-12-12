@@ -852,6 +852,60 @@ describe("Deterministic provenance lint (lintWorkingFactsProvenance)", () => {
     expect(res.dropped.map((d) => d.id)).toEqual(["FACT-BAD"]);
     expect(res.dropped[0]!.missingLiterals).toEqual(["0x9999"]);
   });
+
+  it("normalizes trailing-slash directory paths against bare or child paths without weakening right-boundary checks", () => {
+    const dirCard = makeCard("T04-S01", 70, 72, {
+      toolCalls: [
+        {
+          seq: 70,
+          callId: "c-dir",
+          name: "bash",
+          argsPreview: "mkdir -p /app/doomgeneric/doomgeneric/my_headers/sys",
+          rawArguments:
+            '{"command":"mkdir -p /app/doomgeneric/doomgeneric/my_headers/sys && mkdir -p /app/doomgeneric/doomgeneric/sysinc /app/build && ls /app/foo_bar /app/foo-baz /app/foo.bak"}',
+        },
+      ],
+    });
+
+    const myHeadersOk = makeFact({
+      id: "FACT-MY-HEADERS",
+      subject: "/app/doomgeneric/doomgeneric/my_headers/",
+      claim: "Shim headers live under /app/doomgeneric/doomgeneric/my_headers/",
+      location: "/app/doomgeneric/doomgeneric/my_headers/",
+      sourceSeq: 70,
+    });
+    const sysincOk = makeFact({
+      id: "FACT-SYSINC",
+      subject: "/app/doomgeneric/doomgeneric/sysinc/",
+      claim: "Created custom sysinc directory /app/doomgeneric/doomgeneric/sysinc/",
+      location: "/app/doomgeneric/doomgeneric/sysinc/",
+      sourceSeq: 70,
+    });
+    const prefixCollisionBad = makeFact({
+      id: "FACT-PREFIX-COLLISION",
+      subject: "/app/foo/",
+      claim: "Directory /app/foo/ holds headers",
+      location: "/app/foo/",
+      sourceSeq: 70,
+    });
+    const absentDirBad = makeFact({
+      id: "FACT-ABSENT-DIR",
+      subject: "/app/invented_dir/",
+      claim: "Directory /app/invented_dir/ holds headers",
+      location: "/app/invented_dir/",
+      sourceSeq: 70,
+    });
+
+    const res = lintWorkingFactsProvenance(
+      [myHeadersOk, sysincOk, prefixCollisionBad, absentDirBad],
+      new Map([[70, dirCard]]),
+      new Set(),
+    );
+    expect(res.kept.map((f) => f.id)).toEqual(["FACT-MY-HEADERS", "FACT-SYSINC"]);
+    expect(res.dropped.map((d) => d.id)).toEqual(["FACT-PREFIX-COLLISION", "FACT-ABSENT-DIR"]);
+    expect(res.dropped[0]!.missingLiterals).toEqual(["/app/foo/"]);
+    expect(res.dropped[1]!.missingLiterals).toEqual(["/app/invented_dir/"]);
+  });
 });
 
 describe("Graceful value -> pointer demotion & trim order in serializeCheckpoint", () => {
