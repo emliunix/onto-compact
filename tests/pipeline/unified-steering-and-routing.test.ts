@@ -21,7 +21,10 @@ import {
   parseSteeringKnobsResponse,
   parseWorkingFactItems,
 } from "../../src/pipeline/parsers.js";
-import { buildColdPass2EpisodePrompt } from "../../src/pipeline/prompts.js";
+import {
+  buildColdPass2EpisodePrompt,
+  buildWarmPrefixSteeringPrompt,
+} from "../../src/pipeline/prompts.js";
 import {
   mergeEpisodes,
   parseCheckpoint,
@@ -2474,6 +2477,229 @@ ${JSON.stringify({
       // Surviving "ep-dup" must NOT appear as a remap source; only dropped "ep-prior" -> "ep-dup".
       expect(remaps.has("ep-dup")).toBe(false);
       expect(remaps.get("ep-prior")).toBe("ep-dup");
+    });
+
+    it("prompts warn against re-emitting preserved facts and bare-hex demotion, and orchestrator remaps steered fact IDs across supersession (r10 regression)", async () => {
+      // 1. Prompt assertions
+      const priorFact: CheckpointManifest["workingFacts"] = [
+        {
+          id: "FACT-01",
+          subject: "/app/orig:.rodata",
+          kind: "value",
+          claim: "eps=1e-4, fov=0.785398, spheres=3, width=640, height=480",
+          location: "/app/orig:.rodata",
+          epistemicStatus: "verified",
+          reDerivationTier: "high",
+          sourceSeq: 1,
+          producedByEpisode: "EP-1",
+          activeForEpisodes: ["EP-1"],
+          lastConfirmedTurn: 1,
+          lastConfirmedSeq: 1,
+        },
+        {
+          id: "FACT-02",
+          subject: "sphere_intersect math",
+          kind: "value",
+          claim:
+            "sphere_intersect computes ray origin minus sphere center dot product discriminant b*b - 4*a*c and returns closest positive root along normalized direction vector",
+          location: "0x16c4",
+          epistemicStatus: "verified",
+          reDerivationTier: "medium",
+          sourceSeq: 2,
+          producedByEpisode: "EP-1",
+          activeForEpisodes: ["EP-1"],
+          lastConfirmedTurn: 1,
+          lastConfirmedSeq: 2,
+        },
+        {
+          id: "FACT-03",
+          subject: "/app/scene.h config",
+          kind: "value",
+          claim:
+            "Scene config macros MAX_DEPTH=8 SAMPLES=64 GAMMA=2.2 FOV_DEG=45 WIDTH=640 HEIGHT=480 TILE_SIZE=16 THREADS=4 defined in header file",
+          location: "/app/scene.h:1-40",
+          epistemicStatus: "verified",
+          reDerivationTier: "low",
+          sourceSeq: 3,
+          producedByEpisode: "EP-1",
+          activeForEpisodes: ["EP-1"],
+          lastConfirmedTurn: 1,
+          lastConfirmedSeq: 3,
+        },
+        {
+          id: "FACT-04",
+          subject: "/app/scene.h helper",
+          kind: "value",
+          claim:
+            "Scene helper utility declarations for /app/scene.h including vector normalization dot product cross product clamping bounding box intersection helpers Fresnel reflectance schlick approximation attenuation curve tone mapping and sRGB gamma conversion routines",
+          location: "/app/scene.h:41-90",
+          epistemicStatus: "verified",
+          reDerivationTier: "low",
+          sourceSeq: 50,
+          producedByEpisode: "EP-1",
+          activeForEpisodes: ["EP-1"],
+          lastConfirmedTurn: 1,
+          lastConfirmedSeq: 50,
+        },
+      ];
+
+      const steerPrompt = buildWarmPrefixSteeringPrompt(
+        { span: { start: 1, end: 5 }, shadowedSeqs: [1, 2, 3] },
+        { episodes: [], workingFacts: priorFact },
+        true,
+        false,
+      );
+      expect(steerPrompt).toContain("readable source/text file path");
+      expect(steerPrompt).toContain("never hex addresses");
+
+      const pass2Prompt = buildColdPass2EpisodePrompt({
+        epDef: { id: "EP-1", title: "Decode /app/orig", inclusionCriteria: "Decode binary", status: "open" },
+        otherOpen: [],
+        factIds: [],
+        lengthDirective: "concise",
+        cardsPayload: "",
+        extraNotesEnabled: false,
+        workingFactsEnabled: true,
+        priorWorkingFacts: priorFact,
+      });
+      expect(pass2Prompt).toContain("ALREADY PRESERVED AUTOMATICALLY");
+      expect(pass2Prompt).toContain("do NOT re-emit unchanged");
+
+      // 2. End-to-end orchestrator check:
+      // - T2-Steer requests keepValueFactIds: ["FACT-01"] and demoteToPointerIds: ["FACT-02", "FACT-03"]
+      // - Pass 2 genuinely supersedes FACT-01 via supersedesId -> FACT-05 (cheap source path + long claim)
+      //   AND supersedes FACT-03 via supersedesId -> FACT-06 (cheap source path + long claim)
+      // - FACT-02 (`location: "0x16c4"`) MUST NOT demote to pointer despite being in demoteToPointerIds
+      // - FACT-06 (remapped from FACT-03 in demoteToPointerIds) MUST demote to pointer
+      // - Under tight `maxWorkingFactsTokens`, unsteered FACT-04 MUST demote BEFORE remapped
+      //   keepValueFactIds target FACT-05, keeping FACT-05 as `value`!
+      const priorManifest: CheckpointManifest = {
+        schemaVersion: 2,
+        episodes: [
+          {
+            id: "EP-1",
+            title: "Decode /app/orig",
+            status: "open",
+            summary: "Started inspecting /app/orig.",
+            anchors: ["/app/orig", "/app/scene.h"],
+            seqRanges: [{ start: 1, end: 5 }],
+            lastUpdatedTurn: 1,
+          },
+        ],
+        instincts: [],
+        pinnedConstraints: [],
+        workingFacts: priorFact,
+      };
+      const priorCkpt = (await import("../../src/memory/index.js")).serializeCheckpoint(
+        priorManifest,
+        6_000,
+        { workingFacts: true },
+      );
+      const span = buildFixtureSpan({
+        priorCheckpointText: priorCkpt.renderedText,
+        priorCheckpointManifest: priorCkpt.manifestArtifact,
+      });
+
+      const longReplacedKeepClaim =
+        "Updated scene geometry parameters for /app/orig verified directly against /app/scene.h including camera basis vectors reflection bounce depth and shading normal orientation";
+      const longReplacedDemoteClaim =
+        "Updated header layout macros in /app/scene.h describing render dimensions tile grid partitioning thread scheduling and output gamma curve parameters";
+
+      const orch = new OntoCompactOrchestrator({
+        policy: {
+          workingFacts: true,
+          maxCheckpointTokens: 6_000,
+          maxWorkingFactsTokens: 215,
+          steering: "auto",
+        },
+        primaryLlm: {
+          async generate(req): Promise<LlmGenerateResponse> {
+            expect(req.purpose).toBe("steering-t2");
+            return {
+              text: JSON.stringify({
+                keepValueFactIds: ["FACT-01"],
+                demoteToPointerIds: ["FACT-02", "FACT-03"],
+                openEpisodeIds: ["EP-1"],
+              }),
+            };
+          },
+        },
+        coldLlm: {
+          async generate(req): Promise<LlmGenerateResponse> {
+            if (req.purpose === "pass0-cold") {
+              return {
+                text: JSON.stringify({
+                  episodes: [
+                    { id: "EP-1", title: "Decode /app/orig", inclusionCriteria: "Decode /app/orig", status: "open" },
+                  ],
+                  priorEpisodeUpdates: [],
+                  instinctGuidance: "",
+                }),
+              };
+            }
+            if (req.purpose === "pass2-episode") {
+              return {
+                text: JSON.stringify({
+                  title: "Decode /app/orig",
+                  status: "open",
+                  summary: "Updated /app/orig constants.",
+                  anchors: ["/app/orig", "/app/scene.h"],
+                  workingFacts: [
+                    {
+                      subject: "/app/orig:.rodata",
+                      kind: "value",
+                      claim: longReplacedKeepClaim,
+                      location: "/app/scene.h:1-20",
+                      epistemicStatus: "verified",
+                      reDerivationTier: "low",
+                      supersedesId: "FACT-01",
+                      sourceSeq: span.cards[0]!.seqRange.start,
+                      producedByEpisode: "EP-1",
+                      activeForEpisodes: ["EP-1"],
+                    },
+                    {
+                      subject: "/app/scene.h config",
+                      kind: "value",
+                      claim: longReplacedDemoteClaim,
+                      location: "/app/scene.h:1-40",
+                      epistemicStatus: "verified",
+                      reDerivationTier: "low",
+                      supersedesId: "FACT-03",
+                      sourceSeq: span.cards[0]!.seqRange.start,
+                      producedByEpisode: "EP-1",
+                      activeForEpisodes: ["EP-1"],
+                    },
+                  ],
+                }),
+              };
+            }
+            return { text: JSON.stringify({ instincts: [] }) };
+          },
+        },
+        now: () => span.lastActivityTime + 1_000,
+      });
+
+      const res = await orch.compact(span, {
+        cacheState: "warm",
+      });
+      const finalFacts = res.checkpoint.manifest.workingFacts ?? [];
+      const f05 = finalFacts.find((f) => f.id === "FACT-05");
+      const f04 = finalFacts.find((f) => f.id === "FACT-04");
+      const f02 = finalFacts.find((f) => f.id === "FACT-02");
+      const f06 = finalFacts.find((f) => f.id === "FACT-06");
+
+      // FACT-01 superseded -> FACT-05 and protected by remapped keepValueFactIds ahead of unsteered FACT-04
+      expect(f05?.kind).toBe("value");
+      expect(f05?.claim).toBe(longReplacedKeepClaim);
+      expect(f04?.kind).toBe("pointer");
+      // FACT-02 bare-hex location refused pointer demotion
+      expect(f02?.kind).toBe("value");
+      expect(f02?.claim).toContain("discriminant");
+      // FACT-03 superseded -> FACT-06 and demoted cleanly via remapped demoteToPointerIds
+      expect(f06?.kind).toBe("pointer");
+      expect(f06?.location).toBe("/app/scene.h:1-40");
+      expect(res.checkpoint.renderedText).toContain("-> /app/scene.h:1-40");
+      expect(res.checkpoint.renderedText).not.toContain("-> 0x16c4");
     });
   });
 });

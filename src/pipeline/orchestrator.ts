@@ -32,6 +32,7 @@ import {
   orderAnchorsByDistinctiveness,
   parseCheckpoint,
   rankPinsBySalience,
+  remapSteeredFactIds,
   resolveMaxExtraNotesTokens,
   resolveMaxWorkingFactsTokens,
   scopePinnedConstraints,
@@ -2300,19 +2301,39 @@ export class OntoCompactOrchestrator {
             appliedKnobs.budgetProfile,
           )
         : undefined;
-    const workingFactSteering =
+    let workingFactSteering: SerializeCheckpointOptions["workingFactSteering"];
+    if (
       this.policy.workingFacts === true &&
       ((appliedKnobs.keepValueFactIds?.length ?? 0) > 0 ||
         (appliedKnobs.demoteToPointerIds?.length ?? 0) > 0)
-        ? {
-            ...(appliedKnobs.keepValueFactIds?.length
-              ? { keepValueFactIds: new Set(appliedKnobs.keepValueFactIds) }
-              : {}),
-            ...(appliedKnobs.demoteToPointerIds?.length
-              ? { demoteToPointerIds: new Set(appliedKnobs.demoteToPointerIds) }
-              : {}),
-          }
-        : undefined;
+    ) {
+      const activeWfIds = new Set((mergedWorkingFacts ?? []).map((f) => f.id));
+      const archivedWf = mergedArchivedWorkingFacts ?? [];
+      const keepValueFactIds = remapSteeredFactIds(
+        appliedKnobs.keepValueFactIds,
+        activeWfIds,
+        archivedWf,
+      );
+      const rawDemoteIds = remapSteeredFactIds(
+        appliedKnobs.demoteToPointerIds,
+        activeWfIds,
+        archivedWf,
+      );
+      let demoteToPointerIds: Set<string> | undefined;
+      if (rawDemoteIds) {
+        const filtered = new Set<string>();
+        for (const id of rawDemoteIds) {
+          if (!keepValueFactIds?.has(id)) filtered.add(id);
+        }
+        if (filtered.size > 0) demoteToPointerIds = filtered;
+      }
+      if (keepValueFactIds || demoteToPointerIds) {
+        workingFactSteering = {
+          ...(keepValueFactIds ? { keepValueFactIds } : {}),
+          ...(demoteToPointerIds ? { demoteToPointerIds } : {}),
+        };
+      }
+    }
 
     const checkpoint = serializeCheckpoint(
       finalManifest,

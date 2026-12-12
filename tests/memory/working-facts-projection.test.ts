@@ -22,6 +22,7 @@ import {
   mergeWorkingFacts,
   parseCheckpoint,
   rankWorkingFactsBySalience,
+  remapSteeredFactIds,
   serializeCheckpoint,
 } from "../../src/memory/index.js";
 import { buildPluginReceipt } from "../../packages/dsh-plugin/src/receipt.js";
@@ -1604,5 +1605,299 @@ describe("Normalized provenance lint & bounded PluginReceipt drop telemetry", ()
     });
     const camelPairs = findWorkingFactCandidatePairs([camelA, camelB], new Set(["WF-CAMEL-B"]));
     expect(camelPairs).toEqual([]);
+  });
+
+  it("rejects non-file locations and extensionless hex/section locators in isCheapPointerDemotable (r9 FACT-08 regression)", () => {
+    const longMathClaim =
+      "sphere_intersect computes ray origin minus sphere center dot product discriminant b*b - 4*a*c and returns closest positive root along normalized direction vector with grazing-angle tolerance";
+
+    const bareHex = makeFact({
+      id: "FACT-08",
+      subject: "sphere_intersect math",
+      kind: "value",
+      claim: longMathClaim,
+      location: "0x16c4",
+      reDerivationTier: "medium",
+    });
+    const bareSection = makeFact({
+      id: "FACT-SEC",
+      subject: "rodata constants",
+      kind: "value",
+      claim: longMathClaim,
+      location: ".rodata",
+      reDerivationTier: "low",
+    });
+    const bareSymbol = makeFact({
+      id: "FACT-SYM",
+      subject: "intersect symbol",
+      kind: "value",
+      claim: longMathClaim,
+      location: "sphere_intersect",
+      reDerivationTier: "low",
+    });
+    const extlessHexOffset = makeFact({
+      id: "FACT-BIN-OFF",
+      subject: "/app/orig:sphere_intersect",
+      kind: "value",
+      claim: longMathClaim,
+      location: "/app/orig:0x16c4",
+      reDerivationTier: "medium",
+    });
+    const extlessSectionLoc = makeFact({
+      id: "FACT-BIN-SEC",
+      subject: "/app/orig:rodata",
+      kind: "value",
+      claim: longMathClaim,
+      location: "/app/orig .rodata",
+      reDerivationTier: "low",
+    });
+    const fileUri = makeFact({
+      id: "FACT-URI",
+      subject: "scene header",
+      kind: "value",
+      claim: longMathClaim,
+      location: "file:///app/scene.h:1-42",
+      reDerivationTier: "low",
+    });
+    const relativeSourcePath = makeFact({
+      id: "FACT-REL",
+      subject: "scene header rel",
+      kind: "value",
+      claim: longMathClaim,
+      location: "src/scene.h:1-42",
+      reDerivationTier: "low",
+    });
+
+    expect(isCheapPointerDemotable(bareHex)).toBe(false);
+    expect(isCheapPointerDemotable(bareSection)).toBe(false);
+    expect(isCheapPointerDemotable(bareSymbol)).toBe(false);
+    expect(isCheapPointerDemotable(extlessHexOffset)).toBe(false);
+    expect(isCheapPointerDemotable(extlessSectionLoc)).toBe(false);
+    expect(isCheapPointerDemotable(fileUri)).toBe(true);
+    expect(isCheapPointerDemotable(relativeSourcePath)).toBe(true);
+
+    // Even when T2-Steer explicitly requests demoting FACT-08 (`location: "0x16c4"`),
+    // serializeCheckpoint MUST refuse to demote it and preserve its full inline claim.
+    const manifest: CheckpointManifest = {
+      schemaVersion: 2,
+      episodes: [makeEpisode({ id: "ep-1", status: "open", summary: "Reverse engineering." })],
+      instincts: [],
+      pinnedConstraints: [],
+      workingFacts: [bareHex, relativeSourcePath],
+    };
+    const serialized = serializeCheckpoint(manifest, 6_000, {
+      workingFacts: true,
+      workingFactSteering: {
+        demoteToPointerIds: new Set(["FACT-08", "FACT-REL"]),
+      },
+    });
+    const outHex = serialized.manifest.workingFacts?.find((f) => f.id === "FACT-08");
+    const outRel = serialized.manifest.workingFacts?.find((f) => f.id === "FACT-REL");
+    expect(outHex?.kind).toBe("value");
+    expect(outHex?.claim).toBe(longMathClaim);
+    expect(outRel?.kind).toBe("pointer");
+    expect(outRel?.location).toBe("src/scene.h:1-42");
+    expect(serialized.renderedText).toContain("-> src/scene.h:1-42");
+    expect(serialized.renderedText).not.toContain("-> 0x16c4");
+  });
+
+  it("guards implicit same-subject re-emissions against lossy truncation/tier downgrades while permitting genuine supersession (r9 FACT-05 regression)", () => {
+    const episodes = [makeEpisode({ id: "ep-1", status: "open", summary: "Decoding /app/orig." })];
+    const priorRodata = makeFact({
+      id: "FACT-05",
+      subject: "/app/orig:.rodata sphere constants",
+      kind: "value",
+      claim:
+        "spheres: s0=(0.0,0.0,-5.0,r=1.0), s1=(2.0,1.0,-6.0,r=1.5), eps=1e-4, fov=0.785398, bg=0x1a2b3c",
+      location: "/app/orig:.rodata",
+      epistemicStatus: "verified",
+      reDerivationTier: "high",
+      sourceSeq: 12,
+      lastConfirmedTurn: 1,
+      lastConfirmedSeq: 12,
+      producedByEpisode: "ep-1",
+      activeForEpisodes: ["ep-1"],
+    });
+    const priorProse = makeFact({
+      id: "FACT-06",
+      subject: "camera basis convention",
+      kind: "value",
+      claim:
+        "Right-handed camera looking down negative Z with Y-up orthonormal basis normalized before projection",
+      epistemicStatus: "verified",
+      reDerivationTier: "high",
+      sourceSeq: 14,
+      lastConfirmedTurn: 1,
+      lastConfirmedSeq: 14,
+      producedByEpisode: "ep-1",
+      activeForEpisodes: ["ep-1"],
+    });
+
+    // 1. Implicit lossy re-emission of FACT-05 (drops constants & downgrades high -> low) and FACT-06 (shorter prose & high -> low):
+    // MUST refresh in place with original FACT-NN IDs, original rich claims, and `reDerivationTier: "high"`.
+    const lossyMerge = mergeWorkingFacts(
+      [priorRodata, priorProse],
+      [],
+      [
+        makeFact({
+          id: "FACT-00",
+          subject: "/app/orig:.rodata sphere constants",
+          kind: "value",
+          claim: "spheres s0=(0.0,0.0,-5.0,r=1.0), eps=1e-4",
+          location: "/app/orig:.rodata",
+          epistemicStatus: "verified",
+          reDerivationTier: "low",
+          sourceSeq: 30,
+          lastConfirmedTurn: 2,
+          lastConfirmedSeq: 30,
+          producedByEpisode: "ep-1",
+          activeForEpisodes: ["ep-1"],
+        }),
+        makeFact({
+          id: "FACT-00",
+          subject: "camera basis convention",
+          kind: "value",
+          claim: "Right-handed Y-up camera",
+          epistemicStatus: "verified",
+          reDerivationTier: "low",
+          sourceSeq: 31,
+          lastConfirmedTurn: 2,
+          lastConfirmedSeq: 31,
+          producedByEpisode: "ep-1",
+          activeForEpisodes: ["ep-1"],
+        }),
+      ],
+      episodes,
+      2,
+    );
+    expect(lossyMerge.stats.superseded).toBe(0);
+    expect(lossyMerge.active.map((f) => f.id)).toEqual(["FACT-05", "FACT-06"]);
+    expect(lossyMerge.active[0]!.claim).toBe(priorRodata.claim);
+    expect(lossyMerge.active[0]!.reDerivationTier).toBe("high");
+    expect(lossyMerge.active[0]!.lastConfirmedTurn).toBe(2);
+    expect(lossyMerge.active[0]!.lastConfirmedSeq).toBe(30);
+    expect(lossyMerge.active[1]!.claim).toBe(priorProse.claim);
+    expect(lossyMerge.active[1]!.reDerivationTier).toBe("high");
+
+    // 2. Genuine concise correction introducing a novel numeric constant (eps=1e-6) without supersedesId
+    // MUST supersede cleanly and preserve `prev.reDerivationTier` when omitted.
+    const novelNumMerge = mergeWorkingFacts(
+      [priorRodata],
+      [],
+      [
+        makeFact({
+          id: "FACT-00",
+          subject: "/app/orig:.rodata sphere constants",
+          kind: "value",
+          claim: "eps=1e-6 (corrected from 1e-4)",
+          location: "/app/orig:.rodata",
+          epistemicStatus: "verified",
+          sourceSeq: 40,
+          lastConfirmedTurn: 2,
+          lastConfirmedSeq: 40,
+          producedByEpisode: "ep-1",
+          activeForEpisodes: ["ep-1"],
+        }),
+      ],
+      episodes,
+      2,
+    );
+    expect(novelNumMerge.stats.superseded).toBe(1);
+    expect(novelNumMerge.active).toHaveLength(1);
+    expect(novelNumMerge.active[0]!.id).toBe("FACT-06");
+    expect(novelNumMerge.active[0]!.claim).toBe("eps=1e-6 (corrected from 1e-4)");
+    expect(novelNumMerge.active[0]!.reDerivationTier).toBe("high");
+
+    // 3. Explicit `supersedesId: "FACT-05"` ALWAYS wins even when shorter/lower tier.
+    const explicitSupersede = mergeWorkingFacts(
+      [priorRodata],
+      [],
+      [
+        makeFact({
+          id: "FACT-00",
+          subject: "/app/orig:.rodata sphere constants",
+          kind: "value",
+          claim: "spheres s0=(0.0,0.0,-5.0,r=1.0), eps=1e-4",
+          location: "/app/orig:.rodata",
+          epistemicStatus: "verified",
+          reDerivationTier: "low",
+          supersedesId: "FACT-05",
+          sourceSeq: 42,
+          lastConfirmedTurn: 2,
+          lastConfirmedSeq: 42,
+          producedByEpisode: "ep-1",
+          activeForEpisodes: ["ep-1"],
+        }),
+      ],
+      episodes,
+      2,
+    );
+    expect(explicitSupersede.stats.superseded).toBe(1);
+    expect(explicitSupersede.active[0]!.id).toBe("FACT-06");
+    expect(explicitSupersede.active[0]!.claim).toBe("spheres s0=(0.0,0.0,-5.0,r=1.0), eps=1e-4");
+  });
+
+  it("remaps steered FACT-NN IDs across transitive supersededBy chains while ignoring retired/cyclic entries", () => {
+    const activeIds = new Set(["FACT-04", "FACT-12", "FACT-99"]);
+    const archived: ArchivedWorkingFact[] = [
+      {
+        id: "FACT-01",
+        subject: "eps",
+        claim: "eps=1e-4",
+        epistemicStatus: "verified",
+        sourceSeq: 1,
+        state: "superseded",
+        supersededBy: "FACT-07",
+        archivedAtTurn: 2,
+      },
+      {
+        id: "FACT-07",
+        subject: "eps",
+        claim: "eps=1e-5",
+        epistemicStatus: "verified",
+        sourceSeq: 5,
+        state: "superseded",
+        supersededBy: "FACT-12",
+        archivedAtTurn: 3,
+      },
+      {
+        id: "FACT-02",
+        subject: "old",
+        claim: "old=1",
+        epistemicStatus: "verified",
+        sourceSeq: 2,
+        state: "retired",
+        supersededBy: "FACT-99",
+        archivedAtTurn: 2,
+      },
+      {
+        id: "FACT-CYC-A",
+        subject: "cyc-a",
+        claim: "a=1",
+        epistemicStatus: "verified",
+        sourceSeq: 3,
+        state: "superseded",
+        supersededBy: "FACT-CYC-B",
+        archivedAtTurn: 2,
+      },
+      {
+        id: "FACT-CYC-B",
+        subject: "cyc-b",
+        claim: "b=2",
+        epistemicStatus: "verified",
+        sourceSeq: 4,
+        state: "superseded",
+        supersededBy: "FACT-CYC-A",
+        archivedAtTurn: 2,
+      },
+    ];
+
+    const remapped = remapSteeredFactIds(
+      ["FACT-01", "FACT-04", "FACT-02", "FACT-CYC-A", "FACT-MISSING"],
+      activeIds,
+      archived,
+    );
+    expect(remapped).toEqual(new Set(["FACT-12", "FACT-04"]));
+    expect(remapSteeredFactIds(["FACT-02", "FACT-CYC-A"], activeIds, archived)).toBeUndefined();
   });
 });

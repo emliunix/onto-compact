@@ -271,16 +271,21 @@ export function demoteWorkingFactToPointer(fact: WorkingFactRecord): WorkingFact
 
 const BINARY_OR_BLOB_EXT_RE =
   /\.(?:o|a|so|elf|bin|wasm|ppm|bmp|wad|png|jpg|jpeg|gif|gz|zst|tar|zip|pdf)(?:\.\d+)*$/i;
+const URI_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+const BINARY_OFFSET_OR_SECTION_LOC_RE =
+  /(?:[:\s]0x[0-9a-f]+|[:\s]\.(?:rodata|text|data|bss|plt|got)\b)/i;
 const DECODED_CONSTANT_RE = /\b0x[0-9a-f]{3,}\b|\b\d+\.\d{2,}\b/i;
 const MIN_POINTER_DEMOTION_TOKEN_SAVINGS = 6;
 
 /**
  * Cost-aware pointer-demotion gate (design/18):
- * A `value` Working Fact may demote to `pointer` at `yieldRank 25` ONLY when:
+ * A `value` Working Fact may demote to `pointer` at `yieldRank 25` (or via steered
+ * `demoteToPointerIds`) ONLY when:
  *   1. `fact.kind === "value"` and `fact.reDerivationTier !== "high"`,
- *   2. `fact.location` is non-empty, is NOT a bare `seq N` pointer, is NOT a binary/raw-blob
- *      file extension, and is NOT an extensionless binary path (e.g. `/app/orig`) whose claim
- *      carries decoded hex/float constants, AND
+ *   2. `fact.location` is a dereferenceable file path (contains `/`) or URI scheme (NOT a bare
+ *      `seq N` pointer, bare hex address like `0x16c4`, ELF section like `.rodata`, or bare
+ *      symbol), is NOT a binary/raw-blob file extension, and is NOT an extensionless binary path
+ *      (e.g. `/app/orig`) carrying decoded constants or a hex/ELF-section locator, AND
  *   3. `workingFactLineTokens(fact) - workingFactLineTokens(demoteWorkingFactToPointer(fact)) >= 6`.
  */
 export function isCheapPointerDemotable(fact: WorkingFactRecord): boolean {
@@ -290,15 +295,20 @@ export function isCheapPointerDemotable(fact: WorkingFactRecord): boolean {
   if (loc.length === 0) return false;
   if (/^seq\s+\d+/i.test(loc)) return false;
 
-  const withoutScheme = loc.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+  const hasUriScheme = URI_SCHEME_RE.test(loc);
+  const withoutScheme = loc.replace(URI_SCHEME_RE, "");
   const pathOnly = (withoutScheme.split(/[:?#\s]/)[0] ?? "").trim();
   if (pathOnly.length === 0) return false;
+  if (!hasUriScheme && !pathOnly.includes("/")) return false;
   if (BINARY_OR_BLOB_EXT_RE.test(pathOnly)) return false;
 
   const slashIdx = pathOnly.lastIndexOf("/");
   const base = slashIdx >= 0 ? pathOnly.slice(slashIdx + 1) : pathOnly;
   const isExtensionlessPath = pathOnly.includes("/") && base.length > 0 && !base.includes(".");
-  if (isExtensionlessPath && DECODED_CONSTANT_RE.test(fact.claim)) {
+  if (
+    isExtensionlessPath &&
+    (DECODED_CONSTANT_RE.test(fact.claim) || BINARY_OFFSET_OR_SECTION_LOC_RE.test(loc))
+  ) {
     return false;
   }
 
@@ -532,8 +542,8 @@ export function mergeWorkingFacts(
 
     if (matchIdx >= 0) {
       const prev = active[matchIdx]!;
-      const sameClaim =
-        collapseOneLine(prev.claim).toLowerCase() === claim.toLowerCase();
+      const prevClaim = collapseOneLine(prev.claim);
+      const sameClaim = prevClaim.toLowerCase() === claim.toLowerCase();
       const sameKind = prev.kind === rawInc.kind;
       const sameStatus = prev.epistemicStatus === rawInc.epistemicStatus;
       const prevLoc = prev.location ? sanitizePointerLocation(prev.location).toLowerCase() : "";
@@ -544,7 +554,19 @@ export function mergeWorkingFacts(
         incomingConfirmedSeq,
       );
 
-      if (sameClaim && sameKind && sameStatus && sameLocation) {
+      // Guard against Pass-2 lossy same-subject re-authoring (without explicit `supersedesId`):
+      // if an implicit re-emission keeps the same kind/status/location while shrinking the claim
+      // and either downgrading `reDerivationTier` or dropping concrete numeric/hex tokens without
+      // introducing any novel numbers, refresh the richer prior record in place instead of
+      // clobbering it and churning its `FACT-NN` ID.
+      const lossyReemission =
+        !sameClaim &&
+        sameKind &&
+        sameStatus &&
+        sameLocation &&
+        isLossySameSubjectReemission(prevClaim, prev.reDerivationTier, claim, rawInc.reDerivationTier);
+
+      if ((sameClaim && sameKind && sameStatus && sameLocation) || lossyReemission) {
         const unionConsumers = [
           ...new Set([
             ...(prev.activeForEpisodes ?? []),
@@ -590,7 +612,11 @@ export function mergeWorkingFacts(
             ? { producedByEpisode: prev.producedByEpisode }
             : {}),
         ...(nextConsumers ? { activeForEpisodes: nextConsumers } : {}),
-        ...(rawInc.reDerivationTier ? { reDerivationTier: rawInc.reDerivationTier } : {}),
+        ...(rawInc.reDerivationTier
+          ? { reDerivationTier: rawInc.reDerivationTier }
+          : prev.reDerivationTier
+            ? { reDerivationTier: prev.reDerivationTier }
+            : {}),
         lastConfirmedTurn: currentTurn,
         lastConfirmedSeq: nextConfirmedSeq,
       };
@@ -654,6 +680,86 @@ export function mergeWorkingFacts(
     archived: archived.slice(0, MAX_ARCHIVED_WORKING_FACTS),
     stats,
   };
+}
+
+const REDERIVATION_TIER_RANK: Record<NonNullable<WorkingFactRecord["reDerivationTier"]>, number> = {
+  low: 1,
+  medium: 2,
+  high: 3,
+};
+
+const CLAIM_NUMERIC_LITERAL_RE = /\b(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?)\b/gi;
+
+function extractClaimNumericLiterals(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of text.matchAll(CLAIM_NUMERIC_LITERAL_RE)) {
+    out.add(m[0].toLowerCase());
+  }
+  return out;
+}
+
+/**
+ * Returns true when an implicit same-subject re-emission (without explicit `supersedesId`)
+ * shrinks the prior claim without introducing any novel numeric/hex literal while either
+ * explicitly downgrading `reDerivationTier` or dropping concrete numeric/hex literals.
+ */
+function isLossySameSubjectReemission(
+  prevClaim: string,
+  prevTier: WorkingFactRecord["reDerivationTier"],
+  incomingClaim: string,
+  incomingTier: WorkingFactRecord["reDerivationTier"],
+): boolean {
+  if (prevClaim.length === 0 || incomingClaim.length >= prevClaim.length) return false;
+  const prevNums = extractClaimNumericLiterals(prevClaim);
+  const incNums = extractClaimNumericLiterals(incomingClaim);
+  for (const n of incNums) {
+    if (!prevNums.has(n)) {
+      return false;
+    }
+  }
+  const prevRank = prevTier ? REDERIVATION_TIER_RANK[prevTier] : 0;
+  const incRank = incomingTier ? REDERIVATION_TIER_RANK[incomingTier] : 0;
+  if (incomingTier !== undefined && incomingClaim.length < prevClaim.length * 0.8 && incRank < prevRank) {
+    return true;
+  }
+  if (incomingClaim.length < prevClaim.length * 0.85 && prevNums.size >= 2 && incNums.size < prevNums.size) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Remap pre-merge `T2-Steer` fact IDs (`keepValueFactIds` / `demoteToPointerIds`) through
+ * transitive `state === "superseded"` links in `archived` so steering bindings follow any
+ * genuine Pass-2 or JEV belief-revision supersession to the active replacement `FACT-NN` ID.
+ */
+export function remapSteeredFactIds(
+  ids: readonly string[] | undefined,
+  activeIds: ReadonlySet<string>,
+  archived: readonly ArchivedWorkingFact[],
+): Set<string> | undefined {
+  if (!ids || ids.length === 0 || activeIds.size === 0) return undefined;
+  const supersededNext = new Map<string, string>();
+  for (const entry of archived) {
+    if (entry.state === "superseded" && entry.supersededBy && !supersededNext.has(entry.id)) {
+      supersededNext.set(entry.id, entry.supersededBy);
+    }
+  }
+  const remapped = new Set<string>();
+  for (const rawId of ids) {
+    let cur = rawId;
+    const visited = new Set<string>([cur]);
+    while (!activeIds.has(cur)) {
+      const next = supersededNext.get(cur);
+      if (!next || visited.has(next) || visited.size > 12) break;
+      visited.add(next);
+      cur = next;
+    }
+    if (activeIds.has(cur)) {
+      remapped.add(cur);
+    }
+  }
+  return remapped.size > 0 ? remapped : undefined;
 }
 
 /**

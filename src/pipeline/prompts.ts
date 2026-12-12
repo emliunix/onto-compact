@@ -204,7 +204,7 @@ export function buildWarmPrefixSteeringPrompt(
           '- "budgetProfile": "fact-heavy" | "balanced" | "rule-heavy"',
           '- "retireFactIds": ["prior FACT-NN IDs superseded or no longer needed"]',
           '- "keepValueFactIds": ["prior FACT-NN IDs whose exact inline values must stay intact"]',
-          '- "demoteToPointerIds": ["prior FACT-NN IDs that can safely become file pointers"]',
+          '- "demoteToPointerIds": ["prior FACT-NN IDs backed by a readable source/text file path that can safely become file pointers (never hex addresses, binary offsets, or decoded constants)"]',
         ]
       : []),
     ...(extraNotesEnabled
@@ -314,7 +314,7 @@ export function buildColdPass2EpisodePrompt(input: ColdPass2EpisodePromptInput):
 
   const workingFactsDirective = workingFactsEnabled
     ? [
-        'WORKING FACTS (optional, max 8 — Track 3 declarative facts & experience pointers): record concrete verified specs, numeric/hex constants, formulas, empirical falsifications (`epistemicStatus: "falsified"`), active hypotheses, environment facts (with `verifyHandle`), or durable artifact pointers (`kind: "pointer"` with `location`) so later steps never recompute them. Every numeric/hex literal or path must appear verbatim at `sourceSeq`. When an updated fact replaces a prior active fact listed above, set `"supersedesId": "FACT-NN"` to replace it directly.',
+        'WORKING FACTS (optional, max 8 — Track 3 declarative facts & experience pointers): record concrete verified specs, numeric/hex constants, formulas, empirical falsifications (`epistemicStatus: "falsified"`), active hypotheses, environment facts (with `verifyHandle`), or durable artifact pointers (`kind: "pointer"` with `location`) so later steps never recompute them. Every numeric/hex literal or path must appear verbatim at `sourceSeq`. Prior active working facts listed above are automatically preserved — do NOT re-emit unchanged prior facts; ONLY emit a workingFact entry if it is NEW or genuinely UPDATES/REPLACES a prior active fact (set `"supersedesId": "FACT-NN"` when replacing one).',
       ]
     : [];
 
@@ -337,7 +337,7 @@ export function buildColdPass2EpisodePrompt(input: ColdPass2EpisodePromptInput):
       : []),
     ...(priorWorkingFactsLines.length > 0
       ? [
-          `PRIOR ACTIVE WORKING FACTS (${priorWorkingFactsLines.length} shown; emit "supersedesId":"FACT-NN" when replacing an older fact directly):\n${priorWorkingFactsLines.join("\n")}`,
+          `PRIOR ACTIVE WORKING FACTS (${priorWorkingFactsLines.length} shown — ALREADY PRESERVED AUTOMATICALLY; do NOT re-emit unchanged facts; ONLY emit a workingFact entry if it is NEW or genuinely UPDATES/REPLACES a prior fact with "supersedesId":"FACT-NN"):\n${priorWorkingFactsLines.join("\n")}`,
         ]
       : []),
     ...(nextMilestone ? [`Next milestone (from warm session): ${nextMilestone}`] : []),
