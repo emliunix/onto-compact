@@ -227,3 +227,61 @@ def test_scorecard_aggregates_lead_and_subagent_sessions(tmp_path: Path) -> None
     md = sc.render_markdown([m])
     assert "3 *(2+1; 2s)*" in md
     assert "| 2/0 |" in md
+
+
+def test_scorecard_reads_records_with_raw_unicode_line_separators(tmp_path: Path) -> None:
+    """One JSONL record stays one record when a string carries raw U+0085 / U+2028 / U+2029.
+
+    `str.splitlines()` treats those code points as line boundaries, but JSON permits them
+    raw inside strings, so a journal record holding one used to be shredded into invalid
+    fragments and the whole trial became unscoreable (seen on a live r13 trial whose tool
+    output contained a raw NEL). Splitting on LF only keeps the record intact.
+    """
+    sc = _load_scorecard()
+    trial_dir = tmp_path / "nel"
+    trial_dir.mkdir()
+    (trial_dir / "result.json").write_text(
+        json.dumps({"verifier_result": {"rewards": {"reward": 1.0}}}),
+        encoding="utf-8",
+    )
+    payload = "dump " + chr(0x85) + " mid " + chr(0x2028) + " tail " + chr(0x2029)
+    session = trial_dir / "dsh-home" / "sessions" / "s1" / "session.v4.jsonl"
+    session.parent.mkdir(parents=True, exist_ok=True)
+    records = [
+        {"type": "turn/start", "time": 1_000, "data": {"turn": 1}},
+        {
+            "type": "assistant/message",
+            "time": 1_500,
+            "data": {
+                "message": {"source": {"provider": "magpie-lan", "model": "zcode/GLM-5.3-Flash"}},
+                "usage": {"inputTokens": 500, "cacheReadTokens": 10_000, "outputTokens": 200},
+            },
+        },
+        {"type": "tool/result", "time": 2_000, "data": {"content": payload}},
+        {"type": "turn/end", "time": 3_000, "data": {"turn": 1}},
+    ]
+    # ensure_ascii=False writes the separators raw, exactly as the live journal did.
+    session.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+        encoding="utf-8",
+    )
+
+    # The hazard the fix removes: splitlines() reports more lines than records exist.
+    text = session.read_text(encoding="utf-8")
+    assert len([line for line in text.splitlines() if line.strip()]) > len(records)
+    assert len([line for line in text.split("\n") if line.strip()]) == len(records)
+
+    rows = sc._read_jsonl(session)
+    assert [row["type"] for row in rows] == [
+        "turn/start",
+        "assistant/message",
+        "tool/result",
+        "turn/end",
+    ]
+    assert rows[2]["data"]["content"] == payload
+
+    m = sc.analyze_trial("path-tracing", "arm1-default", trial_dir)
+    assert m.status == "PASS"
+    assert m.steps == 1
+    assert m.consumer_models[0].input_tokens == 500
+    assert m.consumer_models[0].cache_read_tokens == 10_000

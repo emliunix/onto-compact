@@ -65,7 +65,10 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
         raw = subprocess.check_output(["zstd", "-dc", str(path)], text=True)
     else:
         raw = path.read_text(encoding="utf-8")
-    return [json.loads(line) for line in raw.splitlines() if line.strip()]
+    # JSONL is LF-delimited, so split on "\n" only. `str.splitlines()` also breaks on
+    # U+0085 (NEL) / U+2028 / U+2029, which JSON permits raw inside strings, so one
+    # journal record carrying such a code point would be shredded into invalid fragments.
+    return [json.loads(line) for line in raw.split("\n") if line.strip()]
 
 
 def _find_first(root: Path, names: tuple[str, ...]) -> Path | None:
