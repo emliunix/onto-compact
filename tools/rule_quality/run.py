@@ -107,9 +107,16 @@ def classify(constraint: str, verdict: str) -> str:
     return "semantic-undetermined" if semantic else "structural-exempt"
 
 
+# The engine prints `path:LINE` for a span-less finding and `path:START-END` for one that
+# carries a deciding span (doc-verify `src/report.ts` findingLines). Both are finding heads;
+# matching only the single-line form hides every span-bearing finding, so a constraint that
+# did fire was recorded as "did not flip".
 MODULE_LINE = re.compile(
-    r"^(?P<path>\S+):\d+ \[(?P<section>[^\]]+)\] module\.(?P<constraint>[a-z0-9-]+) "
+    r"^(?P<path>\S+):\d+(?:-\d+)? \[(?P<section>[^\]]+)\] module\.(?P<constraint>[a-z0-9-]+) "
     r"(?P<verdict>NO-GO|WARN|NEEDS-REVIEW) (?:violated|undetermined)", re.M)
+
+# Run summaries carry the engine's full verdict vocabulary; NEEDS-REVIEW is a real one.
+SUMMARY_LINE = re.compile(r"^(?P<verdict>PASS|NO-GO|BLOCKED|NEEDS-REVIEW): (?P<detail>.*)$", re.M)
 
 
 def doc_config_yaml(kind: str) -> str:
@@ -156,7 +163,8 @@ def run_check(tree: Path) -> tuple[int, list[dict], str, str]:
     findings = [{"constraint": m.group("constraint"), "verdict": m.group("verdict"),
                  "classification": classify(m.group("constraint"), m.group("verdict")),
                  "section": m.group("section")} for m in MODULE_LINE.finditer(out)]
-    summary = next(iter(re.findall(r"^(PASS|NO-GO|BLOCKED): (.*)$", out, re.M)), ("?", ""))
+    summary_match = SUMMARY_LINE.search(out)
+    summary = (summary_match.group("verdict"), summary_match.group("detail")) if summary_match else ("?", "")
     return proc.returncode, findings, out, summary
 
 
