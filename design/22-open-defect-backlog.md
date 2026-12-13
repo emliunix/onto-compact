@@ -124,6 +124,66 @@ defect was found), and not the frozen evaluation evidence of any run.
 - **Options (decision pending).** Strengthen the mutation, tighten the oracle, or accept
   the constraint as unproven and document the gap.
 
+### Entry 3 — the document gate passes on a warm oracle cache and fails on a cold one
+
+- **Defect.** `node tools/doc-verify/run.mjs check --all` returns PASS on `main` when the
+  oracle cache answers the judge questions, and NO-GO when the same questions are asked
+  afresh. The verdict of the document gate therefore depends on cache state, so a fresh
+  checkout sees a different verdict from the one the developer host has been passing with.
+- **Where.** `tools/doc-verify/run.mjs` and the pinned engine's oracle cache, one file per
+  atom answer under the repository's cache directory, keyed by model, question, labels,
+  evidence hash and policy version.
+- **Reproduction.** `node tools/doc-verify/run.mjs check --all` (warm) against the same
+  command with `--no-cache` (cold).
+- **Evaluating evidence.** Measured 2026-12-14 on the developer host.
+
+  | Run | Cache | Verdict | Finding the warm run does not report |
+  |---|---|---|---|
+  | `main`, `check --all` | warm | PASS, 67 artifacts, 4 semantic calls, 255 cache hits | none |
+  | `main`, `check --paths design/03-checkpoint-output-contract.md --no-cache` | cold | NO-GO, 65 artifacts, 69 semantic calls, 0 cache hits | `design/05` `design-verification-falsifies` NO-GO |
+  | design 21 branch in a fresh worktree, `check --all` | cold | NO-GO | the same `design/05` NO-GO |
+  | same worktree, `check design/05-checkpoint-budget-distribution.md --no-cache` | cold | NO-GO | the same `design/05` NO-GO |
+  | two further cold runs | cold | BLOCKED | judge request failures (62 and 48 oracle atoms never asked) — infrastructure, not verdicts |
+
+  Judge-answered cold samples carrying the `design/05` NO-GO: 3 of 3. The dangling-path
+  warnings (`paths-resolve`) are the same in warm and cold runs — about forty of them, in
+  designs 03, 05, 13 to 17 and 19 and in `goals/03`, naming files that no longer exist —
+  so they are not what the cache hides. The cold run adds one error on top of them.
+- **Candidate root causes (not established).** (a) `design/05`'s Verification section
+  genuinely names no falsifying check and the cached PASS is stale. (b) The judge is
+  unstable on that section — the rule-quality harness has a stability leg for exactly
+  this. (c) The cache key omits something that changes a verdict: it covers the evidence
+  text, not the file-system state that `core.dangling` reads.
+- **Options (decision pending).** Re-judge `design/05` with the cache off and either fix
+  its Verification section or record the judge as unstable on it; add a cold-cache run to
+  the gate's own verification; decide whether a cached answer may ever stand in for a
+  structural finding.
+
+### Entry 4 — no manifest declares the DSH packages the test suite imports
+
+- **Defect.** The root `package.json` declares no `@deepseek-ai/*` dependency and
+  `packages/dsh-plugin/package.json` lists only the plugin's peers, yet the tests import
+  DSH packages directly. They resolve only because `node_modules/@deepseek-ai` was linked
+  by hand into the globally installed DSH tree. The design 21 branch adds a test helper,
+  detached-session.ts under `tests/dsh-plugin/`, which imports
+  `@deepseek-ai/dsh-session-data` and `@deepseek-ai/dsh-session-data-persisted` — neither a
+  peer nor declared anywhere — so the plugin's declared peers no longer cover what its own
+  tests import.
+- **Where.** The new helper's imports, and the existing direct imports of cordis,
+  dsh-compaction-basic, dsh-llm, dsh-session and dsh-token-meter in
+  `tests/dsh-plugin/*.test.ts`; `packages/dsh-plugin/package.json`; the root
+  `package.json` and `package-lock.json` (no `deepseek` entry).
+- **Reproduction (by inspection, not run to failure).** On the developer host
+  `node_modules/@deepseek-ai` held ten hand-made symlinks dated 2026-12-04 into the global
+  DSH tree; `dsh-session-store`, `dsh-session-data` and `dsh-session-data-persisted` were
+  absent until three more links were added, and `npm ci` alone does not provide any of
+  them. The desktop worktree resolved the same imports through the plugin's own installed
+  `node_modules`.
+- **Options (decision pending).** Declare the test-only packages where the suite can see
+  them (root devDependencies pinned to the runtime version, or plugin peers); or make the
+  helper import nothing the plugin does not declare; or document the linking as a setup
+  step.
+
 ## Verification
 
 - **An entry's reproduction is the check on its claim.** Entry 1's claim is false exactly
