@@ -1,7 +1,8 @@
 # onto-bench-acp — the SAME model/compaction policy as ../profile-onto-bench/cordis.patch.yml,
 # for Harbor's generic ACP runner, which needs a profile bundling `@deepseek-ai/dsh-acp-app`
 # (an ACP stdio server) instead of `@deepseek-ai/dsh-headless`. Launch: `dsh --profile onto-bench-acp`.
-# Verified by the desktop eval session on DSH 0.2.3-alpha.2 (rc=0, 103 rows, ACP stdio server confirmed).
+# Target runtime: DSH 0.3.0-rc.1 (design/21). No dual-version path.
+# Historical verification, not a 0.3.0-rc.1 measurement: desktop eval session on DSH 0.2.3-alpha.2 (rc=0, 103 rows, ACP stdio server confirmed).
 # Keep this file byte-identical to ../profile-onto-bench/cordis.patch.yml except for these header lines —
 # the two profiles must trigger compaction at the same 384,000 tokens and retain the same 0.16 tail.
 

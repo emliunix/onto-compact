@@ -10,8 +10,12 @@ directories, one shared policy (`cordis.patch.yml`, identical below the header c
 | `profile-onto-bench/` | `dsh-base` + `dsh-headless` | one-call conformance smoke; direct `dsh --profile onto-bench "<task>"` runs |
 | `profile-onto-bench-acp/` | `dsh-base` + `dsh-acp-app` | **Harbor's generic ACP runner** launches this inside the task container (`dsh --profile onto-bench-acp`) |
 
+Target runtime for this plugin and for new evaluation images is DSH **0.3.0-rc.1**
+(`design/21-dsh-0.3-compatibility.md`). There is no dual-version path.
+
 Compose-verified on DSH 0.2.2-rc.5 (Mac; rc=0, 101 rows each) and **0.2.3-alpha.2 (desktop; rc=0,
-103 rows, ACP stdio server confirmed)**. A patch row replaces the whole row config, so neither
+103 rows, ACP stdio server confirmed)**. Those two results are historical; they are not a
+`0.3.0-rc.1` measurement. A patch row replaces the whole row config, so neither
 profile may be merged into an existing profile. Harbor's ACP runner spawns the DSH child with
 `cwd=workspace` inside the Podman task container, so DSH's tools act on the task filesystem.
 
@@ -103,8 +107,10 @@ or Podman `:O` overlay) before running `npm install` / `dsh plugin add` with
 1. The gateway host must stay awake with magpie running for the whole trial (`caffeinate`), or magpie
    moves to the desktop; pass its reachable address via `MAGPIE_BASE_URL` in the local secret env file
    rather than hardcoding an ephemeral IP in `cordis.patch.yml`.
-2. DSH **0.2.3-alpha.2** on the desktop: known differences in system-message estimation,
-   `SessionSurface.systemNodes`, and the protected-initial-system guard (`experiments/dsh-surface`).
+2. The target runtime is DSH **0.3.0-rc.1**. The previously recorded desktop build,
+   **0.2.3-alpha.2**, had known differences in system-message estimation,
+   `SessionSurface.systemNodes`, and the protected-initial-system guard
+   (`experiments/dsh-surface`). That note is about the old build, not a measurement on `0.3.0-rc.1`.
 3. `TYPESAFE_API_KEY` + `TYPESAFE_BASE_URL` on desktop: provisioned at
    `~/.config/onto-compact/typesafe-api-key.env` (`http://typesafe.example.internal:5005`
    via LAN Envoy `:5005`, verified HTTP 200 inside rootless Podman). `jev.mode: typesafe` fails

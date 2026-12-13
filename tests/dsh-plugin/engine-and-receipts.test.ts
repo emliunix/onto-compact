@@ -12,7 +12,10 @@ import { Context } from "@deepseek-ai/cordis";
 import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
 import { createAssistantMessage, createSystemMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
 import type { Message } from "@deepseek-ai/dsh-llm";
-import { Session, SessionId, SessionSeq, adoptSessionEvent, pluginRecordOf } from "@deepseek-ai/dsh-session";
+import { SessionSeq, adoptSessionEvent } from "@deepseek-ai/dsh-session";
+import { pluginRecordOf } from "@deepseek-ai/dsh-session-store";
+import type { Session } from "@deepseek-ai/dsh-session-store";
+import { detachedSession, provideAnsweredRouteProjection } from "./detached-session.js";
 import { TokenMeter } from "@deepseek-ai/dsh-token-meter";
 import { describe, expect, it } from "vitest";
 
@@ -151,6 +154,7 @@ function scriptedLlm(options?: { abortOnCall?: AbortController; responder?: (req
 function harness(dir: string, llm: ReturnType<typeof scriptedLlm>["llm"], config: Record<string, unknown> = {}) {
   const ctx = new Context();
   new TokenMeter(ctx);
+  provideAnsweredRouteProjection(ctx);
   ctx.provide("llm", llm);
   ctx.provide("sessions", { async flush() { return true; } });
   const engine = new OntoCompactEngine(ctx, {
@@ -172,7 +176,7 @@ function agentFor(session: Session): Parameters<OntoCompactEngine["compactRegion
 }
 
 function seedSynthetic(id: string): Session {
-  const session = Session.create(SessionId(id));
+  const session = detachedSession(id);
   session.append("turn/start", { turn: 1 });
   session.append(
     "system/message",
@@ -246,7 +250,7 @@ describe("P-dsh-01 / P-dsh-09 engine seam", () => {
 
     const dir = mkdtempSync(path.join(tmpdir(), "onto-compact-seam-"));
     const { engine } = harness(dir, scriptedLlm().llm);
-    const session = Session.create(SessionId("seam-null"));
+    const session = detachedSession("seam-null");
     session.append(
       "system/message",
       { turn: 1, step: 1, message: createSystemMessage("system only") },
@@ -295,13 +299,14 @@ describe("P-dsh-01 / P-dsh-09 engine seam", () => {
     };
     const dir = mkdtempSync(path.join(tmpdir(), "onto-compact-listen-"));
     const baseCtx = new Context();
+    provideAnsweredRouteProjection(baseCtx);
     new BasicCompactionEngine(baseCtx, { auto: true });
     const pluginCtx = new Context();
+    provideAnsweredRouteProjection(pluginCtx);
     new OntoCompactEngine(pluginCtx, { auto: true, diagnosticsDir: dir });
     expect(names(pluginCtx)).toEqual(names(baseCtx));
     expect(names(pluginCtx)).toEqual([
       "agent/pre-step",
-      "agent/request",
       "agent/request-error",
       "agent/status",
       "session/event",
@@ -450,9 +455,7 @@ describe("P-dsh-03 / P-dsh-04 / P-dsh-05 hook output and the manifest record", (
       const seed = parsedLog.events
         .filter((event) => event.seq <= upTo)
         .map((event) => adoptSessionEvent(event as unknown as Parameters<typeof adoptSessionEvent>[0]));
-      const session = Session.create(SessionId(parsedLog.header.id), seed, {
-        version: 4 as const,
-        id: SessionId(parsedLog.header.id),
+      const session = detachedSession(parsedLog.header.id, seed, {
         createdAt: parsedLog.header.createdAt,
         ...(parsedLog.header.cwd ? { cwd: parsedLog.header.cwd } : {}),
         isSeeded: false,
@@ -488,7 +491,7 @@ describe("P-dsh-03 / P-dsh-04 / P-dsh-05 hook output and the manifest record", (
 
   it("commits live checkpoints with soft INV-02/03/04 residuals recorded in receipt while neutralizing INV-01 digests", async () => {
     const sha64 = "c3c4f5a6b7d8e9f0123456789abcdef0123456789abcdef0123456789abcdef0";
-    const session = Session.create(SessionId("soft-inv-1"));
+    const session = detachedSession("soft-inv-1");
     session.append("turn/start", { turn: 1 });
     session.append(
       "system/message",

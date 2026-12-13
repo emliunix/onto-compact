@@ -10,6 +10,7 @@ import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
 import { describe, expect, it } from "vitest";
 
 import { OntoCompactEngine, inheritedPolicyConfig, resolvePluginConfig } from "../../packages/dsh-plugin/src/index.js";
+import { provideAnsweredRouteProjection } from "./detached-session.js";
 
 const reasoningOverride = { provider: "magpie-lan", model: "zcode/GLM-5.4" };
 
@@ -64,6 +65,7 @@ describe("P-dsh-07 config extends the base schema", () => {
     expect(policy).not.toHaveProperty("maxWorkingFactsTokens");
 
     const ctx = new Context();
+    provideAnsweredRouteProjection(ctx);
     const engine = new OntoCompactEngine(ctx, {
       ...input,
       diagnosticsDir: mkdtempSync(path.join(tmpdir(), "onto-compact-cfg-")),
@@ -121,6 +123,7 @@ describe("P-dsh-07 config extends the base schema", () => {
     const unsetEnv = "ONTO_COMPACT_TEST_UNSET_TYPESAFE_KEY";
     delete process.env[unsetEnv];
     const ctx = new Context();
+    provideAnsweredRouteProjection(ctx);
     expect(
       () =>
         new OntoCompactEngine(ctx, {
@@ -150,6 +153,7 @@ describe("P-dsh-07 config extends the base schema", () => {
     try {
       const dir = mkdtempSync(path.join(tmpdir(), "onto-compact-startup-cfg-"));
       const ctx = new Context();
+      provideAnsweredRouteProjection(ctx);
       new OntoCompactEngine(ctx, {
         diagnosticsDir: dir,
         workingFacts: true,
