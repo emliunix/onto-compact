@@ -22,7 +22,9 @@
 import { existsSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
-import { Session, SessionId, SessionSeq, adoptSessionEvent } from "@deepseek-ai/dsh-session";
+import { SessionSeq, adoptSessionEvent } from "@deepseek-ai/dsh-session";
+import type { Session } from "@deepseek-ai/dsh-session-store";
+import { detachedSession } from "./detached-session.js";
 import type { Message } from "@deepseek-ai/dsh-llm";
 
 import { loadDshSessionFile, projectLiveSurface, projectSessionSpan } from "../../src/projection/projector.js";
@@ -45,14 +47,11 @@ function seedSession(parsed: ReturnType<typeof loadDshSessionFile>, upToSeq: num
   const seed = parsed.events
     .filter((event) => event.seq <= upToSeq)
     .map((event) => adoptSessionEvent(event as unknown as Parameters<typeof adoptSessionEvent>[0]));
-  const header = {
-    version: 4 as const,
-    id: SessionId(parsed.header.id),
+  return detachedSession(parsed.header.id, seed, {
     createdAt: parsed.header.createdAt,
     ...(parsed.header.cwd ? { cwd: parsed.header.cwd } : {}),
     isSeeded: false,
-  };
-  return Session.create(SessionId(parsed.header.id), seed, header);
+  });
 }
 
 /** Rebuild `region.ts`'s `buildSummarizationInput` through DSH's own projection. */
@@ -90,7 +89,9 @@ function assertCardsEqual(hookSide: readonly StepCard[], offline: readonly StepC
 }
 
 describe.skipIf(!existsSync(FROZEN_LOG))("P-dsh-02 seq alignment on the frozen session ac193334", () => {
-  const parsed = frozen()!;
+  const parsed = frozen();
+  // vitest still runs a skipIf factory. Return before touching the missing log.
+  if (parsed === undefined) return;
   const summaryEvent = parsed.events.find((event) => event.type === "compaction/summary")!;
   const recorded = summaryEvent.data?.["shadowedSeqs"] as number[];
   const recordedRange = summaryEvent.data?.["shadowedRange"] as { start: number; end: number };

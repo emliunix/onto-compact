@@ -21,7 +21,8 @@ import type { CompactionResult } from "@deepseek-ai/dsh-compaction";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import type { CommandId } from "@deepseek-ai/dsh-commands";
 import type { Message } from "@deepseek-ai/dsh-llm";
-import { appendPluginRecord, SessionSeq } from "@deepseek-ai/dsh-session";
+import { appendPluginRecord } from "@deepseek-ai/dsh-session-store";
+import { SessionSeq } from "@deepseek-ai/dsh-session";
 import type { Session } from "@deepseek-ai/dsh-session";
 import {
   assertShrinkInvariant,
@@ -169,8 +170,8 @@ export const ONTO_COMPACT_CONFIG_KEYS: {
 
 /**
  * Keys `BasicCompactionEngine.resolveConfig` accepts. The base rejects anything else
- * (`unknown key "…"`) before applying defaults — measured on the installed 0.2.2-rc.5
- * engine, whose seam is the 0.2.3-alpha.2 seam. The loader still sees the whole row
+ * (`unknown key "…"`) before applying defaults — measured on the installed 0.3.0-rc.1
+ * engine. The loader still sees the whole row
  * through `static Config`; only the inherited projection is forwarded to `super()`.
  */
 const BASIC_CONFIG_KEYS = [
@@ -575,7 +576,7 @@ export function buildWarmPrefixMessages(
 
 export class OntoCompactEngine extends BasicCompactionEngine {
   // Inherit the base class's exact inject list so host runtime additions (e.g. `sessionProjections`
-  // in DSH 0.2.3-alpha.2) are never dropped by a hardcoded subset.
+  // in DSH 0.3.0-rc.1) are never dropped by a hardcoded subset.
   static override inject = BasicCompactionEngine.inject;
 
   /**

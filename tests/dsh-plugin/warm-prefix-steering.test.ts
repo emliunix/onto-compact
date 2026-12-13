@@ -16,7 +16,9 @@ import {
   ToolCallId,
 } from "@deepseek-ai/dsh-llm";
 import type { GenerateOptions, Message, StreamChunk, ToolSchema } from "@deepseek-ai/dsh-llm";
-import { Session, SessionId, SessionSeq } from "@deepseek-ai/dsh-session";
+import { SessionSeq } from "@deepseek-ai/dsh-session";
+import type { Session } from "@deepseek-ai/dsh-session-store";
+import { detachedSession, provideAnsweredRouteProjection } from "./detached-session.js";
 import { TokenMeter } from "@deepseek-ai/dsh-token-meter";
 import { describe, expect, it } from "vitest";
 
@@ -150,7 +152,7 @@ describe("dsh-plugin warmPrefix KV-cache reuse (llm-adapter)", () => {
 
 describe("OntoCompactEngine warm/cold steering & design/18 receipt propagation", () => {
   function buildLiveSession(id: string): { session: Session; assistantSeq: number } {
-    const session = Session.create(SessionId(id));
+    const session = detachedSession(id);
     session.append("turn/start", { turn: 1 });
     session.append(
       "system/message",
@@ -313,6 +315,7 @@ describe("OntoCompactEngine warm/cold steering & design/18 receipt propagation",
     const { session, assistantSeq } = buildLiveSession("sess-dsh-steer-warm");
     const ctx = new Context();
     new TokenMeter(ctx);
+    provideAnsweredRouteProjection(ctx);
     ctx.provide("llm", makeStreamResponder(calls, assistantSeq));
     ctx.provide("sessions", { async flush() { return true; } });
 
@@ -352,6 +355,7 @@ describe("OntoCompactEngine warm/cold steering & design/18 receipt propagation",
     const { session, assistantSeq } = buildLiveSession("sess-dsh-steer-off");
     const ctx = new Context();
     new TokenMeter(ctx);
+    provideAnsweredRouteProjection(ctx);
     ctx.provide("llm", makeStreamResponder(calls, assistantSeq));
     ctx.provide("sessions", { async flush() { return true; } });
 
@@ -453,7 +457,7 @@ describe("OntoCompactEngine warm/cold steering & design/18 receipt propagation",
   });
 
   it("buildWarmPrefixMessages preserves the full live surface (including kept tail) and undoes post-assistant compaction/prune while keeping pre-assistant prunes (r8 P1-2)", () => {
-    const session = Session.create(SessionId("sess-warm-prefix-p1-2"));
+    const session = detachedSession("sess-warm-prefix-p1-2");
     session.append("turn/start", { turn: 1 });
     session.append(
       "system/message",
@@ -724,6 +728,7 @@ describe("OntoCompactEngine warm/cold steering & design/18 receipt propagation",
 
     const ctx = new Context();
     new TokenMeter(ctx);
+    provideAnsweredRouteProjection(ctx);
     ctx.provide("llm", makeStreamResponder(calls, assistantSeq));
     ctx.provide("sessions", { async flush() { return true; } });
 
@@ -772,7 +777,7 @@ describe("OntoCompactEngine warm/cold steering & design/18 receipt propagation",
   });
 
   it("buildWarmPrefixMessages does not split compaction/prune or compaction/summary from paired replacement nodes at liveUpToSeq (warm-prefix-truncation-boundary)", () => {
-    const session = Session.create(SessionId("sess-trunc-boundary"));
+    const session = detachedSession("sess-trunc-boundary");
     session.append("turn/start", { turn: 1 });
     session.append(
       "system/message",

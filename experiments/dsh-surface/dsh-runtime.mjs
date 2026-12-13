@@ -14,7 +14,11 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 
+/** Plugin and evaluation target runtime (design/21). This loader does not import it. */
+export const TARGET_RUNTIME_VERSION = '0.3.0-rc.1'
+/** Local install the executable checks actually load. */
 export const EXPECTED_VERSION = '0.2.2-rc.5'
+/** Recorded desktop build left `NOT_TESTED`. Not the target runtime. */
 export const DESKTOP_VERSION = '0.2.3-alpha.2'
 
 const require = createRequire('/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/package.json')
@@ -118,6 +122,7 @@ export async function loadDshRuntime() {
     ...required,
     runtime,
     version: EXPECTED_VERSION,
+    targetRuntimeVersion: TARGET_RUNTIME_VERSION,
     desktopVersion: DESKTOP_VERSION,
     roots,
     versions,

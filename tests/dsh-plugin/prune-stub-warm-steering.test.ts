@@ -20,7 +20,9 @@ import {
   ToolCallId,
 } from "@deepseek-ai/dsh-llm";
 import type { GenerateOptions, StreamChunk } from "@deepseek-ai/dsh-llm";
-import { Session, SessionId, SessionSeq } from "@deepseek-ai/dsh-session";
+import { SessionSeq } from "@deepseek-ai/dsh-session";
+import type { Session } from "@deepseek-ai/dsh-session-store";
+import { detachedSession, provideAnsweredRouteProjection } from "./detached-session.js";
 import { TokenMeter } from "@deepseek-ai/dsh-token-meter";
 import { describe, expect, it } from "vitest";
 
@@ -109,7 +111,7 @@ function makeStreamResponder(calls: GenerateOptions[], assistantSeq: number) {
 }
 
 function buildSessionWithPruneStub(id: string): { session: Session; assistantSeq: number } {
-  const session = Session.create(SessionId(id));
+  const session = detachedSession(id);
   session.append("turn/start", { turn: 1 });
   session.append(
     "system/message",
@@ -215,12 +217,7 @@ function makeContext(llm: ReturnType<typeof makeStreamResponder>): Context {
   new TokenMeter(ctx);
   ctx.provide("llm", llm);
   ctx.provide("sessions", { async flush() { return true; } });
-  // 0.2.3-alpha.2's BasicCompactionEngine registers an answered-route projection at
-  // construction. The live host provides this service; the detached test context supplies a
-  // minimal stand-in (the plugin's summarize() never reads it).
-  (ctx as unknown as { provide: (name: string, value: unknown) => void }).provide("sessionProjections", {
-    register: () => Promise.resolve({ stateOf: () => undefined }),
-  });
+  provideAnsweredRouteProjection(ctx);
   return ctx;
 }
 
