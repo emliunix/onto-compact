@@ -217,31 +217,74 @@ defect was found), and not the frozen evaluation evidence of any run.
   decision changed: the row names the patch step and states what `add` alone yields. Landed
   in `f7b236a`. The check that would catch it again is the row itself, run as written.
 
-### Entry 6 — no check has fired a compaction under DSH `0.3.0-rc.1`'s listener layout
+### Entry 6 — no check has fired a compaction on DSH `0.3.0-rc.1`
 
-- **Defect.** `design/21-dsh-0.3-compatibility.md` moved the plugin onto a runtime where
-  automatic compaction no longer registers `agent/request` and handles model-switch pressure
-  inside `agent/pre-step`. No check in that design, in the test suite, or in the install smoke
-  triggers a compaction through a mounted plugin: the unit tests call the engine directly, and
-  the headless boot used a placeholder credential and made no JEV call. Whether a compaction
-  fires in a live session on this runtime is unproven.
+- **Defect.** No check in `design/21-dsh-0.3-compatibility.md`, in the test suite, or in the
+  install smoke triggers a compaction through a mounted plugin: the unit tests call the engine
+  directly, and the headless boot used a placeholder credential and made no JEV call. Whether
+  a compaction fires in a live session on this runtime is unproven. A forced-compaction probe
+  was run on 2026-12-14 and produced no compaction; the cause was the probe's own settings,
+  given below, so the gap is still open.
 - **Where.** The five rows of design 21's Verification section, none of which triggers a
   compaction; `tests/dsh-plugin/engine-and-receipts.test.ts`, which asserts the listener list
   but not a triggered compaction; the install-smoke record on the desktop evaluation host.
-- **Reproduction (by inspection, not run to failure).** Read the five rows. The
-  install-smoke record states that the probe "made no judge call".
-- **Evaluating evidence.** The `0.3.0-rc.1` install-smoke image built on the desktop
-  evaluation host on 2026-12-14; its worklog record lives on that host, outside this
-  repository.
-- **Impact.** The trigger path is the part of the seam that changed in this runtime and the
-  only part no check exercised. A trial in which no compaction fires is invalid under the
-  fail-closed Wave 1 gate (owner ruling 2026-12-12), so the next formal round is the first
-  place this can be proven, and a failure there costs a wave.
-- **Options (decision pending).** (a) A forced-compaction probe in the `0.3.0-rc.1` evaluation
-  image before the formal run: a short session with the treatment overlay and a low trigger,
-  which must write a compaction receipt with a non-zero card count. (b) Rely on the next
-  formal round's Wave 1 inspection alone. (c) A plugin-level test that mounts the plugin and
-  fires `agent/pre-step` pressure against a stub LLM.
+- **Reproduction.** The probe of 2026-12-14, in the `0.3.0-rc.1` install-smoke image with the
+  headless profile `onto-bench` and the formal arm-1 overlay with `thresholdRatio` 0.002 and
+  `retainRatio` 0.0004: four sessions, no receipt line, no `compaction/*` event, empty stderr,
+  no circuit-breaker error. In the session with a saved journal the metered context at the
+  second step was about 15,100 tokens against a 2,000-token threshold, so pressure qualified,
+  and `selectCompactableRange` then returned null: it walks the surface from the end until it
+  has retained `floor((1,000,000 − 128,000) × 0.0004)` = 348 tokens, and the probe's surface
+  was one large first user message followed by four small nodes worth about 270 tokens in all,
+  so the walk reached the first compactable node. A null range makes `compactPressure` return
+  with no event and no log line. The explanation is read from the installed source and the
+  journal's node sizes; the installed function was not executed against the saved journal.
+- **What the failure does not show.** Step pressure runs on the same code on both runtimes:
+  `config.ts` and `region.ts` are byte-identical between `0.2.3-alpha.2` and `0.3.0-rc.1`, and
+  `compactIfNeeded` and `compactPressure` are textually identical. The only
+  automatic-compaction change is that the `agent/request` listener for model-switch compaction
+  was folded into `agent/pre-step`; step pressure was already on `agent/pre-step` in
+  `0.2.3-alpha.2`.
+- **Evaluating evidence.** The probe's evidence directory on the desktop evaluation host,
+  named 2026-12-14-dsh03-compaction-probe under the evaluation project's evidence directory
+  and outside this repository, and the source comparison above, made on that host between the
+  frozen `90ae2b1` checkout and the `cbe7761` worktree.
+- **Impact.** A trial in which no compaction fires is invalid under the fail-closed Wave 1
+  gate (owner ruling 2026-12-12), so a formal round is still the first place a firing
+  compaction can be proven, and a failure there costs a wave. The probe's own failure cost
+  four short sessions.
+- **Options (decision pending).** (a) A corrected probe in the `0.3.0-rc.1` image before the
+  formal run: the formal arm-1 overlay unchanged (`thresholdRatio` 0.064, `retainRatio`
+  0.026, a 64,000-token threshold and a 22,672-token retained tail) and a session that crosses
+  that threshold with many tool-call/result pairs, so the retained tail leaves a range; it
+  passes when a receipt satisfies the launcher's receipt contract and carries `cards` greater
+  than 0. (b) Rely on the next formal round's Wave 1 inspection alone. (c) A plugin-level test
+  that mounts the plugin and fires `agent/pre-step` pressure against a stub LLM.
+
+### Entry 7 — the repository's e2e treatment overlays do not enable the policy flags the formal receipt contract requires
+
+- **Defect.** The treatment overlays in `eval/e2e/dsh/arms/` set no `workingFacts`,
+  `extraNotes`, `steering` or `jevProbes`, and carry the 384k policy (`thresholdRatio` 0.384,
+  `retainRatio` 0.16). The formal 64k arm overlays in the evaluation project set
+  `workingFacts: true`, `extraNotes: true`, `steering: auto` and all three `jevProbes`, and
+  carry `thresholdRatio` 0.064 and `retainRatio` 0.026. The launcher's
+  `receipt_contract_failures` requires the policy flags and all three probes, so a receipt
+  produced under the repository's overlay fails that contract.
+- **Where.** `eval/e2e/dsh/arms/treatment-default.patch.yml` and
+  `eval/e2e/dsh/arms/treatment-t4-glm54.patch.yml`; the evaluation project's
+  `arms-64k-d18-19` overlays and `receipt_contract_failures` in its `run-formal-64k-r13.py`,
+  all outside this repository.
+- **Reproduction (by inspection, not run to failure).** Compare the two overlay sets for the
+  keys above. No receipt exists for the repository's overlay, so the contract was not run
+  against one.
+- **Evaluating evidence.** The r14 probe preparation on 2026-12-14, which had to add the four
+  flags to the repository's overlay to meet the contract.
+- **Impact.** None on a formal round, which mounts the evaluation project's overlays. A reader
+  of the repository would take its e2e arm overlay for the formal arm, and the e2e bench does
+  not exercise the features the formal arms enable.
+- **Options (decision pending).** (a) Bring the repository's overlays in line with the formal
+  ones. (b) State the difference in `eval/e2e/dsh/README.md`. (c) Leave the two sets apart and
+  record why.
 
 ## Verification
 
