@@ -213,9 +213,9 @@ defect was found), and not the frozen evaluation evidence of any run.
   this, because its arm overlays mount the plugin.
 - **Impact.** None on behaviour. The check's text was wrong; the claim it was checking — the
   plugin composes into both profiles on this runtime — holds once the mount patch is applied.
-- **Fix (decision pending).** A scoped amendment of the Goal clause and the composition row,
-  with no decision changed: the row names the patch step and states what `add` alone yields.
-  The check that would catch it again is the row itself, run as written.
+- **Fix (closed).** A scoped amendment of the Goal clause and the composition row, with no
+  decision changed: the row names the patch step and states what `add` alone yields. Landed
+  in `f7b236a`. The check that would catch it again is the row itself, run as written.
 
 ### Entry 6 — no check has fired a compaction under DSH `0.3.0-rc.1`'s listener layout
 
