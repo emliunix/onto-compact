@@ -1,0 +1,13 @@
+schema_version: 1
+kind: document-contract
+document:
+  path: design/21-dsh-0.3-compatibility.md
+  kind: design
+  depends_on:
+    - constitution.md
+    - design/13-dsh-plugin.md
+    - docs/modules/dsh-plugin/contract.md
+    - docs/modules/dsh-plugin/properties.md
+commands:
+  - uv run --group test python -m pytest -q
+evidence_level: E1
