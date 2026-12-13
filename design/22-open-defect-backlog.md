@@ -184,6 +184,65 @@ defect was found), and not the frozen evaluation evidence of any run.
   helper import nothing the plugin does not declare; or document the linking as a setup
   step.
 
+### Entry 5 — design 21's profile composition row is false as written
+
+- **Defect.** The third row of the Verification section of
+  `design/21-dsh-0.3-compatibility.md` states that after `dsh plugin --profile <name> add`,
+  `dsh --profile <name> --dump-config` shows `onto-compact-dsh` mounted and
+  `compaction-basic` disabled. `add` installs the package as a plain dependency and mounts
+  nothing: the package declares no `dsh.bundle`. A profile patch is what mounts it. A reader
+  who follows the row concludes the plugin is mounted when it is not. The Goal clause
+  "installs cleanly via `dsh plugin --profile <name> add`, and boots inside the `acp` and
+  `dsh-tui` profiles" carries the same implication.
+- **Where.** `design/21-dsh-0.3-compatibility.md`, its Goal section and the third row of its
+  Verification section. The code is not at fault: `design/13-dsh-plugin.md` and
+  `docs/modules/dsh-plugin/contract.md` (P-dsh-08) both state that the overlay inserts the
+  plugin row and disables the base row.
+- **Reproduction.** On `dsh 0.3.0-rc.1` with an isolated `DSH_HOME`, for each of the profiles
+  `acp` and `dsh-tui`:
+
+  | Step | Result |
+  |---|---|
+  | `dsh plugin --profile <name> add <abs path>/packages/dsh-plugin` | exit 0, warns `declares no dsh.bundle — installed as a plain dependency, not a profile layer` |
+  | `dsh --profile <name> --dump-config` | exit 0, no `onto-compact` row, `compaction-basic` enabled |
+  | the same dump after the profile's `cordis.patch.yml` disables `compaction-basic` and inserts the `onto-compact` row | exit 0, `compaction-basic` `disabled: true`, `onto-compact` row present |
+
+- **Evaluating evidence.** The design 21 retro's evidence run on the developer host,
+  2026-12-14. Its output is kept in the repository's local evidence directory, which is not
+  under version control. The install smoke on the desktop evaluation host could not show
+  this, because its arm overlays mount the plugin.
+- **Impact.** None on behaviour. The check's text was wrong; the claim it was checking — the
+  plugin composes into both profiles on this runtime — holds once the mount patch is applied.
+- **Fix (decision pending).** A scoped amendment of the Goal clause and the composition row,
+  with no decision changed: the row names the patch step and states what `add` alone yields.
+  The check that would catch it again is the row itself, run as written.
+
+### Entry 6 — no check has fired a compaction under DSH `0.3.0-rc.1`'s listener layout
+
+- **Defect.** `design/21-dsh-0.3-compatibility.md` moved the plugin onto a runtime where
+  automatic compaction no longer registers `agent/request` and handles model-switch pressure
+  inside `agent/pre-step`. No check in that design, in the test suite, or in the install smoke
+  triggers a compaction through a mounted plugin: the unit tests call the engine directly, and
+  the headless boot used a placeholder credential and made no JEV call. Whether a compaction
+  fires in a live session on this runtime is unproven.
+- **Where.** The five rows of design 21's Verification section, none of which triggers a
+  compaction; `tests/dsh-plugin/engine-and-receipts.test.ts`, which asserts the listener list
+  but not a triggered compaction; the install-smoke record on the desktop evaluation host.
+- **Reproduction (by inspection, not run to failure).** Read the five rows. The
+  install-smoke record states that the probe "made no judge call".
+- **Evaluating evidence.** The `0.3.0-rc.1` install-smoke image built on the desktop
+  evaluation host on 2026-12-14; its worklog record lives on that host, outside this
+  repository.
+- **Impact.** The trigger path is the part of the seam that changed in this runtime and the
+  only part no check exercised. A trial in which no compaction fires is invalid under the
+  fail-closed Wave 1 gate (owner ruling 2026-12-12), so the next formal round is the first
+  place this can be proven, and a failure there costs a wave.
+- **Options (decision pending).** (a) A forced-compaction probe in the `0.3.0-rc.1` evaluation
+  image before the formal run: a short session with the treatment overlay and a low trigger,
+  which must write a compaction receipt with a non-zero card count. (b) Rely on the next
+  formal round's Wave 1 inspection alone. (c) A plugin-level test that mounts the plugin and
+  fires `agent/pre-step` pressure against a stub LLM.
+
 ## Verification
 
 - **An entry's reproduction is the check on its claim.** Entry 1's claim is false exactly
