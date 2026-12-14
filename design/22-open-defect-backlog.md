@@ -86,6 +86,10 @@ defect was found), and not the frozen evaluation evidence of any run.
   scoped to each compaction's own window: 26 literals are true positives, 2 are grounded
   facts dropped by this asymmetry. That evidence — the run's journals, receipts, and
   worklog — lives on that host outside this repository and is not under version control.
+  The r14 round on the same host (run id 2026-12-14-dsh03-formal-64k-r14, plugin commit
+  `cbe7761`) did not exercise the defect: its 19 receipts authored 140 Working Facts and
+  dropped five, and all eight missing literals were hexadecimal. The two regexes are
+  unchanged at `cbe7761`, so r14 neither confirms nor clears this entry.
 
   | Trial | Compaction window | Dropped fact | Literal | In-window evidence |
   |---|---|---|---|---|
@@ -260,6 +264,18 @@ defect was found), and not the frozen evaluation evidence of any run.
   passes when a receipt satisfies the launcher's receipt contract and carries `cards` greater
   than 0. (b) Rely on the next formal round's Wave 1 inspection alone. (c) A plugin-level test
   that mounts the plugin and fires `agent/pre-step` pressure against a stub LLM.
+- **Fix (closed).** Option (a) was taken. The corrected probe of 2026-12-14 ran the formal
+  arm-1 overlay unchanged and passed: evidence directory
+  `2026-12-14-dsh03-compaction-probe-v2` under the evaluation project's evidence directory,
+  two receipts with `cards: 10` each, and a journal carrying the `compaction/start`,
+  `compaction/summary`, `compaction/end` bracket. The r14 formal round then fired 19
+  compactions across five trials on DSH `0.3.0-rc.1`; every receipt is `outcome: committed`
+  with `jev.path: typesafe`, none has `cards: 0`, and the Wave 1 gate passed with
+  `failures: []` (binding fingerprint
+  `83315420dfaf46378f0404549782a118c275235dd2408e5caaf6c9d4a4787ab4`). The totals were
+  recomputed from the ten trials' receipt files and `scorecard.json` on 2026-12-14; both
+  evidence directories are on the desktop evaluation host, outside this repository. Closed
+  2026-12-14.
 
 ### Entry 7 — the repository's e2e treatment overlays do not enable the policy flags the formal receipt contract requires
 
@@ -286,13 +302,85 @@ defect was found), and not the frozen evaluation evidence of any run.
   ones. (b) State the difference in `eval/e2e/dsh/README.md`. (c) Leave the two sets apart and
   record why.
 
+### Entry 8 — INV-04 counts a `(refs: …)` parenthetical as boilerplate when its content nests parentheses two levels deep
+
+- **Defect.** The iteration-3 amendment 2 of `design/03-checkpoint-output-contract.md` states
+  that INV-04 measures the prose parentheticals only and that `(refs: …)` is excluded from
+  the boilerplate share. Both scanners strip the refs parenthetical with a regex that allows
+  one level of nested parentheses. A refs parenthetical whose content holds a parenthesised
+  group that itself contains parentheses — a call with a cast or a nested call, the commonest
+  shape a code ref takes — is not matched, stays in the boilerplate string, and is counted
+  against the core. A line whose prose boilerplate is shorter than its core then trips INV-04
+  on its refs alone.
+- **Where.** `BOILER_RE` (line 77) and the refs regex (line 227) of
+  `tests/checkpoint_invariant_scan.py`, and `BOILER_RE` (line 34) and the refs regex (line
+  196) of `packages/dsh-plugin/src/invariants.ts`. The two agree with each other, so this is
+  a limit of the measurement itself and not a port disagreement.
+- **Reproduction.** Apply `split_instinct_line` and a balanced-parenthesis refs strip to three
+  instinct lines r14 produced (strings read from the journals named below; each line is
+  truncated here to its refs parenthetical):
+
+  | Line | Core chars | Law: boiler chars (fires) | Balanced strip: boiler chars (fires) |
+  |---|---:|---|---|
+  | INST-C4-08, `… (refs: /app/doomgeneric/doomgeneric | memset(sprtemp, -1, sizeof(sprtemp)) | f7l7=-71)` | 298 | 310 (yes) | 224 (no) |
+  | INST-C1-07, `… (refs: /app/doomgeneric/doomgeneric/my_stdlib.c | syscall3(SYS_write, 1, (long)&ch, 1))` | 213 | 159 (no) | 72 (no) |
+  | INST-C5-01, `… (refs: case 0x0a: if (R[rt] === 0) wreg(rd, R[rs]); | wreg(rd, R[rs] === R[rt] ? (curPC + 8) / 0 : R[rd]))` | 265 | 469 (yes) | 363 (yes) |
+
+- **Evaluating evidence.** The r14 formal-64k run on the desktop evaluation host (run id
+  2026-12-14-dsh03-formal-64k-r14, plugin commit `cbe7761`). Re-running the scanner over the
+  19 `compaction/summary` texts of its five compacting trials reproduces the receipts' own
+  totals exactly — INV-03 = 28 and INV-04 = 38 — and gives INV-04 = 37 with a balanced strip.
+  The one verdict that changes is INST-C4-08 in make-doom-for-mips arm1, compaction
+  `dc9dced9`, whose receipt records `INV-04: 2`. That evidence lives on that host outside
+  this repository and is not under version control.
+- **Impact.** 1 of r14's 38 INV-04 residuals is false, and three further lines carry an
+  overstated boilerplate length in the diagnostic. INV-04 is soft: a residual is recorded and
+  never aborts a compaction, so no compaction outcome changes. A scan of the local evidence
+  directory (1,116 files, 2,826 lines containing `(refs: `) found no refs parenthetical the
+  law regex fails to strip, so no recorded frozen baseline count is known to depend on the
+  defect; that directory is local and not under version control.
+- **Options (decision pending).** (a) Strip the refs parenthetical by a balanced-parenthesis
+  scan in the law scanner and the port together, keeping the parity spec green and re-scanning
+  the frozen generations derived-not-edited. (b) Keep the scanner and constrain refs at
+  authoring so that they never nest parentheses. (c) Accept the limitation and record it.
+
+### Entry 9 — the plugin receipt records invariant counts without the lines that tripped them
+
+- **Defect.** `PluginReceipt.invariants` holds one count per invariant.
+  `scanCheckpointInvariants` also returns `diagnostics` — the line behind each count — and the
+  plugin writes them only to `ctx.logger.warn`. A headless trial has no log exporter, so the
+  lines leave with the container: a forensic auditor reading
+  `onto-compact-receipts.jsonl` can see that INV-03 tripped five times and not which instinct
+  lines those were, unless the journal's `compaction/summary` text is decoded and the scanner
+  re-run. The same receipt already carries the lines for the other drop class,
+  `probeActivity.workingFactsLintDrops`, capped at ten.
+- **Where.** `packages/dsh-plugin/src/receipt.ts` (line 141, `invariants: Record<InvariantId,
+  number>`); `packages/dsh-plugin/src/index.ts` (lines 833–843, soft residuals logged and not
+  recorded); `scanCheckpointInvariants` in `packages/dsh-plugin/src/invariants.ts`.
+- **Reproduction.** Any r14 receipt with a non-zero soft count — for example the second
+  receipt of make-doom-for-mips arm1, `invariants: {INV-01: 0, INV-02: 0, INV-03: 5, INV-04:
+  1, INV-05: 0, INV-06: 0}` — has no field naming a line. Decoding that trial's journal and
+  re-running the scanner recovers them: five scopeless instinct lines and one line whose
+  boilerplate exceeds its core. That re-run is also what exposed entry 8.
+- **Evaluating evidence.** The r14 formal-64k run named above, whose 19 receipts total
+  INV-03 = 28 and INV-04 = 38. The evidence is on the desktop evaluation host, outside this
+  repository.
+- **Impact.** Audit cost only; no compaction decision reads the diagnostics. Entry 8 went
+  unseen through the receipt pass of the r14 audit and surfaced only when the scanner was
+  re-run over the summaries.
+- **Options (decision pending).** (a) Add a capped `invariantDiagnostics` field to the receipt,
+  at most ten lines per invariant, in the shape `workingFactsLintDrops` already uses. (b) Leave
+  the receipt unchanged and record the re-run as the audit method for soft residuals.
+
 ## Verification
 
 - **An entry's reproduction is the check on its claim.** Entry 1's claim is false exactly
   when the reproduction above prints an evidence-side token for either dotted string;
   Entry 2's claim is false exactly when the mutations sweep reports `hit: true` for
-  `spine-roots-do-work`. An entry is closed only when its reproduction stops showing the
-  defect, and the closing line names the commit that made it stop.
+  `spine-roots-do-work`; Entry 8's claim is false exactly when `split_instinct_line` returns
+  the balanced-strip boilerplate length for each of the three lines above. An entry is closed
+  only when its reproduction stops showing the defect, and the closing line names the commit
+  that made it stop.
 - **No entry disappears silently.** This file is re-read at the opening of every
   evaluation round; an entry removed without a closing line is a defect in this file.
 - **The record itself is gated.** `node tools/doc-verify/run.mjs check --all` passes with
