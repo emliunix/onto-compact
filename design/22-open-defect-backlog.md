@@ -162,6 +162,14 @@ defect was found), and not the frozen evaluation evidence of any run.
   its Verification section or record the judge as unstable on it; add a cold-cache run to
   the gate's own verification; decide whether a cached answer may ever stand in for a
   structural finding.
+- **2026-12-14.** The Verification bullet now names the check: `INVARIANT_IDS` stays
+  `INV-01`..`INV-06` until goals/03 WS-D records ablation grades; an id introduced from
+  this allocation before then is the failure. A cold re-judge,
+  `node tools/doc-verify/run.mjs check design/05-checkpoint-budget-distribution.md --no-cache`,
+  returned PASS (69 artifacts, 74 semantic calls, 0 cache hits). The only design/05
+  finding left is the pre-existing `paths-resolve` warning for
+  `tests/journal-manifest.test.ts`. This does not close the entry: whether a warm
+  cache may hide a later structural or semantic change is still open.
 
 ### Entry 4 — no manifest declares the DSH packages the test suite imports
 
