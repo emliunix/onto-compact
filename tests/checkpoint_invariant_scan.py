@@ -6,6 +6,10 @@ the per-invariant violation detectors defined in
 `design/03-checkpoint-output-contract.md` 'Constitutional invariants'. Zero model
 calls, no dependencies, read-only over `worklog/evidence/ac193334/`.
 
+The 2026-12-14 balanced-parenthesis clause reader is no longer byte-exact with the
+historical `tools/segmentation/segment.mjs` on a clause nested two levels or deeper.
+That historical tool remains frozen; the law and its TypeScript port share this reading.
+
 Invariant ids (the test file and the design doc use the same vocabulary):
 
 - INV-01 no full-length digests or message bodies in output: lines outside
@@ -74,7 +78,8 @@ BASELINES = ROOT / "tests" / "data" / "checkpoint-invariant-baselines.json"
 
 MANIFEST_FENCE_RE = re.compile(r"```json\s+onto-compact-manifest")
 
-BOILER_RE = re.compile(r"\((?:Why|Applies while|Re-check when|refs):\s(?:[^()]|\([^()]*\))*\)")
+LABELED_PAREN_OPEN_RE = re.compile(r"\((?:Why|Applies while|Re-check when|refs):\s")
+REFS_PAREN_OPEN_RE = re.compile(r"\(refs:\s")
 SHA_RE = re.compile(r"(?i)(?<![\w])(?:sha256:)?[0-9a-f]{40,64}(?![\w])")
 SEQ_RE = re.compile(r"\bseq\s+\d+")
 TRUNC_TAIL_RE = re.compile(r"(…|\.\.\.)\s*$")
@@ -214,20 +219,38 @@ def has_embedded_manifest(text: str) -> bool:
     return bool(MANIFEST_FENCE_RE.search(text))
 
 
-def split_instinct_line(line: str) -> tuple[str, str]:
-    """Positional core/boilerplate split, byte-exact like segment.mjs.
+def _first_closing_labelled_clause(
+    text: str, pattern: re.Pattern[str]
+) -> tuple[int, int] | None:
+    """First matching labelled clause whose own parentheses close, end-exclusive."""
+    for match in pattern.finditer(text):
+        depth = 1
+        for index in range(match.start() + 1, len(text)):
+            if text[index] == "(":
+                depth += 1
+            elif text[index] == ")":
+                depth -= 1
+                if depth == 0:
+                    return match.start(), index + 1
+    return None
 
-    Iteration-3 amendment: the `(refs: ...)` parenthetical is stripped OUT of the
-    boilerplate before measuring — refs are verbatim addressing handles (the
-    contract's handle unit), not the lifecycle prose INV-04's evidence measured."""
-    match = BOILER_RE.search(line)
-    if not match:
+
+def split_instinct_line(line: str) -> tuple[str, str]:
+    """Positional core/boilerplate split using balanced labelled clauses.
+
+    The core ends at the first labelled clause that closes at any nesting depth; an
+    unclosed opener is skipped for the next closing labelled clause. Only the first
+    closing `(refs: ...)` parenthetical in that tail is stripped OUT of the boilerplate —
+    refs are addressing handles, not lifecycle prose. A later refs clause stays measured.
+    The two-value API is positional span coverage, not reordered concatenation."""
+    match = _first_closing_labelled_clause(line, LABELED_PAREN_OPEN_RE)
+    if match is None:
         return line, ""
-    boiler = line[match.start() :]
-    refs_match = re.search(r"\(refs:\s(?:[^()]|\([^()]*\))*\)", boiler)
-    if refs_match:
-        boiler = boiler[: refs_match.start()] + boiler[refs_match.end() :]
-    return line[: match.start()], boiler
+    boiler = line[match[0] :]
+    refs_match = _first_closing_labelled_clause(boiler, REFS_PAREN_OPEN_RE)
+    if refs_match is not None:
+        boiler = boiler[: refs_match[0]] + boiler[refs_match[1] :]
+    return line[: match[0]], boiler
 
 
 def parse_onto(text: str) -> list[tuple[str, str]]:

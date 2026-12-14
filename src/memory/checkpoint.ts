@@ -1046,23 +1046,46 @@ export function buildSlimManifest(manifest: CheckpointManifest): SlimCheckpointM
  * sibling `<checkpoint>.manifest.json` in the bench). The whole `maxCheckpointTokens` cap is
  * therefore reader-facing content, guaranteeing `tokenCount <= maxCheckpointTokens`.
  */
-/** The first labeled parenthetical on an instinct line; everything from it onward is non-core. */
-const LABELED_PAREN_RE = /\((?:Why|Applies while|Re-check when|refs):\s(?:[^()]|\([^()]*\))*\)/;
-const REFS_PAREN_RE = /\(refs:\s(?:[^()]|\([^()]*\))*\)/g;
+/** A labelled instinct clause opener; its extent is found by matching parentheses to depth. */
+// Python `re`\s: includes U+001C..1F and U+0085, and excludes JavaScript's extra U+FEFF.
+const LABELED_PAREN_OPEN_RE = /\((?:Why|Applies while|Re-check when|refs):[ \t\n\r\f\v\u001C-\u001F\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/g;
+const REFS_PAREN_OPEN_RE = /\(refs:[ \t\n\r\f\v\u001C-\u001F\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/g;
 const PLACEHOLDER_LINES = new Set(["- (none)", "- (no episodes)"]);
 
+function firstClosingLabelledClause(
+  text: string,
+  pattern: RegExp,
+): readonly [start: number, end: number] | undefined {
+  pattern.lastIndex = 0;
+  for (const match of text.matchAll(pattern)) {
+    let depth = 1;
+    for (let index = match.index + 1; index < text.length; index += 1) {
+      if (text[index] === "(") depth += 1;
+      else if (text[index] === ")") {
+        depth -= 1;
+        if (depth === 0) return [match.index, index + 1] as const;
+      }
+    }
+  }
+  return undefined;
+}
+
 /**
- * Positional core / lifecycle / refs split for one rendered instinct line — the same rule the
- * INV-04 scanner applies: everything from the first labeled parenthetical onward is non-core,
- * and `(refs: …)` is addressing (handles), not boilerplate.
+ * Positional core / lifecycle / first-refs split for one rendered instinct line — the same
+ * balanced-parenthesis rule the INV-04 scanner applies. An unclosed labelled opener is skipped
+ * for the next labelled clause that closes. Only the first closing refs span leaves the measured
+ * tail; a later refs clause remains boilerplate. The returned strings retain their original
+ * positions; this is span coverage, not a promise that core + boilerplate + refs concatenates.
  */
-function splitInstinctLineSpend(line: string): { core: string; boilerplate: string; refs: string } {
-  const match = LABELED_PAREN_RE.exec(line);
+export function splitInstinctLineSpend(line: string): { core: string; boilerplate: string; refs: string } {
+  const match = firstClosingLabelledClause(line, LABELED_PAREN_OPEN_RE);
   if (!match) return { core: line, boilerplate: "", refs: "" };
-  const core = line.slice(0, match.index);
-  const tail = line.slice(match.index);
-  const refs = (tail.match(REFS_PAREN_RE) ?? []).join("");
-  const boilerplate = tail.replace(REFS_PAREN_RE, "");
+  const core = line.slice(0, match[0]);
+  const tail = line.slice(match[0]);
+  const refsMatch = firstClosingLabelledClause(tail, REFS_PAREN_OPEN_RE);
+  if (!refsMatch) return { core, boilerplate: tail, refs: "" };
+  const refs = tail.slice(refsMatch[0], refsMatch[1]);
+  const boilerplate = tail.slice(0, refsMatch[0]) + tail.slice(refsMatch[1]);
   return { core, boilerplate, refs };
 }
 

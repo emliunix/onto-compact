@@ -1,0 +1,98 @@
+[
+  {
+    "seq": 1025,
+    "id": "INST-C4-08",
+    "line": "- INST-C4-08 [repo/env; seq 718]: When memset(-1) targets .bss struct arrays (e.g. sprtemp[29] sprframe_t) under /app/vm.js -> Expect corruption (fields read back -71 instead of -1), so vanilla R_InitSprites 'two lumps mapped' I_Error can be false — reproduce with a minimal sprframe_t memset test (Why: memset(-1) on the 1276-byte .bss array misbehaves under vm.js, corrupting sprtemp) (Applies while: /app/vm.js is the MIPS execution environment) (Re-check when: vm.js memory emulation fixed; premise dead → rule inert) (refs: /app/doomgeneric/doomgeneric | memset(sprtemp, -1, sizeof(sprtemp)) | f7l7=-71)",
+    "law": {
+      "coreChars": 298,
+      "boilerChars": 310,
+      "fires": true
+    },
+    "balanced": {
+      "coreChars": 298,
+      "boilerChars": 224,
+      "fires": false
+    },
+    "trial": "doom-arm1"
+  },
+  {
+    "seq": 792,
+    "id": "INST-C2-08",
+    "line": "- INST-C2-08 [repo/env; seq 438]: When doomgeneric on /app/vm.js dies in __umoddi3 BREAK after Z_Init and you patched a suspect in my_stdlib.c -> Verify the patch actually removed the crash before moving on — S56/S60 base-0 guards did NOT fix PC=0x43a6d4 (Why: two speculative fixes (time() nonzero, base==0) left the identical BREAK at 0x43a6d4) (Applies while: episode open with unfixed __umoddi3 crash) (Re-check when: udivmod64 replacement confirmed to pass; premise dead → rule inert)",
+    "law": {
+      "coreChars": 347,
+      "boilerChars": 142,
+      "fires": false
+    },
+    "balanced": {
+      "coreChars": 255,
+      "boilerChars": 234,
+      "fires": false
+    },
+    "trial": "doom-arm2"
+  },
+  {
+    "seq": 1379,
+    "id": "INST-C4-02",
+    "line": "- INST-C4-02 [repo/env; seq 1135]: When suspecting /app/vm.js lwl/lwr mis-execution on packed-struct int reads -> Verify empirically first with a minimal packed-struct test compiled by /app/mipsel-linux-musl-cross and run under vm.js; do not patch emulator source based on code reading alone (Why: GCC emits lwl/lwr for __attribute__((packed)) int members; analysis may be wrong) (Applies while: /app/doomgeneric_mips reads packed WAD structs via lwl/lwr) (Re-check when: vm.js lwl/lwr verified or fixed; premise dead → rule inert) (refs: /app/mipsel-linux-musl-cross/bin)",
+    "law": {
+      "coreChars": 380,
+      "boilerChars": 152,
+      "fires": false
+    },
+    "balanced": {
+      "coreChars": 292,
+      "boilerChars": 240,
+      "fires": false
+    },
+    "trial": "doom-arm2"
+  },
+  {
+    "seq": 402,
+    "id": "INST-C1-07",
+    "line": "- INST-C1-07 [repo/env; seq 142]: When Parsing guest write() calls from doomgeneric_mips in vm.js -> Route fd 0/1 writes to console output — my_stdlib.c sends single chars via syscall3(SYS_write,1,...) for printf (Why: Guest printf writes one byte at a time to fd 1 via raw SYS_write) (refs: /app/doomgeneric/doomgeneric/my_stdlib.c | syscall3(SYS_write, 1, (long)&ch, 1))",
+    "law": {
+      "coreChars": 213,
+      "boilerChars": 159,
+      "fires": false
+    },
+    "balanced": {
+      "coreChars": 213,
+      "boilerChars": 72,
+      "fires": false
+    },
+    "trial": "mips-arm1"
+  },
+  {
+    "seq": 1728,
+    "id": "INST-C5-01",
+    "line": "- INST-C5-01 [repo/env; seq 1369]: When implementing/auditing MIPS SPECIAL fn 0x0a/0x0b (movz/movn) in /app/vm.js -> Write R[rs] on condition met, never curPC+8; movz/movn are conditional moves, not branches. Audit similar opcode-confusion classes in the dispatch. (Why: **root cause found**: vm.js's `movz`/`movn` (special fn 0x0a/0x0b) write `curpc+8` instead of `r[rs]` — they were confused with conditional branches.) (Applies while: /app/vm.js SPECIAL dispatch may still contain other mis-decoded fn cases) (Re-check when: All SPECIAL fn handlers audited against MIPS IV spec or vm.js rewritten; premise dead → rule inert) (refs: case 0x0a: if (R[rt] === 0) wreg(rd, R[rs]); | wreg(rd, R[rs] === R[rt] ? (curPC + 8) / 0 : R[rd]))",
+    "law": {
+      "coreChars": 265,
+      "boilerChars": 469,
+      "fires": true
+    },
+    "balanced": {
+      "coreChars": 265,
+      "boilerChars": 363,
+      "fires": true
+    },
+    "trial": "mips-arm1"
+  },
+  {
+    "seq": 2162,
+    "id": "INST-C5-01",
+    "line": "- INST-C5-01 [repo/env; seq 1369]: When implementing/auditing MIPS SPECIAL fn 0x0a/0x0b (movz/movn) in /app/vm.js -> Write R[rs] on condition met, never curPC+8; movz/movn are conditional moves, not branches. Audit similar opcode-confusion classes in the dispatch. (Why: **root cause found**: vm.js's `movz`/`movn` (special fn 0x0a/0x0b) write `curpc+8` instead of `r[rs]` — they…) (Applies while: /app/vm.js SPECIAL dispatch may still contain other mis-decoded fn cases) (Re-check when: All SPECIAL fn handlers audited against MIPS IV spec or vm.js…; premise dead → rule inert) (refs: case 0x0a: if (R[rt] === 0) wreg(rd, R[rs]); | wreg(rd, R[rs] === R[rt] ? (curPC + 8) / 0 : R[rd]))",
+    "law": {
+      "coreChars": 265,
+      "boilerChars": 420,
+      "fires": true
+    },
+    "balanced": {
+      "coreChars": 265,
+      "boilerChars": 314,
+      "fires": true
+    },
+    "trial": "mips-arm1"
+  }
+]

@@ -3,7 +3,8 @@
  * (`parse_onto` + `scan_checkpoint`) so the live hook can run it without a Python runtime.
  *
  * The Python scanner is the law; the vitest spec asserts this port agrees with it, count for
- * count, on every hook output. Regexes are transcribed one-to-one; do not "improve" them here.
+ * count and diagnostic for diagnostic. The balanced-parenthesis clause reader is transcribed
+ * one-to-one from the amended law; do not "improve" it here.
  */
 export type InvariantId = "INV-01" | "INV-02" | "INV-03" | "INV-04" | "INV-05" | "INV-06";
 
@@ -31,7 +32,9 @@ export interface InvariantScan {
 }
 
 const MANIFEST_FENCE_RE = /```json\s+onto-compact-manifest/;
-const BOILER_RE = /\((?:Why|Applies while|Re-check when|refs):\s(?:[^()]|\([^()]*\))*\)/;
+// Python `re`\s: includes U+001C..1F and U+0085, and excludes JavaScript's extra U+FEFF.
+const LABELED_PAREN_OPEN_RE = /\((?:Why|Applies while|Re-check when|refs):[ \t\n\r\f\v\u001C-\u001F\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/g;
+const REFS_PAREN_OPEN_RE = /\(refs:[ \t\n\r\f\v\u001C-\u001F\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/g;
 const SHA_RE = /(?<![\w])(?:sha256:)?[0-9a-f]{40,64}(?![\w])/i;
 const SEQ_RE = /\bseq\s+\d+/g;
 const TRUNC_TAIL_RE = /(…|\.\.\.)\s*$/;
@@ -178,24 +181,55 @@ function scanClosedEpisodesInv02(parts: Array<[Unit, string]>): [number, string[
     const excess = Math.max(0, ep.narrative.length - allowance);
     if (excess > 0) {
       count += excess;
-      diagnostics.push(`${excess} narrative lines beyond allowance ${allowance}: ${ep.header.slice(0, 80)}`);
+      diagnostics.push(`${excess} narrative lines beyond allowance ${allowance}: ${codePointSlice(ep.header, 80)}`);
     }
     if (ep.narrative.length > 0 && !ep.narrative.some((l) => VERDICT_TOKEN_RE.test(l))) {
       count += 1;
-      diagnostics.push(`verdictless closed handle: ${ep.header.slice(0, 80)}`);
+      diagnostics.push(`verdictless closed handle: ${codePointSlice(ep.header, 80)}`);
     }
   }
   return [count, diagnostics];
 }
 
-/** Verbatim port of `split_instinct_line`: positional core/boilerplate split, `(refs: …)` stripped from the boilerplate. */
+/** Python `len` and `text[:n]`: one unit per code point, not per UTF-16 unit. */
+function codePoints(text: string): string[] {
+  return Array.from(text);
+}
+
+function codePointLength(text: string): number {
+  return codePoints(text).length;
+}
+
+function codePointSlice(text: string, end: number): string {
+  return codePoints(text).slice(0, end).join("");
+}
+
+function firstClosingLabelledClause(
+  text: string,
+  pattern: RegExp,
+): readonly [start: number, end: number] | undefined {
+  pattern.lastIndex = 0;
+  for (const match of text.matchAll(pattern)) {
+    let depth = 1;
+    for (let index = match.index + 1; index < text.length; index += 1) {
+      if (text[index] === "(") depth += 1;
+      else if (text[index] === ")") {
+        depth -= 1;
+        if (depth === 0) return [match.index, index + 1] as const;
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Verbatim port of `split_instinct_line`: balanced positional split, first closing refs stripped. */
 export function splitInstinctLine(line: string): [string, string] {
-  const match = BOILER_RE.exec(line);
+  const match = firstClosingLabelledClause(line, LABELED_PAREN_OPEN_RE);
   if (!match) return [line, ""];
-  let boiler = line.slice(match.index);
-  const refsMatch = /\(refs:\s(?:[^()]|\([^()]*\))*\)/.exec(boiler);
-  if (refsMatch) boiler = boiler.slice(0, refsMatch.index) + boiler.slice(refsMatch.index + refsMatch[0].length);
-  return [line.slice(0, match.index), boiler];
+  let boiler = line.slice(match[0]);
+  const refsMatch = firstClosingLabelledClause(boiler, REFS_PAREN_OPEN_RE);
+  if (refsMatch) boiler = boiler.slice(0, refsMatch[0]) + boiler.slice(refsMatch[1]);
+  return [line.slice(0, match[0]), boiler];
 }
 
 export function hasEmbeddedManifest(text: string): boolean {
@@ -220,7 +254,7 @@ export function scanCheckpointInvariants(text: string): InvariantScan {
     if (unit !== "closed-episode-narrative" && unit !== "slim-manifest" && unit !== "structural") {
       if (SHA_RE.test(line)) {
         counts["INV-01"] += 1;
-        (diagnostics["INV-01"] ??= []).push(line.slice(0, 120));
+        (diagnostics["INV-01"] ??= []).push(codePointSlice(line, 120));
       }
     }
   }
@@ -239,23 +273,25 @@ export function scanCheckpointInvariants(text: string): InvariantScan {
       const [core, boiler] = splitInstinctLine(line);
       if (!SCOPE_RE.test(line)) {
         counts["INV-03"] += 1;
-        (diagnostics["INV-03"] ??= []).push(`scopeless: ${line.slice(0, 100)}`);
+        (diagnostics["INV-03"] ??= []).push(`scopeless: ${codePointSlice(line, 100)}`);
       }
       if ((line.match(SEQ_RE) ?? []).length > 1) {
         counts["INV-03"] += 1;
-        (diagnostics["INV-03"] ??= []).push(`multi-seq: ${line.slice(0, 100)}`);
+        (diagnostics["INV-03"] ??= []).push(`multi-seq: ${codePointSlice(line, 100)}`);
       }
-      if (boiler.length > core.length) {
+      const boilerChars = codePointLength(boiler);
+      const coreChars = codePointLength(core);
+      if (boilerChars > coreChars) {
         counts["INV-04"] += 1;
-        (diagnostics["INV-04"] ??= []).push(`boiler ${boiler.length} chars > core ${core.length}: ${line.slice(0, 80)}`);
+        (diagnostics["INV-04"] ??= []).push(`boiler ${boilerChars} chars > core ${coreChars}: ${codePointSlice(line, 80)}`);
       }
       if (TRUNC_TAIL_RE.test(core)) {
         counts["INV-06"] += 1;
-        (diagnostics["INV-06"] ??= []).push(`core-truncated: ${line.slice(0, 100)}`);
+        (diagnostics["INV-06"] ??= []).push(`core-truncated: ${codePointSlice(line, 100)}`);
       }
     } else if (unit.endsWith("episode-handle") && TRUNC_TAIL_RE.test(line)) {
       counts["INV-06"] += 1;
-      (diagnostics["INV-06"] ??= []).push(`handle-truncated: ${line.slice(0, 100)}`);
+      (diagnostics["INV-06"] ??= []).push(`handle-truncated: ${codePointSlice(line, 100)}`);
     }
   }
 

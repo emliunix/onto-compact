@@ -159,6 +159,10 @@ discipline.
    contract audits what the writer emits; nothing deterministic forces the clauses
    into being where the evidence carries none.
 
+## Amendment (2026-12-14): balanced instinct-line clauses
+
+For INV-04 and category-spend measurement, the core ends at the first labelled Why, Applies while, Re-check when, or refs parenthetical whose parentheses close at any nesting depth; an unclosed opener is skipped in favor of the next labelled clause that closes. From that tail only the first closing refs parenthetical is removed as addressing, and any later refs parenthetical remains measured boilerplate. The law scanner, its TypeScript port, and the spend split share this reading. The historical segmentation tool remains frozen.
+
 ## Model
 
 The checkpoint has exactly one reader: the model that is about to act in the next
