@@ -78,8 +78,13 @@ report must state which branch fired.
 - The distribution lands in design/03 as a budget table where every row names its
   evidence grade; provisional rows carry expiry (revisit after the design/04 category
   experiments produce real ablation data).
-- The ratchet gains no new invariants from this design until the experiments land —
-  allocation enforcement before validation would be unmeasured law.
+- The ratchet gains no new invariants from this design until goals/03 WS-D records
+  ablation grades for the provisional rows. The observable set is `INV-01`..`INV-06`,
+  declared by `INVARIANT_IDS` in `tests/checkpoint_invariant_scan.py` and
+  `packages/dsh-plugin/src/invariants.ts`. An id outside that set, introduced from
+  this allocation while that graded table is still unlanded, is the failure —
+  allocation enforcement before validation would be unmeasured law. Design/03's
+  opt-in ceiling enforcement, off by default, is not such an id.
 
 ## Review
 
