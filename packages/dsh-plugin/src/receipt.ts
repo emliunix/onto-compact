@@ -5,7 +5,8 @@
  * reported `JudgeUsage`), resolved session route and per-category routes (`T2`/`T3`/`T4`),
  * summed provider-measured LLM usage, per-category usage (`T1`/`T2`/`T3`/`T4`), per-model usage
  * ledger (including `T1` JEV when reported), core token estimates (always flagged `estimated: true`),
- * category-flag state, and INV-01..06 scan counts. Never enters the checkpoint text.
+ * category-flag state, INV-01..06 scan counts, and optional same-scan diagnostic strings
+ * (first ten per nonzero invariant). Never enters the checkpoint text.
  */
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -23,6 +24,8 @@ import type {
   WorkingFactLintDropSummary,
 } from "onto-compact";
 import type { CategoryTransportUsageMap, ModelUsageEntry, TransportUsage } from "./llm-adapter.js";
+import { INVARIANT_IDS } from "./invariants.js";
+import type { InvariantId, InvariantScan } from "./invariants.js";
 
 export const PLUGIN_RECEIPT_SCHEMA_VERSION = 2 as const;
 
@@ -138,7 +141,9 @@ export interface PluginReceipt {
   probeActivity?: PluginReceiptProbeActivity;
   /** Warm-prefix `T2-Steer` knob steering outcome (design/19). */
   steering?: PluginReceiptSteering;
-  invariants: Record<"INV-01" | "INV-02" | "INV-03" | "INV-04" | "INV-05" | "INV-06", number>;
+  invariants: Record<InvariantId, number>;
+  /** First ten scanner strings per nonzero invariant, in scan order; omitted on an all-zero scan. */
+  invariantDiagnostics?: InvariantScan["diagnostics"];
   durationMs: number;
 }
 
@@ -165,11 +170,26 @@ export interface BuildPluginReceiptInput {
   probeActivity?: PluginReceiptProbeActivity;
   steering?: PluginReceiptSteering;
   invariants: PluginReceipt["invariants"];
+  invariantDiagnostics?: InvariantScan["diagnostics"];
   durationMs: number;
   now?: () => number;
 }
 
 const MAX_RECEIPT_LINT_DROPS = 10;
+const MAX_RECEIPT_INVARIANT_DIAGNOSTICS = 10;
+
+function normalizeInvariantDiagnostics(
+  raw: InvariantScan["diagnostics"] | undefined,
+  counts: PluginReceipt["invariants"],
+): InvariantScan["diagnostics"] {
+  const out: InvariantScan["diagnostics"] = {};
+  for (const id of INVARIANT_IDS) {
+    if (counts[id] <= 0) continue;
+    const lines = raw?.[id];
+    if (lines && lines.length > 0) out[id] = lines.slice(0, MAX_RECEIPT_INVARIANT_DIAGNOSTICS);
+  }
+  return out;
+}
 
 function normalizePluginProbeActivity(
   raw: PluginReceiptProbeActivity,
@@ -250,6 +270,14 @@ export function buildPluginReceipt(input: BuildPluginReceiptInput): PluginReceip
     if (entry) usageByCategory[key] = { ...entry };
   }
 
+  const invariantDiagnostics = normalizeInvariantDiagnostics(
+    input.invariantDiagnostics,
+    input.invariants,
+  );
+  const hasInvariantDiagnostics = INVARIANT_IDS.some(
+    (id) => (invariantDiagnostics[id]?.length ?? 0) > 0,
+  );
+
   const receipt: PluginReceipt = {
     schemaVersion: PLUGIN_RECEIPT_SCHEMA_VERSION,
     compactionId: input.compactionId,
@@ -304,6 +332,7 @@ export function buildPluginReceipt(input: BuildPluginReceiptInput): PluginReceip
         }
       : {}),
     invariants: { ...input.invariants },
+    ...(hasInvariantDiagnostics ? { invariantDiagnostics } : {}),
     durationMs: input.durationMs,
   };
   return receipt;

@@ -27,6 +27,11 @@ def test_checkpoint_roundtrip_and_trim_gates() -> None:
     _vitest("tests/memory/checkpoint-roundtrip-and-trim.test.ts")
 
 
+def test_instinct_line_spend_gates() -> None:
+    """Character-level balanced instinct spans, first-refs stripping, and scanner parity."""
+    _vitest("tests/memory/instinct-line-spend.test.ts")
+
+
 def test_instinct_lifecycle_gates() -> None:
     """Instinct supersession, narrowing, applicability, severity eviction, consolidation, and pin scoping."""
     _vitest("tests/memory/instinct-lifecycle.test.ts")

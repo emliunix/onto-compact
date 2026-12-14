@@ -215,6 +215,53 @@ def test_scanner_reports_per_invariant_per_checkpoint():
             )
 
 
+def test_r14_nested_instinct_lines_use_the_balanced_reading(tmp_path):
+    """The exact r14 lines pin core/boilerplate spans and INV-04 diagnostics."""
+    rows = json.loads(
+        (ROOT / "tests" / "data" / "r14-instinct-line-reproductions.json").read_text()
+    )
+    assert [row["seq"] for row in rows] == [1025, 792, 1379, 402, 1728, 2162]
+    for row in rows:
+        core, boiler = scan.split_instinct_line(row["line"])
+        expected = row["balanced"]
+        label = f"{row['id']}@{row['seq']}"
+        assert len(core) == expected["coreChars"], label
+        assert len(boiler) == expected["boilerChars"], label
+
+        fixture = tmp_path / f"{row['seq']}.md"
+        fixture.write_text("\n".join([
+            "<compacted-summary>",
+            "## Active Instincts & Constraints",
+            row["line"],
+            "## Episodes & Active State",
+            "- (no episodes)",
+            "</compacted-summary>",
+        ]))
+        result = scan.scan_checkpoint(fixture)
+        assert result["invariants"]["INV-04"] == (1 if expected["fires"] else 0), label
+        expected_diagnostics = [
+            f"boiler {expected['boilerChars']} chars > core {expected['coreChars']}: "
+            + row["line"][:80]
+        ] if expected["fires"] else []
+        assert result["diagnostics"].get("INV-04", []) == expected_diagnostics, label
+
+
+def test_balanced_split_skips_unclosed_openers_and_keeps_a_second_refs_clause():
+    first_refs = "(refs: first(outer(inner)))"
+    second_refs = "(refs: second(outer(inner)))"
+    line = (
+        "- INST-T-01 [repo; seq 1]: When /app/a/b -> act (Why: cut (nested) "
+        f"(Applies while: /app/a/b stays) {first_refs} (Re-check when: done) {second_refs}"
+    )
+    core, boiler = scan.split_instinct_line(line)
+    assert core == line[: line.index("(Applies while:")]
+    assert first_refs not in boiler
+    assert second_refs in boiler
+
+    unclosed = "- INST-T-02 [repo; seq 1]: When /app/a/b -> act (Why: never closes (nested)"
+    assert scan.split_instinct_line(unclosed) == (unclosed, "")
+
+
 def test_scanner_detection_is_honest_on_seeded_input(tmp_path):
     """Seeded-mutation proof: a synthetic checkpoint violating every invariant must
     produce non-zero counts for each — otherwise the ratchet measures nothing.

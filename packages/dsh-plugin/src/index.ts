@@ -887,6 +887,7 @@ export class OntoCompactEngine extends BasicCompactionEngine {
           : {}),
       },
       invariants: scan.counts,
+      invariantDiagnostics: scan.diagnostics,
       durationMs: Date.now() - startedAt,
     });
 

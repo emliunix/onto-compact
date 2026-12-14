@@ -1,5 +1,5 @@
 /**
- * P-dsh-01, P-dsh-03, P-dsh-04, P-dsh-05, P-dsh-06, P-dsh-09.
+ * P-dsh-01, P-dsh-03, P-dsh-04, P-dsh-05, P-dsh-06, P-dsh-09, P-dsh-13.
  *
  * Detached DSH Session + cordis Context. The authoring transport is a scripted
  * `ctx.llm.stream()` and JEV is the deterministic heuristic. No model spend, no network.
@@ -27,6 +27,9 @@ import {
   invariantsClean,
   structuralInvariantsClean,
 } from "../../packages/dsh-plugin/src/invariants.js";
+import type { InvariantScan } from "../../packages/dsh-plugin/src/invariants.js";
+import { buildPluginReceipt } from "../../packages/dsh-plugin/src/receipt.js";
+import type { PluginReceipt } from "../../packages/dsh-plugin/src/receipt.js";
 import { assertShrinkInvariant, estimateTextTokens, loadDshSessionFile, parseCheckpoint, projectLiveSurface } from "../../src/index.js";
 import type { DshEvent } from "../../src/types.js";
 
@@ -34,6 +37,58 @@ const SESSION_ROUTE = { provider: "magpie-lan", model: "zcode/GLM-5.3-Flash" };
 const HIGH_INTEL_ROUTE = { provider: "magpie-lan", model: "zcode/GLM-5.4" };
 const FROZEN_LOG =
   "worklog/evidence/ac193334/session.v4.jsonl.zstd";
+
+function receiptForInvariantScan(scan: InvariantScan): PluginReceipt {
+  const emptyPred = {
+    count: 0,
+    quantiles: { p10: 0, p50: 0, p90: 0 },
+    bands: { lt_0_35: 0, b_0_35_0_70: 0, b_0_70_0_85: 0, gte_0_85: 0 },
+  };
+  return buildPluginReceipt({
+    compactionId: "cmp-inv-diagnostics",
+    sessionId: "sess-inv-diagnostics",
+    outcome: "committed",
+    alignedSeqRange: { start: 1, end: 2 },
+    shadowedSeqCount: 2,
+    cards: 1,
+    jev: {
+      path: "heuristic",
+      stats: {
+        predicates: {
+          stage1a_instinct: emptyPred,
+          userCorrectionOrPushback: emptyPred,
+          expectationViolationOrTrap: emptyPred,
+          conditionalTradeoffHeuristic: emptyPred,
+          collaborationOrTasteSignal: emptyPred,
+        },
+        stage1bChoose: {
+          count: 0,
+          marginQuantiles: { p10: 0, p50: 0, p90: 0 },
+          normalizedEntropyQuantiles: { p10: 0, p50: 0, p90: 0 },
+        },
+        batchCount: 0,
+        stage1ACalls: 0,
+        stage1BCalls: 0,
+        supersessionCalls: 0,
+        peakStateTokenBudgetUtilization: 0,
+        retries: 0,
+        timeouts: 0,
+        usedFallback: false,
+      },
+    },
+    sessionRoute: SESSION_ROUTE,
+    categoryRoutes: { T2: SESSION_ROUTE, T3: SESSION_ROUTE, T4: SESSION_ROUTE },
+    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reportedCalls: 0, calls: 0 },
+    usageByCategory: {},
+    usageByModel: [],
+    estimates: { checkpointTokens: 1, shadowedRouteTokens: 2, framedSummaryTokens: 1, truncationRiskCount: 0 },
+    categoryFlags: {},
+    invariants: scan.counts,
+    invariantDiagnostics: scan.diagnostics,
+    durationMs: 1,
+    now: () => 0,
+  });
+}
 
 interface StreamOptions {
   provider?: string;
@@ -636,15 +691,19 @@ describe("P-dsh-03 / P-dsh-04 / P-dsh-05 hook output and the manifest record", (
     expect(records).toHaveLength(1);
     const lines = receiptLines(dir);
     expect(lines).toHaveLength(1);
-    const receipt = JSON.parse(lines[0]!) as {
-      invariants: Record<"INV-01" | "INV-02" | "INV-03" | "INV-04" | "INV-05" | "INV-06", number>;
-    };
+    const receipt = JSON.parse(lines[0]!) as PluginReceipt;
+    expect(receipt.schemaVersion).toBe(2);
     expect(receipt.invariants["INV-01"]).toBe(0);
     expect(receipt.invariants["INV-05"]).toBe(0);
     expect(receipt.invariants["INV-06"]).toBe(0);
     expect(receipt.invariants["INV-02"]).toBe(1);
     expect(receipt.invariants["INV-03"]).toBe(1);
     expect(receipt.invariants["INV-04"]).toBe(1);
+    const scan = scanCheckpointInvariants(text);
+    for (const id of ["INV-02", "INV-03", "INV-04"] as const) {
+      expect(receipt.invariantDiagnostics?.[id]).toEqual(scan.diagnostics[id]?.slice(0, 10));
+      expect(receipt.invariantDiagnostics?.[id]).toHaveLength(receipt.invariants[id]);
+    }
   });
 
   it("structuralInvariantsClean fails closed on INV-01, INV-05, and INV-06", () => {
@@ -666,6 +725,49 @@ describe("P-dsh-03 / P-dsh-04 / P-dsh-05 hook output and the manifest record", (
     );
     expect(inv06.counts["INV-06"]).toBe(1);
     expect(structuralInvariantsClean(inv06)).toBe(false);
+  });
+});
+
+describe("P-dsh-13 receipt invariant diagnostics", () => {
+  it("keeps counts uncapped while retaining only the first ten scanner strings in scan order", () => {
+    const instincts = Array.from(
+      { length: 12 },
+      (_, index) => `- INST-CAP-${index} [user; seq ${index + 1}]: When pilot -> keep rule ${index + 1}`,
+    );
+    const scan = scanCheckpointInvariants([
+      "<compacted-summary>",
+      "## Active Instincts & Constraints",
+      ...instincts,
+      "## Episodes & Active State",
+      "- (no episodes)",
+      "</compacted-summary>",
+    ].join("\n"));
+    expect(scan.counts["INV-03"]).toBe(12);
+    expect(scan.diagnostics["INV-03"]).toHaveLength(12);
+
+    const receipt = receiptForInvariantScan(scan);
+    expect(receipt.schemaVersion).toBe(2);
+    expect(receipt.invariants["INV-03"]).toBe(12);
+    expect(receipt.invariantDiagnostics?.["INV-03"]).toEqual(scan.diagnostics["INV-03"]!.slice(0, 10));
+    expect(receipt.invariantDiagnostics?.["INV-03"]).toHaveLength(10);
+    expect(receipt.invariantDiagnostics?.["INV-03"]?.[0]).toBe(scan.diagnostics["INV-03"]![0]);
+    expect(receipt.invariantDiagnostics?.["INV-03"]?.[9]).toBe(scan.diagnostics["INV-03"]![9]);
+    expect(Object.keys(receipt.invariantDiagnostics ?? {})).toEqual(["INV-03"]);
+  });
+
+  it("omits the field for an all-zero scan", () => {
+    const scan = scanCheckpointInvariants([
+      "<compacted-summary>",
+      "## Active Instincts & Constraints",
+      "- INST-CLEAN [repo; seq 1]: When editing /app/a/b -> keep the rule",
+      "## Episodes & Active State",
+      "- (no episodes)",
+      "</compacted-summary>",
+    ].join("\n"));
+    expect(invariantsClean(scan)).toBe(true);
+    const receipt = receiptForInvariantScan(scan);
+    expect(receipt.schemaVersion).toBe(2);
+    expect("invariantDiagnostics" in receipt).toBe(false);
   });
 });
 

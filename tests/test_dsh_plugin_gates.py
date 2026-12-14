@@ -76,3 +76,9 @@ def test_fail_loud_observability_gates() -> None:
 def test_warm_prefix_steering_gates() -> None:
     """P-dsh-12: verbatim warmPrefix KV-cache reuse on steering-t2, steering mode toggle, and design/18+19 receipt propagation."""
     _vitest("tests/dsh-plugin/warm-prefix-steering.test.ts")
+
+
+def test_instinct_line_reading_and_receipt_diagnostics_gates() -> None:
+    """P-dsh-13: exact-line Python parity and same-scan receipt diagnostic transport."""
+    _vitest("tests/dsh-plugin/invariant-parity.test.ts")
+    _vitest("tests/dsh-plugin/engine-and-receipts.test.ts")
