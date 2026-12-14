@@ -306,19 +306,23 @@ defect was found), and not the frozen evaluation evidence of any run.
 
 - **Defect.** The iteration-3 amendment 2 of `design/03-checkpoint-output-contract.md` states
   that INV-04 measures the prose parentheticals only and that `(refs: …)` is excluded from
-  the boilerplate share. Both scanners strip the refs parenthetical with a regex that allows
-  one level of nested parentheses. A refs parenthetical whose content holds a parenthesised
-  group that itself contains parentheses — a call with a cast or a nested call, the commonest
-  shape a code ref takes — is not matched, stays in the boilerplate string, and is counted
-  against the core. A line whose prose boilerplate is shorter than its core then trips INV-04
-  on its refs alone.
+  the boilerplate share. Both scanners read the instinct line with two regular expressions
+  that allow one level of nested parentheses, and a clause that nests two levels defeats
+  both. (a) The refs strip does not match a `(refs: …)` parenthetical whose content holds a
+  parenthesised group that itself contains parentheses — a call with a cast or a nested call,
+  the commonest shape a code ref takes — so the refs text stays in the boilerplate string
+  and is counted against the core; a line whose prose boilerplate is shorter than its core
+  then trips INV-04 on its refs alone. (b) `BOILER_RE`, which finds where the boilerplate
+  starts, does not match a first clause that nests two levels — in practice `(Why: …)` —
+  and matches a later clause instead, so that clause's text is counted as core and the
+  boilerplate share is understated.
 - **Where.** `BOILER_RE` (line 77) and the refs regex (line 227) of
   `tests/checkpoint_invariant_scan.py`, and `BOILER_RE` (line 34) and the refs regex (line
-  196) of `packages/dsh-plugin/src/invariants.ts`. The two agree with each other, so this is
-  a limit of the measurement itself and not a port disagreement.
-- **Reproduction.** Apply `split_instinct_line` and a balanced-parenthesis refs strip to three
+  196) of `packages/dsh-plugin/src/invariants.ts`. The two scanners agree with each other,
+  so this is a limit of the measurement itself and not a port disagreement.
+- **Reproduction.** Apply `split_instinct_line` and a balanced-parenthesis reading to
   instinct lines r14 produced (strings read from the journals named below; each line is
-  truncated here to its refs parenthetical):
+  truncated here to its refs parenthetical). For (a):
 
   | Line | Core chars | Law: boiler chars (fires) | Balanced strip: boiler chars (fires) |
   |---|---:|---|---|
@@ -326,23 +330,37 @@ defect was found), and not the frozen evaluation evidence of any run.
   | INST-C1-07, `… (refs: /app/doomgeneric/doomgeneric/my_stdlib.c | syscall3(SYS_write, 1, (long)&ch, 1))` | 213 | 159 (no) | 72 (no) |
   | INST-C5-01, `… (refs: case 0x0a: if (R[rt] === 0) wreg(rd, R[rs]); | wreg(rd, R[rs] === R[rt] ? (curPC + 8) / 0 : R[rd]))` | 265 | 469 (yes) | 363 (yes) |
 
+  For (b), "corrected" starts the boilerplate at the first labelled clause:
+
+  | Line | First labelled clause | `BOILER_RE` starts at | Core chars, law → corrected | Boiler chars, law → corrected | Fires |
+  |---|---|---|---|---|---|
+  | INST-C2-08 | 255, `(Why:` | 347, `(Applies while:` | 347 → 255 | 142 → 234 | no → no |
+  | INST-C4-02 | 292, `(Why:` | 380, `(Applies while:` | 380 → 292 | 152 → 240 | no → no |
+  | INST-C4-05 | 331, `(Why:` | 447, `(Applies while:` | 447 → 331 | 178 → 294 | no → no |
+
 - **Evaluating evidence.** The r14 formal-64k run on the desktop evaluation host (run id
   2026-12-14-dsh03-formal-64k-r14, plugin commit `cbe7761`). Re-running the scanner over the
   19 `compaction/summary` texts of its five compacting trials reproduces the receipts' own
-  totals exactly — INV-03 = 28 and INV-04 = 38 — and gives INV-04 = 37 with a balanced strip.
-  The one verdict that changes is INST-C4-08 in make-doom-for-mips arm1, compaction
-  `dc9dced9`, whose receipt records `INV-04: 2`. That evidence lives on that host outside
-  this repository and is not under version control.
-- **Impact.** 1 of r14's 38 INV-04 residuals is false, and three further lines carry an
-  overstated boilerplate length in the diagnostic. INV-04 is soft: a residual is recorded and
-  never aborts a compaction, so no compaction outcome changes. A scan of the local evidence
-  directory (1,116 files, 2,826 lines containing `(refs: `) found no refs parenthetical the
-  law regex fails to strip, so no recorded frozen baseline count is known to depend on the
-  defect; that directory is local and not under version control.
-- **Options (decision pending).** (a) Strip the refs parenthetical by a balanced-parenthesis
-  scan in the law scanner and the port together, keeping the parity spec green and re-scanning
-  the frozen generations derived-not-edited. (b) Keep the scanner and constrain refs at
-  authoring so that they never nest parentheses. (c) Accept the limitation and record it.
+  totals exactly — INV-03 = 28 and INV-04 = 38 — and gives INV-04 = 37 with the refs strip
+  corrected and 37 with both corrections. The one verdict that changes is INST-C4-08 in
+  make-doom-for-mips arm1, compaction `dc9dced9`, whose receipt records `INV-04: 2`. The
+  three lines of the second table occur in four summaries of make-doom-for-mips arm2 and
+  change no total. That evidence lives on that host outside this repository and is not
+  under version control.
+- **Impact.** 1 of r14's 38 INV-04 residuals is false; three further lines carry an
+  overstated boilerplate length in the diagnostic, and three lines an understated one.
+  INV-04 is soft: a residual is recorded and never aborts a compaction, so no compaction
+  outcome changes. Re-scanning the 50 frozen checkpoint files the law scanner discovers,
+  with both corrections, changes no INV-04 count and no INV-06 count, and the law's own
+  counts equal the recorded baselines for all 47 (generation, checkpoint) pairs the
+  baselines name. The evidence directory those files live in is local and not under
+  version control.
+- **Options (decision pending).** (a) Read the instinct line by a balanced-parenthesis scan
+  in the law scanner and the port together — the first labelled clause starts the
+  boilerplate and the refs parenthetical is removed whole — keeping the parity spec green
+  and re-scanning the frozen generations derived-not-edited. (b) Keep the scanner and
+  constrain the authoring of `Why` and `refs` so that they never nest parentheses. (c)
+  Accept the limitation and record it.
 
 ### Entry 9 — the plugin receipt records invariant counts without the lines that tripped them
 
@@ -378,9 +396,10 @@ defect was found), and not the frozen evaluation evidence of any run.
   when the reproduction above prints an evidence-side token for either dotted string;
   Entry 2's claim is false exactly when the mutations sweep reports `hit: true` for
   `spine-roots-do-work`; Entry 8's claim is false exactly when `split_instinct_line` returns
-  the balanced-strip boilerplate length for each of the three lines above. An entry is closed
-  only when its reproduction stops showing the defect, and the closing line names the commit
-  that made it stop.
+  the balanced-strip boilerplate length for each of the three lines in its first table and
+  starts the boilerplate at the first labelled clause for each of the three lines in its
+  second. An entry is closed only when its reproduction stops showing the defect, and the
+  closing line names the commit that made it stop.
 - **No entry disappears silently.** This file is re-read at the opening of every
   evaluation round; an entry removed without a closing line is a defect in this file.
 - **The record itself is gated.** `node tools/doc-verify/run.mjs check --all` passes with
