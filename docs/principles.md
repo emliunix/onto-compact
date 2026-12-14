@@ -29,7 +29,9 @@ completely (detailed in `docs/tech-inventory.md`):
 3. **Calibrated Judgment (`JEV`)** owns bounded semantic predicates (`verify` / `choose` /
    `rate`) over explicit, self-contained witness-in-state.
 4. **Generative LLMs** own open-world structured synthesis with explicit context
-   sufficiency and prefix-cache discipline.
+   sufficiency and prefix-cache discipline. Name the LLM output transport using
+   `docs/tech-inventory.md` §4; a typed record constructed after parsing or tool
+   validation does not itself name that transport.
 5. **Statistical Methods** own threshold calibration, telemetry distributions, and
    separating variance from systematic drift across evaluations.
 

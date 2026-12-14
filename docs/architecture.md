@@ -38,7 +38,9 @@ the TypeSafe JEV decision API.
   `seq` numbers, projects step cards, runs the unified prefix-steered `onto-compact`
   pipeline through the public facade (`src/index.ts`) — issuing one bounded warm-prefix
   `T2-Steer` (`steering-t2`) call reusing `input.messages`/`input.tools` verbatim when
-  warm and enabled, or skipping directly to neutral knobs when cold or disabled — and
+  warm and enabled, or skipping directly to neutral knobs when cold or disabled — with
+  `T2-Steer` and downstream `T3`/`T4` authoring using serialized structured text parsed
+  into records rather than schema-guarded tool output (`docs/tech-inventory.md` §4) — and
   checks round-trip parsing, shrink, and INV-01..06 invariants before returning the
   checkpoint body; after `super()` commits a non-null compaction result, it appends one
   off-surface `plugin:onto-compact/manifest` journal record and writes a JSONL
