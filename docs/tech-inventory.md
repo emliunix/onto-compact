@@ -79,8 +79,21 @@ Global laws live in `docs/principles.md`.
        for fragile 4,000-token monolithic checkpoint dumps, and never on cold wakes.
      - `T3` / `T4` (prefix-free compact context): focused per-episode and per-chunk
        authoring routed to cost-appropriate models under bounded `authorConcurrency`.
-  3. **Strict schema parsing + downstream audit:** Every LLM JSON output is parsed
+  3. **Serialized structured text parsing + downstream audit:** Current warm `T2-Steer`
+     and downstream `T3`/`T4` authoring use serialized structured text parsed into
+     records, not schema-guarded tool output. Every LLM JSON response is parsed
      defensively, checked by analytical provenance/literal lint, and audited by JEV.
+- **Serialized structured text:** the model emits JSON, S-expressions, or another
+  machine-parsable representation in assistant text; code parses it afterward and may
+  construct a typed record. Prompt instructions and post-parse validation do not change
+  the transport's name.
+- **Schema-guarded tool output:** the model invokes a dedicated output tool, and the tool
+  or transport checks the invocation arguments against a schema. This is a different
+  mechanism from JSON-looking assistant text.
+- **Unqualified `typed output` is ambiguous:** do not use it as a transport or mechanism
+  in current canon. `Typed record` may describe the value constructed after parsing or
+  tool validation, not the model's transport. JEV typed predicates (§3) are a separate
+  protocol and are not reclassified by this vocabulary.
 - **Use when:** Synthesizing new structured claims, summaries, rules, or steering
   priorities from open-ended session context.
 - **Never use when:** Enforcing hard security/authority boundaries (`scope: "user"`),
