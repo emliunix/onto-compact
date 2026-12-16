@@ -164,7 +164,7 @@ export const ONTO_COMPACT_CONFIG_KEYS: {
     Partial<JevProbeFlags> | undefined,
     JevProbeFlags | undefined
   >,
-  maxContentTokens: z.number().step(1).min(1).default(6000),
+  maxContentTokens: z.number().step(1).min(1).default(10000),
   diagnosticsDir: z.string().default(""),
 };
 

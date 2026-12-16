@@ -3,7 +3,7 @@
  * episode menu sanitization, technical-payload detection, and heuristic supersession.
  */
 import { serializeStepCardForJev } from "../projection/projector.js";
-import { boundHeadTail, estimateTextTokens, trimAtBoundary } from "../projection/tokens.js";
+import { estimateTextTokens, trimAtBoundary } from "../projection/tokens.js";
 import { isPassiveNotificationBanner } from "../projection/scope-lint.js";
 import type { CategoryPredicateDefinition } from "../categories/predicates.js";
 import type {
@@ -74,7 +74,10 @@ const HARD_CONSTRAINT_LINE_RE =
 const NOISY_TRACEBACK_LINE_RE =
   /^(?:Traceback \(most recent call last\)|File "|at \S+ \(|Error: code run failed|ToolCallError:|AssertionError:|import |from \S+ import |const \w+\s*=|let \w+\s*=|function \w+\(|\|.*\||The following workspace instructions may be relevant|More specific instructions take precedence|They do not override system)/i;
 
-function extractConstraintExcerpt(rawText: string, maxChars: number): string | undefined {
+function extractConstraintExcerpt(
+  rawText: string,
+  maxChars: number,
+): { text: string; excerpted: boolean } | undefined {
   const cleaned = rawText
     .replace(/<\/?system-reminder>/gi, "")
     .replace(/\r\n/g, "\n")
@@ -84,16 +87,29 @@ function extractConstraintExcerpt(rawText: string, maxChars: number): string | u
   const rawLines = cleaned.split("\n");
   const matched: string[] = [];
   const seen = new Set<string>();
+  let droppedContent = false;
 
   for (const rawLine of rawLines) {
     const line = rawLine.trim().replace(/^[-*•]\s+/, "");
-    if (line.length < 20) continue;
-    if (isPassiveNotificationBanner(line) || NOISY_TRACEBACK_LINE_RE.test(line)) continue;
-    if (!HARD_CONSTRAINT_LINE_RE.test(line)) continue;
+    if (line.length < 20) {
+      if (line.length > 0) droppedContent = true;
+      continue;
+    }
+    if (isPassiveNotificationBanner(line) || NOISY_TRACEBACK_LINE_RE.test(line)) {
+      droppedContent = true;
+      continue;
+    }
+    if (!HARD_CONSTRAINT_LINE_RE.test(line)) {
+      droppedContent = true;
+      continue;
+    }
     // Skip lines that look like minified code dumps rather than natural-language rules
-    if (/^\{".*":/.test(line) && !line.includes(" ")) continue;
+    if (/^\{".*":/.test(line) && !line.includes(" ")) {
+      droppedContent = true;
+      continue;
+    }
 
-    if (line.length > 220) {
+    if (line.length > maxChars) {
       const sentences = line.split(/(?<=[.!?])\s+/);
       for (const s of sentences) {
         const st = s.trim();
@@ -101,22 +117,45 @@ function extractConstraintExcerpt(rawText: string, maxChars: number): string | u
           const key = st.toLowerCase().slice(0, 80);
           if (!seen.has(key)) {
             seen.add(key);
-            matched.push(trimAtBoundary(st, 200));
+            const piece = st.length <= maxChars ? st : trimAtBoundary(st, maxChars, "");
+            if (piece.length < st.length) droppedContent = true;
+            const joinedLen =
+              matched.length === 0 ? piece.length : matched.join(" ; ").length + 3 + piece.length;
+            if (matched.length > 0 && joinedLen > maxChars) {
+              droppedContent = true;
+              break;
+            }
+            matched.push(piece);
           }
+        } else if (st.length > 0) {
+          droppedContent = true;
         }
       }
     } else {
       const key = line.toLowerCase().slice(0, 80);
       if (!seen.has(key)) {
         seen.add(key);
+        const joinedLen =
+          matched.length === 0 ? line.length : matched.join(" ; ").length + 3 + line.length;
+        if (matched.length > 0 && joinedLen > maxChars) {
+          droppedContent = true;
+          break;
+        }
         matched.push(line);
       }
     }
-    if (matched.length >= 2 || matched.join(" ; ").length >= Math.min(maxChars, 360)) break;
+    if (matched.join(" ; ").length >= maxChars) {
+      droppedContent = true;
+      break;
+    }
   }
 
   if (matched.length === 0) return undefined;
-  return trimAtBoundary(matched.join(" ; "), Math.min(maxChars, 380));
+  const joined = matched.join(" ; ");
+  if (joined.length <= maxChars) {
+    return { text: joined, excerpted: droppedContent };
+  }
+  return { text: trimAtBoundary(joined, maxChars, ""), excerpted: true };
 }
 
 /**
@@ -127,7 +166,7 @@ function extractConstraintExcerpt(rawText: string, maxChars: number): string | u
  */
 export function extractPinText(
   card: StepCard,
-  maxPinTokens = 240,
+  maxPinTokens = 300,
 ): { text: string; seq: number; excerpted?: boolean } | undefined {
   const maxChars = Math.max(160, maxPinTokens * 4);
   const parts: string[] = [];
@@ -146,8 +185,8 @@ export function extractPinText(
     ) {
       const cleaned = body.replace(/<\/?system-reminder>/gi, "").trim();
       if (cleaned.length <= maxChars || u.sourceKind === "user") {
-        // Keep direct user directives verbatim so `buildPinnedConstraints` applies `boundHeadTail`
-        // with an explicit `truncated: true` flag and `see seq <N>` pointer when over cap.
+        // Keep direct user directives verbatim so `buildPinnedConstraints` decides whether the
+        // directive fits intact or falls back to an explicitly labeled paraphrase with `seq <N>`.
         seq = u.seq;
         hasSubstantiveUserConstraint = true;
         parts.push(`[${u.sourceKind} seq ${u.seq}] ${cleaned}`);
@@ -156,8 +195,8 @@ export function extractPinText(
         if (excerpt) {
           seq = u.seq;
           hasSubstantiveUserConstraint = true;
-          excerpted = true;
-          parts.push(`[${u.sourceKind} seq ${u.seq}] ${excerpt}`);
+          if (excerpt.excerpted) excerpted = true;
+          parts.push(`[${u.sourceKind} seq ${u.seq}] ${excerpt.text}`);
         }
       }
     }
@@ -172,8 +211,8 @@ export function extractPinText(
       } else {
         const asstExcerpt = extractConstraintExcerpt(card.assistantText, maxChars);
         if (asstExcerpt) {
-          excerpted = true;
-          parts.push(`[assistant] ${asstExcerpt}`);
+          if (asstExcerpt.excerpted) excerpted = true;
+          parts.push(`[assistant] ${asstExcerpt.text}`);
         } else {
           parts.push(`[assistant] ${card.assistantText.trim()}`);
         }
@@ -192,13 +231,26 @@ export function extractPinText(
       const outExcerpt = p.fullOutput
         ? extractConstraintExcerpt(p.fullOutput, maxChars)
         : undefined;
-      const picked =
-        argExcerpt && outExcerpt
-          ? trimAtBoundary(`${argExcerpt} ; ${outExcerpt}`, maxChars)
-          : (argExcerpt ?? outExcerpt);
+      let picked: string | undefined;
+      let pickedExcerpted = false;
+      if (argExcerpt && outExcerpt) {
+        if (argExcerpt.text.length + 3 + outExcerpt.text.length <= maxChars) {
+          picked = `${argExcerpt.text} ; ${outExcerpt.text}`;
+          pickedExcerpted = argExcerpt.excerpted || outExcerpt.excerpted;
+        } else {
+          picked = trimAtBoundary(`${argExcerpt.text} ; ${outExcerpt.text}`, maxChars, "");
+          pickedExcerpted = true;
+        }
+      } else if (argExcerpt) {
+        picked = argExcerpt.text;
+        pickedExcerpted = argExcerpt.excerpted;
+      } else if (outExcerpt) {
+        picked = outExcerpt.text;
+        pickedExcerpted = outExcerpt.excerpted;
+      }
       if (picked) {
         seq = p.seq;
-        excerpted = true;
+        if (pickedExcerpted) excerpted = true;
         parts.push(`[ptc:${p.name} seq ${p.seq}] ${picked}`);
         break;
       }
@@ -211,8 +263,8 @@ export function extractPinText(
       const outExcerpt = extractConstraintExcerpt(o.fullText, maxChars);
       if (outExcerpt) {
         seq = o.seq;
-        excerpted = true;
-        parts.push(`[tool:${o.toolName ?? "out"} seq ${o.seq}] ${outExcerpt}`);
+        if (outExcerpt.excerpted) excerpted = true;
+        parts.push(`[tool:${o.toolName ?? "out"} seq ${o.seq}] ${outExcerpt.text}`);
         break;
       }
     }
@@ -242,6 +294,31 @@ function pinTextSimilarity(a: string, b: string): number {
   }
   const union = sa.size + sb.size - inter;
   return union === 0 ? 0 : inter / union;
+}
+
+/**
+ * Bound an oversized or excerpted pin as a clean paraphrase with an explicit sequence pointer,
+ * never inserting `...`, `…`, or `...[truncated]...` into pin text.
+ */
+function buildParaphrasedPin(
+  text: string,
+  maxTokens: number,
+  seq: number,
+): { text: string; truncated: boolean; tokenCount: number } {
+  const suffix = ` [paraphrased; full text at seq ${seq}]`;
+  const maxChars = Math.max(16, maxTokens * 4);
+  const cleanBody = text
+    .replace(/\.\.\.\[truncated[^\]]*\]\.\.\./g, "")
+    .replace(/…/g, "")
+    .trim();
+  if (cleanBody.length + suffix.length <= maxChars) {
+    const out = `${cleanBody}${suffix}`;
+    return { text: out, truncated: true, tokenCount: estimateTextTokens(out) };
+  }
+  const bodyBudget = Math.max(8, maxChars - suffix.length);
+  const boundedBody = trimAtBoundary(cleanBody, bodyBudget, "");
+  const out = `${boundedBody}${suffix}`;
+  return { text: out, truncated: true, tokenCount: estimateTextTokens(out) };
 }
 
 export function buildPinnedConstraints(
@@ -284,9 +361,12 @@ export function buildPinnedConstraints(
 
     const perPinBudget = Math.min(maxPinTokens, remainingBudget);
     const rawTokens = estimateTextTokens(raw.text);
-    const bounded = boundHeadTail(raw.text, perPinBudget, raw.seq);
+    const bounded =
+      rawTokens > perPinBudget || raw.excerpted === true
+        ? buildParaphrasedPin(raw.text, perPinBudget, raw.seq)
+        : { text: raw.text, truncated: false, tokenCount: rawTokens };
     if (bounded.truncated) {
-      if (rawTokens > maxPinTokens) perPinTruncations++;
+      if (rawTokens > maxPinTokens || raw.excerpted === true) perPinTruncations++;
       if (maxPinTokens > remainingBudget) totalCapTruncations++;
     }
     if (totalTokens + bounded.tokenCount > maxTotalPinTokens) {

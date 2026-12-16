@@ -19,7 +19,10 @@ import type {
   CategorySectionFlags,
   ExperimentalCategoryId,
 } from "../categories/budget.js";
-import { isCategorySectionEnabled } from "../categories/budget.js";
+import { CONTENT_CAP_TOKENS, isCategorySectionEnabled } from "../categories/budget.js";
+
+/** Default content-only checkpoint cap aligned to the design/26 v3 table (`10,000`). */
+export const DEFAULT_TRIM_CONTENT_CAP_TOKENS = CONTENT_CAP_TOKENS;
 
 export type TrimRowId =
   | "closed-narrative-decay"
@@ -133,16 +136,16 @@ export const TRIM_HIERARCHY: readonly TrimRowDescriptor[] = [
     rule: "Open-episode narrative tightens gently with every instinct core intact.",
   },
   {
-    id: "pin-width-cap",
-    spends: ["pins"],
-    yieldRank: 50,
-    rule: "Verbose pinned constraints are width-capped; the directive itself survives.",
-  },
-  {
     id: "boilerplate-eliminate",
     spends: ["verdicts-boilerplate", "episodes", "handles"],
     yieldRank: 60,
-    rule: "Lifecycle boilerplate eliminates in full before any core is truncated.",
+    rule: "Lifecycle boilerplate eliminates in full before pins are width-capped or any core is truncated.",
+  },
+  {
+    id: "pin-width-cap",
+    spends: ["pins"],
+    yieldRank: 70,
+    rule: "Verbose pinned constraints are paraphrased/width-capped after lifecycle boilerplate elimination; the directive itself survives.",
   },
   {
     id: "hard-clamp",
@@ -175,9 +178,9 @@ function isTrimRowEnabled(
 }
 
 /**
- * The live rows in yield order. With every lane flag and feature flag off this is exactly the
- * pre-scaffolding ladder: closed narrative, boilerplate compression, open narrative, pin width,
- * boilerplate elimination, hard clamp.
+ * The live rows in yield order. With every lane flag and feature flag off this is the
+ * resident ladder: closed narrative, boilerplate compression, open narrative, boilerplate
+ * elimination, pin width, hard clamp.
  */
 export function resolveTrimHierarchy(
   flags?: CategorySectionFlags | undefined,

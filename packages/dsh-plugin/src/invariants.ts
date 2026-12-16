@@ -49,8 +49,11 @@ const SCOPE_RE =
 type Unit =
   | "structural"
   | "slim-manifest"
+  | "session-intent"
   | "instinct"
   | "verbatim-pins"
+  | "state-now"
+  | "reference-anchors"
   | "closed-episode-handle"
   | "open-episode-handle"
   | "open-episode-narrative"
@@ -60,10 +63,23 @@ type Unit =
   | "extra-notes"
   | "working-facts";
 
-/** Verbatim port of `parse_onto`. */
+/** Verbatim port of `parse_onto` with dual-heading macro-frame + legacy compatibility. */
 export function parseOnto(text: string): Array<[Unit, string]> {
   const parts: Array<[Unit, string]> = [];
-  let section: "instincts" | "pins" | "episodes" | "deps" | "nextsteps" | "extranotes" | "workingfacts" | undefined;
+  let section:
+    | "intent"
+    | "standing"
+    | "instincts"
+    | "pins"
+    | "currentstate"
+    | "statenow"
+    | "refanchors"
+    | "episodes"
+    | "deps"
+    | "nextsteps"
+    | "extranotes"
+    | "workingfacts"
+    | undefined;
   let inManifest = false;
   let episodeStatus: "open" | "closed" | undefined;
   for (const line of text.split("\n")) {
@@ -81,17 +97,53 @@ export function parseOnto(text: string): Array<[Unit, string]> {
       parts.push(["structural", line]);
       continue;
     }
-    if (line.startsWith("## Active Instincts")) {
+    if (line.startsWith("## Session Intent")) {
+      section = "intent";
+      episodeStatus = undefined;
+      parts.push(["structural", line]);
+      continue;
+    }
+    if (line.startsWith("## Standing Constraints")) {
+      section = "standing";
+      episodeStatus = undefined;
+      parts.push(["structural", line]);
+      continue;
+    }
+    if (line.startsWith("## Active Instincts") || line.startsWith("### Active Instincts")) {
       section = "instincts";
+      episodeStatus = undefined;
       parts.push(["structural", line]);
       continue;
     }
-    if (line.startsWith("### Pinned Hard Constraints") || line.startsWith("### Episode-scoped Constraints")) {
+    if (
+      line.startsWith("### Pinned Constraints") ||
+      line.startsWith("### Pinned Hard Constraints") ||
+      line.startsWith("### Episode-scoped Constraints")
+    ) {
       section = "pins";
+      episodeStatus = undefined;
       parts.push(["structural", line]);
       continue;
     }
-    if (line.startsWith("## Episodes")) {
+    if (line.startsWith("## Current State")) {
+      section = "currentstate";
+      episodeStatus = undefined;
+      parts.push(["structural", line]);
+      continue;
+    }
+    if (line.startsWith("### State Now")) {
+      section = "statenow";
+      episodeStatus = undefined;
+      parts.push(["structural", line]);
+      continue;
+    }
+    if (line.startsWith("### Reference Anchors")) {
+      section = "refanchors";
+      episodeStatus = undefined;
+      parts.push(["structural", line]);
+      continue;
+    }
+    if (line.startsWith("## Episodes") || line.startsWith("### Episodes")) {
       section = "episodes";
       episodeStatus = undefined;
       parts.push(["structural", line]);
@@ -103,19 +155,19 @@ export function parseOnto(text: string): Array<[Unit, string]> {
       parts.push(["structural", line]);
       continue;
     }
-    if (line.startsWith("### Active Next Steps")) {
+    if (line.startsWith("## Next Steps") || line.startsWith("### Active Next Steps")) {
       section = "nextsteps";
       episodeStatus = undefined;
       parts.push(["structural", line]);
       continue;
     }
-    if (line.startsWith("## Extra Notes")) {
+    if (line.startsWith("## Extra Notes") || line.startsWith("### Extra Notes")) {
       section = "extranotes";
       episodeStatus = undefined;
       parts.push(["structural", line]);
       continue;
     }
-    if (line.startsWith("## Working Facts")) {
+    if (line.startsWith("## Working Facts") || line.startsWith("### Working Facts")) {
       section = "workingfacts";
       episodeStatus = undefined;
       parts.push(["structural", line]);
@@ -130,8 +182,11 @@ export function parseOnto(text: string): Array<[Unit, string]> {
       parts.push(["structural", line]);
       continue;
     }
-    if (section === "instincts") parts.push(["instinct", line]);
+    if (section === "intent") parts.push(["session-intent", line]);
+    else if (section === "instincts") parts.push(["instinct", line]);
     else if (section === "pins") parts.push(["verbatim-pins", line]);
+    else if (section === "statenow") parts.push(["state-now", line]);
+    else if (section === "refanchors") parts.push(["reference-anchors", line]);
     else if (section === "episodes") {
       if (line.startsWith("[Closed stub")) parts.push(["closed-episode-handle", line]);
       else if (episodeStatus === "open") parts.push(["open-episode-narrative", line]);

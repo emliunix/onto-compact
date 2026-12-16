@@ -236,6 +236,25 @@ export interface SerializeCase {
   options?: { homePrefix?: string | undefined; uuidIndex?: UuidEvidenceIndex | undefined };
 }
 
+export const V3_BUDGET_EXPECTED = {
+  cap: 10_000,
+  rows: {
+    "extra-notes": { tokens: 500, evidenceGrade: "provisional", resident: true, yieldRank: 10 },
+    lexicon: { tokens: 0, evidenceGrade: "provisional", resident: false, yieldRank: 11 },
+    "dead-end": { tokens: 0, evidenceGrade: "provisional", resident: false, yieldRank: 12 },
+    "open-loops": { tokens: 0, evidenceGrade: "provisional", resident: false, yieldRank: 13 },
+    "env-facts": { tokens: 0, evidenceGrade: "provisional", resident: false, yieldRank: 14 },
+    "current-state-episodes": { tokens: 1_400, evidenceGrade: "provisional", resident: true, yieldRank: 20 },
+    "verdicts-boilerplate": { tokens: 900, evidenceGrade: "ablation-backed", resident: true, yieldRank: 30 },
+    handles: { tokens: 900, evidenceGrade: "ablation-backed", resident: true, yieldRank: 70 },
+    "working-facts": { tokens: 2_400, evidenceGrade: "provisional", resident: true, yieldRank: 75 },
+    "next-steps": { tokens: 550, evidenceGrade: "provisional", resident: true, yieldRank: 80 },
+    pins: { tokens: 1_000, evidenceGrade: "provisional", resident: true, yieldRank: 85 },
+    verdicts: { tokens: 2_000, evidenceGrade: "ablation-backed", resident: true, yieldRank: 90 },
+    intent: { tokens: 350, evidenceGrade: "density-inferred", resident: true, yieldRank: 95 },
+  },
+} as const;
+
 export function serializeCases(): SerializeCase[] {
   return [
     { name: "simple@6000", manifest: simpleManifest(), cap: 6_000 },

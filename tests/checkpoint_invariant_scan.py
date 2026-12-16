@@ -271,17 +271,46 @@ def parse_onto(text: str) -> list[tuple[str, str]]:
         if line in ("<compacted-summary>", "</compacted-summary>") or line.strip() == "":
             parts.append(("structural", line))
             continue
-        if line.startswith("## Active Instincts"):
-            section = "instincts"
+        if line.startswith("## Session Intent"):
+            section = "intent"
+            episode_status = None
             parts.append(("structural", line))
             continue
-        if line.startswith("### Pinned Hard Constraints") or line.startswith(
-            "### Episode-scoped Constraints"
+        if line.startswith("## Standing Constraints"):
+            section = "standing"
+            episode_status = None
+            parts.append(("structural", line))
+            continue
+        if line.startswith("## Active Instincts") or line.startswith("### Active Instincts"):
+            section = "instincts"
+            episode_status = None
+            parts.append(("structural", line))
+            continue
+        if (
+            line.startswith("### Pinned Constraints")
+            or line.startswith("### Pinned Hard Constraints")
+            or line.startswith("### Episode-scoped Constraints")
         ):
             section = "pins"
+            episode_status = None
             parts.append(("structural", line))
             continue
-        if line.startswith("## Episodes"):
+        if line.startswith("## Current State"):
+            section = "currentstate"
+            episode_status = None
+            parts.append(("structural", line))
+            continue
+        if line.startswith("### State Now"):
+            section = "statenow"
+            episode_status = None
+            parts.append(("structural", line))
+            continue
+        if line.startswith("### Reference Anchors"):
+            section = "refanchors"
+            episode_status = None
+            parts.append(("structural", line))
+            continue
+        if line.startswith("## Episodes") or line.startswith("### Episodes"):
             section = "episodes"
             episode_status = None
             parts.append(("structural", line))
@@ -291,17 +320,17 @@ def parse_onto(text: str) -> list[tuple[str, str]]:
             episode_status = None
             parts.append(("structural", line))
             continue
-        if line.startswith("### Active Next Steps"):
+        if line.startswith("## Next Steps") or line.startswith("### Active Next Steps"):
             section = "nextsteps"
             episode_status = None
             parts.append(("structural", line))
             continue
-        if line.startswith("## Extra Notes"):
+        if line.startswith("## Extra Notes") or line.startswith("### Extra Notes"):
             section = "extranotes"
             episode_status = None
             parts.append(("structural", line))
             continue
-        if line.startswith("## Working Facts"):
+        if line.startswith("## Working Facts") or line.startswith("### Working Facts"):
             section = "workingfacts"
             episode_status = None
             parts.append(("structural", line))
@@ -315,10 +344,16 @@ def parse_onto(text: str) -> list[tuple[str, str]]:
         if re.match(r"^#{2,3} ", line):
             parts.append(("structural", line))
             continue
-        if section == "instincts":
+        if section == "intent":
+            parts.append(("session-intent", line))
+        elif section == "instincts":
             parts.append(("instinct", line))
         elif section == "pins":
             parts.append(("verbatim-pins", line))
+        elif section == "statenow":
+            parts.append(("state-now", line))
+        elif section == "refanchors":
+            parts.append(("reference-anchors", line))
         elif section == "episodes":
             if line.startswith("[Closed stub"):
                 parts.append(("closed-episode-handle", line))

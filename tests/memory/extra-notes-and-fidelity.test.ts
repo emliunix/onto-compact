@@ -151,9 +151,10 @@ describe("extra notes", () => {
       9,
     );
     expect(capped.map((n) => n.id)).toEqual(["NOTE-02"]);
-    expect(resolveMaxExtraNotesTokens(6_000)).toBe(1_080);
-    expect(resolveMaxExtraNotesTokens(2_000)).toBe(360);
-    expect(resolveMaxExtraNotesTokens(6_000, 200)).toBe(200);
+    expect(resolveMaxExtraNotesTokens(10_000)).toBe(500);
+    expect(resolveMaxExtraNotesTokens(30_000)).toBe(1_500);
+    expect(resolveMaxExtraNotesTokens(2_000)).toBe(100);
+    expect(resolveMaxExtraNotesTokens(10_000, 200)).toBe(200);
   });
 
   it("evicts older anchorSeq first on single-turn (turn === 1) tie-breaks regardless of salience", () => {
