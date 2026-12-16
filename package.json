@@ -5,11 +5,15 @@
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "replay": "npm run build && node dist/pipeline/replay.js"
+    "replay": "npm run build && node dist/pipeline/replay.js",
+    "prepack": "npm run build"
   },
   "engines": {
     "node": ">=22"

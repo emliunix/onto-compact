@@ -15,18 +15,18 @@
     "./receipt": "./dist/receipt.js"
   },
   "files": [
-    "dist",
-    "src"
+    "dist"
   ],
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "build": "npm --prefix ../.. run build && tsc -p tsconfig.build.json"
+    "build": "npm --prefix ../.. run build && tsc -p tsconfig.build.json",
+    "prepack": "npm run build"
   },
   "engines": {
     "node": ">=22"
   },
   "dependencies": {
-    "onto-compact": "file:../..",
+    "onto-compact": "0.1.0",
     "deepclause-sdk": "0.0.89"
   },
   "peerDependencies": {

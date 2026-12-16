@@ -806,7 +806,7 @@ export class OntoCompactEngine extends BasicCompactionEngine {
     // `span.shadowedRouteTokenCount` includes DSH's `frameSummary` wrapper while
     // `result.checkpoint.tokenCount` is unframed. If re-serializing the carried-forward manifest
     // does not strictly shrink the unframed body itself, DSH's `framedSummaryTokenCount >=
-    // shadowedRouteTokenCount` check will reject it; fail closed here before `#stash` so no
+    // shadowedRouteTokenCount` check will reject it; fail closed here before `stashCompaction` so no
     // orphaned stash entry, manifest record (P-dsh-05), or receipt is produced.
     if (span.cards.length === 0 && aligned.shadowedSeqs.length === 1 && span.priorCheckpointText !== undefined) {
       const priorBodyTokens = singleCheckpointBodyTokens(events, aligned.shadowedSeqs[0]!);
@@ -891,7 +891,7 @@ export class OntoCompactEngine extends BasicCompactionEngine {
       durationMs: Date.now() - startedAt,
     });
 
-    this.#stash(session, {
+    this.stashCompaction(session, {
       compactionId: result.diagnosticReceipt.compactionId,
       artifact: result.checkpoint.manifestArtifact,
       receipt,
@@ -909,7 +909,7 @@ export class OntoCompactEngine extends BasicCompactionEngine {
     };
   }
 
-  #stash(session: Session, entry: StashedCompaction): void {
+  private readonly stashCompaction = (session: Session, entry: StashedCompaction): void => {
     let map = this.stashed.get(session);
     if (!map) {
       map = new Map();
@@ -919,10 +919,10 @@ export class OntoCompactEngine extends BasicCompactionEngine {
     // Also key by the live bracket when the receipt carries a different id form.
     const liveId = liveCompactionId(session);
     if (liveId.length > 0 && liveId !== entry.compactionId) map.set(liveId, entry);
-  }
+  };
 
   /** Post-commit: exactly one manifest record per compactionId, then the receipt line. */
-  #commitPluginRecords(session: Session, result: CompactionResult | null): void {
+  private readonly commitPluginRecords = (session: Session, result: CompactionResult | null): void => {
     if (result === null) return;
     const compactionId = String(result.compactionId);
     let recorded = this.recorded.get(session);
@@ -951,7 +951,7 @@ export class OntoCompactEngine extends BasicCompactionEngine {
         );
       }
     }
-  }
+  };
 
   override async compactIfNeeded(
     agent: Agent,
@@ -959,7 +959,7 @@ export class OntoCompactEngine extends BasicCompactionEngine {
     signal: AbortSignal,
   ): Promise<CompactionResult | null> {
     const result = await super.compactIfNeeded(agent, trigger, signal);
-    this.#commitPluginRecords(agent.session, result);
+    this.commitPluginRecords(agent.session, result);
     return result;
   }
 
@@ -969,7 +969,7 @@ export class OntoCompactEngine extends BasicCompactionEngine {
     sourceCommandId?: CommandId,
   ): Promise<CompactionResult | null> {
     return super.compactNow(agent, signal, sourceCommandId).then((result) => {
-      this.#commitPluginRecords(agent.session, result);
+      this.commitPluginRecords(agent.session, result);
       return result;
     });
   }
@@ -981,7 +981,7 @@ export class OntoCompactEngine extends BasicCompactionEngine {
     signal?: AbortSignal,
   ): Promise<CompactionResult> {
     const result = await super.compactRegion(start, end, agent, signal);
-    this.#commitPluginRecords(agent.session, result);
+    this.commitPluginRecords(agent.session, result);
     return result;
   }
 }
