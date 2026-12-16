@@ -6,20 +6,33 @@ import { estimateTextTokens, trimAtBoundary } from "../projection/tokens.js";
 import type {
   ArchivedWorkingFact,
   CompactionKnobBudgetProfile,
+  EditStalenessEvent,
   EpisodeRecord,
   EpisodeStatus,
   ReDerivationTier,
   StepCard,
   SurfaceNode,
   WorkingFactCandidatePair,
+  WorkingFactCluster,
+  WorkingFactClusterDecision,
+  WorkingFactClusterMember,
+  WorkingFactConflictPeer,
+  WorkingFactDefeatNote,
   WorkingFactEpistemicStatus,
+  WorkingFactEpistemicTombstone,
   WorkingFactRecord,
   WorkingFactRevisionDecision,
 } from "../types.js";
 import { collapseOneLine, normalizedRuleTokens, sanitizeInline } from "./episodes.js";
 
-/** Bounded number of archived Working Facts kept out-of-band in the slim manifest. */
+/** Bounded number of Class B dormant retired Working Facts kept in the reopen cache. */
 export const MAX_ARCHIVED_WORKING_FACTS = 40;
+/** Bounded number of Class A permanent epistemic tombstones kept out-of-band (design/25). */
+export const MAX_EPISTEMIC_TOMBSTONES = 64;
+/** Bounded number of Class C budget-evicted Working Facts kept out-of-band (design/25). */
+export const MAX_CAPACITY_EVICTED_WORKING_FACTS = 40;
+/** Bounded Class B closed-episode reopen-grace window in compactions (design/25). */
+export const DEFAULT_REOPEN_GRACE_COMPACTIONS = 3;
 /** Default Track 3 Working Facts budget share of `maxCheckpointTokens` (design/17). */
 export const DEFAULT_MAX_WORKING_FACTS_RATIO = 0.30;
 
@@ -224,6 +237,31 @@ export function sanitizePointerLocation(location: string): string {
     .trim();
 }
 
+function sanitizeParenInner(text: string): string {
+  const cleaned = sanitizeInline(text);
+  // Balance parentheses so nested coords like `(0,-1,-5)` stay verbatim while unbalanced parens
+  // can never break trailing `(replaces ...)` / `(CONFLICT: ...)` parsing.
+  let balance = 0;
+  let out = "";
+  for (const ch of cleaned) {
+    if (ch === "(") {
+      balance++;
+      out += ch;
+    } else if (ch === ")") {
+      if (balance > 0) {
+        balance--;
+        out += ch;
+      }
+    } else {
+      out += ch;
+    }
+  }
+  if (balance > 0) {
+    out += ")".repeat(balance);
+  }
+  return out;
+}
+
 /** Format one Track 3 Working Fact line (used identically by serializer and token meter). */
 export function formatWorkingFactLine(fact: WorkingFactRecord): string {
   const tag =
@@ -236,10 +274,22 @@ export function formatWorkingFactLine(fact: WorkingFactRecord): string {
     fact.kind === "pointer"
       ? ` -> ${sanitizePointerLocation(fact.location && fact.location.trim().length > 0 ? fact.location : `seq ${fact.sourceSeq}`)}`
       : "";
+  const conflictPart =
+    fact.conflictWith && fact.conflictWith.length > 0
+      ? ` (CONFLICT: seq ${fact.sourceSeq} vs ${fact.conflictWith
+          .map((p) => `${sanitizeParenInner(p.id)} seq ${p.sourceSeq}`)
+          .join(", ")})`
+      : "";
+  const defeatedPart = fact.defeated
+    ? ` (replaces ${trimAtBoundary(sanitizeParenInner(fact.defeated.defeatedClaim), 60)}: ${trimAtBoundary(
+        sanitizeParenInner(fact.defeated.reason).replace(/:\s+/g, "; "),
+        60,
+      )})`
+    : "";
   const verifyPart = fact.verifyHandle
     ? ` (verify: ${sanitizeInline(fact.verifyHandle)})`
     : "";
-  return `- ${fact.id} ${tag} ${subject} — ${claim}${locPart}${verifyPart}`;
+  return `- ${fact.id} ${tag} ${subject} — ${claim}${locPart}${conflictPart}${defeatedPart}${verifyPart}`;
 }
 
 export function workingFactLineTokens(fact: WorkingFactRecord): number {
@@ -318,23 +368,64 @@ export function isCheapPointerDemotable(fact: WorkingFactRecord): boolean {
   return savedTokens >= MIN_POINTER_DEMOTION_TOKEN_SAVINGS;
 }
 
+export interface MergeWorkingFactsOptions {
+  /** Class A permanent epistemic tombstones carried from prior compaction. */
+  priorEpistemicTombstones?: readonly WorkingFactEpistemicTombstone[];
+  /** Monotonic sequence clock for archival timestamps (`archivedAtSeq`). */
+  currentSeq?: number;
+  /** Bounded Class B reopen-grace window in compactions (`1..3`, default `3`). */
+  reopenGraceCompactions?: number;
+}
+
 export interface MergeWorkingFactsResult {
   active: WorkingFactRecord[];
+  /** Combined view (Class A legacy entries + Class B dormant) for direct unit-test callers. */
   archived: ArchivedWorkingFact[];
+  /** Class A permanent epistemic tombstones (`superseded` / `steered_retire`). */
+  epistemicTombstones: WorkingFactEpistemicTombstone[];
+  /** Class B dormant `retired` facts within the bounded reopen-grace window. */
+  dormant: ArchivedWorkingFact[];
   stats: {
     retired: number;
     superseded: number;
     rematerialized: number;
+    resurrectionBlocked?: number;
+  };
+}
+
+function buildClaimSignature(claim: string): string {
+  return collapseOneLine(claim).toLowerCase();
+}
+
+function toEpistemicTombstone(
+  fact: Pick<WorkingFactRecord, "id" | "subject" | "claim" | "sourceSeq" | "lastConfirmedSeq">,
+  reason: "superseded" | "steered_retire",
+  archivedAtTurn: number,
+  archivedAtSeq: number,
+  supersededBy?: string,
+): WorkingFactEpistemicTombstone {
+  return {
+    id: fact.id,
+    subject: fact.subject,
+    claimSignature: buildClaimSignature(fact.claim),
+    sourceSeq: fact.sourceSeq,
+    reason,
+    ...(supersededBy ? { supersededBy } : {}),
+    archivedAtTurn,
+    archivedAtSeq: Math.max(archivedAtSeq, fact.lastConfirmedSeq ?? fact.sourceSeq),
   };
 }
 
 function toArchivedWorkingFact(
   fact: WorkingFactRecord,
-  state: "superseded" | "retired",
+  state: "superseded" | "retired" | "capacity_evicted",
   archivedAtTurn: number,
   supersededBy?: string,
   reason?: string,
+  archivedAtSeq?: number,
+  reopenGraceRemaining?: number,
 ): ArchivedWorkingFact {
+  const seq = Math.max(archivedAtSeq ?? 0, fact.lastConfirmedSeq ?? fact.sourceSeq);
   return {
     id: fact.id,
     subject: fact.subject,
@@ -350,20 +441,38 @@ function toArchivedWorkingFact(
     ...(supersededBy ? { supersededBy } : {}),
     ...(reason ? { reason } : {}),
     archivedAtTurn,
+    archivedAtSeq: seq,
+    ...(typeof reopenGraceRemaining === "number" ? { reopenGraceRemaining } : {}),
   };
 }
 
+function isTombstonedWorkingFact(
+  subject: string,
+  claim: string,
+  sourceSeq: number,
+  tombstones: readonly WorkingFactEpistemicTombstone[],
+): boolean {
+  const subKey = normalizeFactSubjectKey(subject);
+  const sig = buildClaimSignature(claim);
+  for (const t of tombstones) {
+    if (normalizeFactSubjectKey(t.subject) !== subKey) continue;
+    if (t.claimSignature === sig) return true;
+    if (t.reason === "superseded" && sourceSeq <= t.sourceSeq) return true;
+    if (t.reason === "steered_retire" && sourceSeq <= t.archivedAtSeq) return true;
+  }
+  return false;
+}
+
 /**
- * Graph-governed Track 3 Working Facts lifecycle merge (design/17):
- *   1. Monotonic non-colliding `FACT-NN` ID allocation across active + archived facts.
- *   2. Zero-LLM reopen re-materialization: retired facts whose consumer/producer reopened
- *      re-enter `active` as `kind: "pointer"` (`location ?? "seq <sourceSeq>"`).
- *   3. Subject-keyed dedup & supersession: identical updates refresh `lastConfirmedTurn`;
- *      changed claims on the same canonical `subject` supersede the older fact into `archived`.
- *   4. Producer/consumer decoupling: closing `producedByEpisode` keeps the fact active while
- *      any episode in `activeForEpisodes` is open or any open episode references `subject`.
- *   5. Auto-retirement: when all tracked episodes close and no open episode references `subject`,
- *      move to `archived` with `state: "retired"`.
+ * Graph-governed Track 3 Working Facts lifecycle merge (design/17, design/25):
+ *   1. Monotonic non-colliding `FACT-NN` ID allocation across active + tombstones + dormant.
+ *   2. Strict three-class archive separation:
+ *      - Class A (`epistemicTombstones`): permanent `superseded` / `steered_retire` tombstones
+ *        isolated from reopen caches so tombstoned facts never resurrect.
+ *      - Class B (`dormant` / `archivedWorkingFacts`): closed-episode `retired` facts kept in a
+ *        bounded reopen-grace window (`1..3` compactions) for zero-LLM re-materialization.
+ *   3. Subject-keyed dedup & supersession with monotonic `lastConfirmedSeq` / `archivedAtSeq`.
+ *   4. Producer/consumer decoupling & auto-retirement on consumer closure.
  */
 export function mergeWorkingFacts(
   priorActive: readonly WorkingFactRecord[],
@@ -371,10 +480,21 @@ export function mergeWorkingFacts(
   incoming: readonly WorkingFactRecord[],
   episodes: readonly EpisodeRecord[],
   currentTurn: number,
+  options: MergeWorkingFactsOptions = {},
 ): MergeWorkingFactsResult {
-  const stats = { retired: 0, superseded: 0, rematerialized: 0 };
+  const stats = { retired: 0, superseded: 0, rematerialized: 0, resurrectionBlocked: 0 };
   const usedIds = new Set<string>();
   let maxFactNum = 0;
+
+  const graceCompactions = Math.max(
+    1,
+    Math.min(3, Math.floor(options.reopenGraceCompactions ?? DEFAULT_REOPEN_GRACE_COMPACTIONS)),
+  );
+  const monotoneSeq = Math.max(
+    options.currentSeq ?? 0,
+    ...priorActive.map((f) => Math.max(f.sourceSeq, f.lastConfirmedSeq ?? 0)),
+    ...incoming.map((f) => Math.max(f.sourceSeq, f.lastConfirmedSeq ?? 0)),
+  );
 
   const registerId = (id: string) => {
     usedIds.add(id);
@@ -399,13 +519,49 @@ export function mergeWorkingFacts(
       ...(f.activeForEpisodes ? { activeForEpisodes: [...f.activeForEpisodes] } : {}),
     };
   });
-  const archived: ArchivedWorkingFact[] = [];
+
+  const epistemicTombstones: WorkingFactEpistemicTombstone[] = [];
+  const seenTombstoneIds = new Set<string>();
+  for (const t of options.priorEpistemicTombstones ?? []) {
+    registerId(t.id);
+    seenTombstoneIds.add(`${t.id}|${t.claimSignature}`);
+    epistemicTombstones.push({ ...t });
+  }
+
+  // Partition `priorArchived` strictly: Class A (`superseded` / `steered_retire`) go to
+  // epistemic tombstones (and legacy view); Class B (`retired` closed-episode) go to dormant;
+  // Class C (`capacity_evicted`) never enter reopen cache.
+  const dormant: ArchivedWorkingFact[] = [];
+  const legacyEpistemicArchived: ArchivedWorkingFact[] = [];
   for (const a of priorArchived) {
     registerId(a.id);
-    archived.push({
-      ...a,
-      ...(a.activeForEpisodes ? { activeForEpisodes: [...a.activeForEpisodes] } : {}),
-    });
+    if (a.state === "superseded" || a.reason === "steered_retire") {
+      const reason: "superseded" | "steered_retire" =
+        a.reason === "steered_retire" ? "steered_retire" : "superseded";
+      const sig = buildClaimSignature(a.claim);
+      if (!seenTombstoneIds.has(`${a.id}|${sig}`)) {
+        seenTombstoneIds.add(`${a.id}|${sig}`);
+        epistemicTombstones.push({
+          id: a.id,
+          subject: a.subject,
+          claimSignature: sig,
+          sourceSeq: a.sourceSeq,
+          reason,
+          ...(a.supersededBy ? { supersededBy: a.supersededBy } : {}),
+          archivedAtTurn: a.archivedAtTurn,
+          archivedAtSeq: a.archivedAtSeq ?? a.sourceSeq,
+        });
+      }
+      legacyEpistemicArchived.push({
+        ...a,
+        ...(a.activeForEpisodes ? { activeForEpisodes: [...a.activeForEpisodes] } : {}),
+      });
+    } else if (a.state === "retired" && a.reason !== "capacity_evicted") {
+      dormant.push({
+        ...a,
+        ...(a.activeForEpisodes ? { activeForEpisodes: [...a.activeForEpisodes] } : {}),
+      });
+    }
   }
 
   const episodeStatusMap = new Map<string, EpisodeStatus>(
@@ -413,20 +569,20 @@ export function mergeWorkingFacts(
   );
   const openEpisodes = episodes.filter((ep) => ep.status === "open");
 
-  // Step 1: Zero-LLM reopen re-materialization from retired archive.
-  const remainingArchived: ArchivedWorkingFact[] = [];
-  for (const arch of archived) {
+  // Step 1: Zero-LLM reopen re-materialization from Class B dormant cache (bounded grace window).
+  const remainingDormant: ArchivedWorkingFact[] = [];
+  for (const arch of dormant) {
+    if (isTombstonedWorkingFact(arch.subject, arch.claim, arch.sourceSeq, epistemicTombstones)) {
+      stats.resurrectionBlocked++;
+      continue;
+    }
     const consumerOpen = (arch.activeForEpisodes ?? []).some(
       (id) => episodeStatusMap.get(id) === "open",
     );
     const producerOpen =
       arch.producedByEpisode !== undefined &&
       episodeStatusMap.get(arch.producedByEpisode) === "open";
-    if (
-      arch.state === "retired" &&
-      arch.reason !== "steered_retire" &&
-      (consumerOpen || producerOpen)
-    ) {
+    if (consumerOpen || producerOpen) {
       const subKey = normalizeFactSubjectKey(arch.subject);
       const alreadyActive = active.some(
         (f) => normalizeFactSubjectKey(f.subject) === subKey,
@@ -448,21 +604,33 @@ export function mergeWorkingFacts(
             ? { activeForEpisodes: [...arch.activeForEpisodes] }
             : {}),
           lastConfirmedTurn: currentTurn,
+          lastConfirmedSeq: Math.max(arch.sourceSeq, options.currentSeq ?? arch.sourceSeq),
         });
         stats.rematerialized++;
         continue;
       }
     }
-    remainingArchived.push(arch);
+    const nextGrace = (arch.reopenGraceRemaining ?? graceCompactions) - 1;
+    if (nextGrace > 0) {
+      remainingDormant.push({
+        ...arch,
+        reopenGraceRemaining: nextGrace,
+      });
+    }
   }
-  archived.length = 0;
-  archived.push(...remainingArchived);
+  dormant.length = 0;
+  dormant.push(...remainingDormant);
 
-  // Step 2: Merge / supersede incoming facts by explicit `supersedesId` or canonical subject.
+  // Step 2: Merge / supersede incoming facts by explicit `supersedesId` or canonical subject,
+  // blocking resurrection of Class A tombstoned claims.
   for (const rawInc of incoming) {
     const subject = sanitizeFactSubject(rawInc.subject);
     const claim = collapseOneLine(rawInc.claim);
     if (!subject || !claim) continue;
+    if (isTombstonedWorkingFact(subject, claim, rawInc.sourceSeq, epistemicTombstones)) {
+      stats.resurrectionBlocked++;
+      continue;
+    }
     const subKey = normalizeFactSubjectKey(subject);
     const location =
       rawInc.location && rawInc.location.trim().length > 0
@@ -489,13 +657,24 @@ export function mergeWorkingFacts(
         rawInc.id !== "FACT-00" && /^FACT-\d+$/.test(rawInc.id) && !usedIds.has(rawInc.id)
           ? (registerId(rawInc.id), rawInc.id)
           : allocateFactId();
-      archived.unshift(toArchivedWorkingFact(prev, "superseded", currentTurn, assignedId));
+      const archSeq = Math.max(monotoneSeq, prev.lastConfirmedSeq ?? prev.sourceSeq, incomingConfirmedSeq);
+      epistemicTombstones.unshift(
+        toEpistemicTombstone(prev, "superseded", currentTurn, archSeq, assignedId),
+      );
+      legacyEpistemicArchived.unshift(
+        toArchivedWorkingFact(prev, "superseded", currentTurn, assignedId, "superseded", archSeq),
+      );
       stats.superseded++;
 
       let extraConsumers: readonly string[] | undefined;
       if (matchIdx >= 0 && matchIdx !== explicitIdx) {
         const dupSubject = active[matchIdx]!;
-        archived.unshift(toArchivedWorkingFact(dupSubject, "superseded", currentTurn, assignedId));
+        epistemicTombstones.unshift(
+          toEpistemicTombstone(dupSubject, "superseded", currentTurn, archSeq, assignedId),
+        );
+        legacyEpistemicArchived.unshift(
+          toArchivedWorkingFact(dupSubject, "superseded", currentTurn, assignedId, "superseded", archSeq),
+        );
         stats.superseded++;
         extraConsumers = dupSubject.activeForEpisodes;
       }
@@ -588,9 +767,15 @@ export function mergeWorkingFacts(
         continue;
       }
 
-      // Subject-keyed supersession: allocate a fresh monotonic ID and archive the older record.
+      // Subject-keyed supersession: allocate a fresh monotonic ID and tombstone the older record.
       const newId = allocateFactId();
-      archived.unshift(toArchivedWorkingFact(prev, "superseded", currentTurn, newId));
+      const archSeq = Math.max(monotoneSeq, prev.lastConfirmedSeq ?? prev.sourceSeq, incomingConfirmedSeq);
+      epistemicTombstones.unshift(
+        toEpistemicTombstone(prev, "superseded", currentTurn, archSeq, newId),
+      );
+      legacyEpistemicArchived.unshift(
+        toArchivedWorkingFact(prev, "superseded", currentTurn, newId, "superseded", archSeq),
+      );
       stats.superseded++;
       const nextConsumers =
         rawInc.activeForEpisodes && rawInc.activeForEpisodes.length > 0
@@ -649,7 +834,7 @@ export function mergeWorkingFacts(
     });
   }
 
-  // Step 3: Producer/consumer decoupling & auto-retirement on consumer closure.
+  // Step 3: Producer/consumer decoupling & auto-retirement into Class B dormant reopen-grace.
   const survivingActive: WorkingFactRecord[] = [];
   for (const fact of active) {
     const consumerIds = (fact.activeForEpisodes ?? []).filter((id) => id.trim().length > 0);
@@ -669,16 +854,36 @@ export function mergeWorkingFacts(
       episodeReferencesSubject(ep, fact.subject),
     );
     if (allTrackedClosed && !producerOpen && !anyOpenRefsSubject) {
-      archived.unshift(toArchivedWorkingFact(fact, "retired", currentTurn));
+      const archSeq = Math.max(monotoneSeq, fact.lastConfirmedSeq ?? fact.sourceSeq);
+      dormant.unshift(
+        toArchivedWorkingFact(
+          fact,
+          "retired",
+          currentTurn,
+          undefined,
+          "episode_closed",
+          archSeq,
+          graceCompactions,
+        ),
+      );
       stats.retired++;
     } else {
       survivingActive.push(fact);
     }
   }
 
+  const boundedTombstones = epistemicTombstones.slice(0, MAX_EPISTEMIC_TOMBSTONES);
+  const boundedDormant = dormant.slice(0, MAX_ARCHIVED_WORKING_FACTS);
+  const boundedArchived = [
+    ...legacyEpistemicArchived.slice(0, MAX_EPISTEMIC_TOMBSTONES),
+    ...boundedDormant,
+  ];
+
   return {
     active: survivingActive,
-    archived: archived.slice(0, MAX_ARCHIVED_WORKING_FACTS),
+    archived: boundedArchived,
+    epistemicTombstones: boundedTombstones,
+    dormant: boundedDormant,
     stats,
   };
 }
@@ -737,12 +942,13 @@ function isLossySameSubjectReemission(
 export function remapSteeredFactIds(
   ids: readonly string[] | undefined,
   activeIds: ReadonlySet<string>,
-  archived: readonly ArchivedWorkingFact[],
+  archived: ReadonlyArray<{ id: string; supersededBy?: string; state?: string; reason?: string }>,
 ): Set<string> | undefined {
   if (!ids || ids.length === 0 || activeIds.size === 0) return undefined;
   const supersededNext = new Map<string, string>();
   for (const entry of archived) {
-    if (entry.state === "superseded" && entry.supersededBy && !supersededNext.has(entry.id)) {
+    const isSuperseded = entry.state === "superseded" || entry.reason === "superseded";
+    if (isSuperseded && entry.supersededBy && !supersededNext.has(entry.id)) {
       supersededNext.set(entry.id, entry.supersededBy);
     }
   }
@@ -764,34 +970,56 @@ export function remapSteeredFactIds(
 }
 
 /**
- * Retire Working Facts explicitly requested by clamped `T2-Steer` `retireFactIds` (design/19).
- * Moves matched active facts into `archived` with `state: "retired"` and `reason: "steered_retire"`.
+ * Retire Working Facts explicitly requested by clamped `T2-Steer` `retireFactIds` (design/19, design/25).
+ * Records matched facts into Class A `epistemicTombstones` (`reason: "steered_retire"`) separated
+ * from Class B dormant reopen caches so steered retirements never resurrect.
  */
 export function applySteeredWorkingFactRetirements(
   active: readonly WorkingFactRecord[],
   archived: readonly ArchivedWorkingFact[],
   retireFactIds: readonly string[],
   currentTurn: number,
+  options: {
+    priorEpistemicTombstones?: readonly WorkingFactEpistemicTombstone[];
+    currentSeq?: number;
+  } = {},
 ): {
   active: WorkingFactRecord[];
   archived: ArchivedWorkingFact[];
+  dormant: ArchivedWorkingFact[];
+  epistemicTombstones: WorkingFactEpistemicTombstone[];
   retiredCount: number;
 } {
+  const baseTombstones = (options.priorEpistemicTombstones ?? []).map((t) => ({ ...t }));
+  const baseDormant = archived
+    .filter((a) => a.state === "retired" && a.reason !== "steered_retire" && a.reason !== "capacity_evicted")
+    .map((a) => ({ ...a }));
   if (retireFactIds.length === 0 || active.length === 0) {
     return {
       active: active.map((f) => ({ ...f })),
       archived: archived.map((a) => ({ ...a })),
+      dormant: baseDormant.slice(0, MAX_ARCHIVED_WORKING_FACTS),
+      epistemicTombstones: baseTombstones.slice(0, MAX_EPISTEMIC_TOMBSTONES),
       retiredCount: 0,
     };
   }
   const retireSet = new Set(retireFactIds);
   const nextActive: WorkingFactRecord[] = [];
   const nextArchived: ArchivedWorkingFact[] = archived.map((a) => ({ ...a }));
+  const nextTombstones = baseTombstones;
+  const monotoneSeq = Math.max(
+    options.currentSeq ?? 0,
+    ...active.map((f) => Math.max(f.sourceSeq, f.lastConfirmedSeq ?? 0)),
+  );
   let retiredCount = 0;
   for (const fact of active) {
     if (retireSet.has(fact.id)) {
+      const archSeq = Math.max(monotoneSeq, fact.lastConfirmedSeq ?? fact.sourceSeq);
+      nextTombstones.unshift(
+        toEpistemicTombstone(fact, "steered_retire", currentTurn, archSeq),
+      );
       nextArchived.unshift(
-        toArchivedWorkingFact(fact, "retired", currentTurn, undefined, "steered_retire"),
+        toArchivedWorkingFact(fact, "retired", currentTurn, undefined, "steered_retire", archSeq),
       );
       retiredCount++;
     } else {
@@ -801,6 +1029,8 @@ export function applySteeredWorkingFactRetirements(
   return {
     active: nextActive,
     archived: nextArchived.slice(0, MAX_ARCHIVED_WORKING_FACTS),
+    dormant: baseDormant.slice(0, MAX_ARCHIVED_WORKING_FACTS),
+    epistemicTombstones: nextTombstones.slice(0, MAX_EPISTEMIC_TOMBSTONES),
     retiredCount,
   };
 }
@@ -1309,6 +1539,733 @@ export function applyWorkingFactBeliefRevision(
     active: nextActive,
     archived: nextArchived.slice(0, MAX_ARCHIVED_WORKING_FACTS),
     archivedCount,
+  };
+}
+
+function effectiveFactSeq(fact: Pick<WorkingFactRecord, "sourceSeq" | "lastConfirmedSeq">): number {
+  return Math.max(fact.sourceSeq, fact.lastConfirmedSeq ?? 0);
+}
+
+function extractFactPathsAndSymbols(fact: WorkingFactRecord): {
+  paths: Set<string>;
+  basenames: Set<string>;
+  symbols: Set<string>;
+} {
+  const paths = new Set<string>();
+  const basenames = new Set<string>();
+  const symbols = new Set<string>();
+  const text = `${fact.subject} ${fact.claim}${fact.location ? ` ${fact.location}` : ""}`;
+  for (const m of text.matchAll(/\/(?:[\w.+-]+\/)+[\w.+-]+/g)) {
+    const cleaned = m[0].replace(/[.,;:]+$/, "").toLowerCase();
+    if (cleaned.length >= 4) {
+      paths.add(cleaned);
+      const base = cleaned.slice(cleaned.lastIndexOf("/") + 1);
+      if (base.length >= 3) basenames.add(base);
+    }
+  }
+  const feat = extractFactBlockingFeatures(fact);
+  for (const s of feat.specific) {
+    if (s.startsWith("sym:")) symbols.add(s.slice(4));
+  }
+  return { paths, basenames, symbols };
+}
+
+function findStalenessWitnessForFact(
+  fact: WorkingFactRecord,
+  maxClusterSeq: number,
+  editWitnesses: readonly EditStalenessEvent[],
+): EditStalenessEvent | undefined {
+  if (editWitnesses.length === 0) return undefined;
+  const factSeq = effectiveFactSeq(fact);
+  if (factSeq >= maxClusterSeq) return undefined;
+  const { paths, basenames, symbols } = extractFactPathsAndSymbols(fact);
+  if (paths.size === 0 && basenames.size === 0 && symbols.size === 0) return undefined;
+
+  let latestMatch: EditStalenessEvent | undefined;
+  for (const ev of editWitnesses) {
+    if (ev.seq <= factSeq || ev.seq > maxClusterSeq) continue;
+    const pathHit = ev.paths.some((p) => {
+      const low = p.toLowerCase();
+      if (paths.has(low) || basenames.has(low)) return true;
+      const base = low.includes("/") ? low.slice(low.lastIndexOf("/") + 1) : low;
+      return basenames.has(base);
+    });
+    const symHit = !pathHit && ev.symbols.some((s) => symbols.has(s.toLowerCase()));
+    if (pathHit || symHit) {
+      if (!latestMatch || ev.seq >= latestMatch.seq) {
+        latestMatch = ev;
+      }
+    }
+  }
+  return latestMatch;
+}
+
+/**
+ * Union-find connected-component clustering over inverted-blocking candidate pairs (`design/25`).
+ * Independent of candidate-pair iteration order; sorts members chronologically by `seq` and
+ * attaches deterministic edit-staleness flags from span mutation witnesses.
+ */
+export function buildWorkingFactClusters(
+  facts: readonly WorkingFactRecord[],
+  pairs: readonly WorkingFactCandidatePair[],
+  editWitnesses: readonly EditStalenessEvent[] = [],
+): WorkingFactCluster[] {
+  if (facts.length < 2 || pairs.length === 0) return [];
+  const factById = new Map<string, WorkingFactRecord>();
+  for (const f of facts) factById.set(f.id, f);
+
+  const parent = new Map<string, string>();
+  const find = (id: string): string => {
+    let curr = id;
+    while ((parent.get(curr) ?? curr) !== curr) {
+      curr = parent.get(curr)!;
+    }
+    let node = id;
+    while ((parent.get(node) ?? node) !== node) {
+      const next = parent.get(node)!;
+      parent.set(node, curr);
+      node = next;
+    }
+    return curr;
+  };
+  const unite = (a: string, b: string): void => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra === rb) return;
+    if (ra.localeCompare(rb) <= 0) parent.set(rb, ra);
+    else parent.set(ra, rb);
+  };
+
+  const validPairs: WorkingFactCandidatePair[] = [];
+  for (const pair of pairs) {
+    if (pair.olderId === pair.newerId) continue;
+    if (!factById.has(pair.olderId) || !factById.has(pair.newerId)) continue;
+    if (!parent.has(pair.olderId)) parent.set(pair.olderId, pair.olderId);
+    if (!parent.has(pair.newerId)) parent.set(pair.newerId, pair.newerId);
+    unite(pair.olderId, pair.newerId);
+    validPairs.push(pair);
+  }
+
+  const componentIds = new Map<string, string[]>();
+  for (const id of parent.keys()) {
+    const root = find(id);
+    const list = componentIds.get(root) ?? [];
+    list.push(id);
+    componentIds.set(root, list);
+  }
+
+  const pairsByRoot = new Map<string, WorkingFactCandidatePair[]>();
+  for (const pair of validPairs) {
+    const root = find(pair.olderId);
+    const list = pairsByRoot.get(root) ?? [];
+    list.push(pair);
+    pairsByRoot.set(root, list);
+  }
+
+  const clusters: WorkingFactCluster[] = [];
+  for (const [root, ids] of componentIds) {
+    if (ids.length < 2) continue;
+    const compFacts = ids
+      .map((id) => factById.get(id)!)
+      .sort(
+        (a, b) =>
+          effectiveFactSeq(a) - effectiveFactSeq(b) ||
+          a.sourceSeq - b.sourceSeq ||
+          a.id.localeCompare(b.id),
+      );
+    const maxClusterSeq = compFacts.reduce((m, f) => Math.max(m, effectiveFactSeq(f)), 0);
+    const members: WorkingFactClusterMember[] = compFacts.map((fact) => {
+      const witness = findStalenessWitnessForFact(fact, maxClusterSeq, editWitnesses);
+      return {
+        fact,
+        editStale: witness !== undefined,
+        ...(witness !== undefined
+          ? { staleWitnessSeq: witness.seq, staleWitnessSummary: witness.summary }
+          : {}),
+      };
+    });
+    const sortedIds = [...ids].sort((a, b) => a.localeCompare(b));
+    const compPairs = [...(pairsByRoot.get(root) ?? [])].sort(
+      (a, b) => a.olderId.localeCompare(b.olderId) || a.newerId.localeCompare(b.newerId),
+    );
+    clusters.push({
+      clusterId: `CL-${sortedIds[0]}`,
+      members,
+      pairs: compPairs,
+    });
+  }
+
+  clusters.sort((a, b) => a.clusterId.localeCompare(b.clusterId));
+  return clusters;
+}
+
+const SIGNED_NUMERIC_LITERAL_RE = /-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|0x[0-9a-f]+/gi;
+const POLARITY_TOKEN_RE =
+  /\b(?:not|never|no|disable|disabled|enable|enabled|true|false|fail|failed|pass|passed|absent|missing)\b/gi;
+
+function extractSignedNumericSet(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of text.matchAll(SIGNED_NUMERIC_LITERAL_RE)) {
+    const raw = m[0].toLowerCase();
+    if (raw.startsWith("0x")) {
+      out.add(raw.replace(/^0x0+(?=[0-9a-f])/, "0x"));
+    } else {
+      const n = Number(raw);
+      out.add(Number.isFinite(n) ? String(n) : raw);
+    }
+  }
+  return out;
+}
+
+function isSubsetSet(small: ReadonlySet<string>, large: ReadonlySet<string>): boolean {
+  for (const item of small) {
+    if (!large.has(item)) return false;
+  }
+  return true;
+}
+
+function locatorSpecificityScore(location: string | undefined): number {
+  if (!location || location.trim().length === 0) return 0;
+  const trimmed = location.trim();
+  if (/^seq\s+\d+/i.test(trimmed)) return 1;
+  if (URI_SCHEME_RE.test(trimmed)) return 5;
+  if (trimmed.includes("/") && /:\d+/.test(trimmed)) return 4;
+  if (trimmed.includes("/")) return 3;
+  return 2;
+}
+
+function chooseBestLocator(a: string | undefined, b: string | undefined): string | undefined {
+  const sa = locatorSpecificityScore(a);
+  const sb = locatorSpecificityScore(b);
+  if (sa === 0 && sb === 0) return undefined;
+  if (sb > sa) return b;
+  if (sa > sb) return a;
+  return (b?.length ?? 0) > (a?.length ?? 0) ? b : a;
+}
+
+const CLAIM_DUP_SHORT_STOPWORDS = new Set([
+  ...WF_BLOCKER_STOPWORDS,
+  "the", "and", "for", "are", "but", "use", "via", "per", "set", "get", "has", "was", "all",
+]);
+
+function extractClaimContentTokens(claim: string): Set<string> {
+  const out = new Set<string>();
+  const add = (raw: string) => {
+    const low = raw.toLowerCase();
+    if (low.length < 3 || CLAIM_DUP_SHORT_STOPWORDS.has(low) || /^\d+$/.test(low)) return;
+    out.add(low);
+  };
+  for (const m of claim.matchAll(/[a-zA-Z0-9_]+/g)) {
+    const tok = m[0];
+    add(tok);
+    if (tok.includes("_")) {
+      for (const part of tok.split("_")) add(part);
+    }
+    const camelSplit = tok.replace(/([a-z0-9])([A-Z])/g, "$1 $2");
+    if (camelSplit !== tok) {
+      for (const part of camelSplit.split(/\s+/)) add(part);
+    }
+  }
+  return out;
+}
+
+function areDeterministicDuplicateOrSubset(a: WorkingFactRecord, b: WorkingFactRecord): boolean {
+  if ((a.epistemicStatus === "falsified") !== (b.epistemicStatus === "falsified")) {
+    return false;
+  }
+  if (
+    a.verifyHandle &&
+    b.verifyHandle &&
+    collapseOneLine(a.verifyHandle).toLowerCase() !== collapseOneLine(b.verifyHandle).toLowerCase()
+  ) {
+    return false;
+  }
+  const normA = collapseOneLine(a.claim).toLowerCase();
+  const normB = collapseOneLine(b.claim).toLowerCase();
+  if (normA === normB) return true;
+
+  const polA = new Set((normA.match(POLARITY_TOKEN_RE) ?? []).map((t) => t.toLowerCase()));
+  const polB = new Set((normB.match(POLARITY_TOKEN_RE) ?? []).map((t) => t.toLowerCase()));
+  if (polA.size !== polB.size || !isSubsetSet(polA, polB)) {
+    return false;
+  }
+
+  const numsA = extractSignedNumericSet(a.claim);
+  const numsB = extractSignedNumericSet(b.claim);
+  const aNumsInB = isSubsetSet(numsA, numsB);
+  const bNumsInA = isSubsetSet(numsB, numsA);
+  if (!aNumsInB && !bNumsInA) return false;
+
+  const toksA = extractClaimContentTokens(a.claim);
+  const toksB = extractClaimContentTokens(b.claim);
+  if (toksA.size === 0 || toksB.size === 0) return false;
+
+  const aToksInB = isSubsetSet(toksA, toksB);
+  const bToksInA = isSubsetSet(toksB, toksA);
+  if (aToksInB && aNumsInB) return true;
+  if (bToksInA && bNumsInA) return true;
+
+  // Allow near-identical subset claims where >= 85% of smaller token set overlaps AND numbers match.
+  if (aNumsInB && bNumsInA) {
+    const inter = setIntersectionSize(toksA, toksB);
+    const minSize = Math.min(toksA.size, toksB.size);
+    if (inter >= 2 && inter / minSize >= 0.85) return true;
+  }
+  return false;
+}
+
+function fuseDuplicatePair(
+  a: WorkingFactRecord,
+  b: WorkingFactRecord,
+  currentTurn: number,
+): { survivor: WorkingFactRecord; loser: WorkingFactRecord } {
+  const aLen = collapseOneLine(a.claim).length;
+  const bLen = collapseOneLine(b.claim).length;
+  const aNums = extractSignedNumericSet(a.claim).size;
+  const bNums = extractSignedNumericSet(b.claim).size;
+  const aEp = EPISTEMIC_STATUS_SCORE[a.epistemicStatus] ?? 1;
+  const bEp = EPISTEMIC_STATUS_SCORE[b.epistemicStatus] ?? 1;
+  const aSeq = effectiveFactSeq(a);
+  const bSeq = effectiveFactSeq(b);
+
+  let primary = a;
+  let secondary = b;
+  // Prefer strict superset claim, then higher epistemic status, then value over pointer, then newer seq.
+  if (bNums > aNums || (bNums === aNums && bLen > aLen)) {
+    primary = b;
+    secondary = a;
+  } else if (aNums === bNums && aLen === bLen) {
+    if (bEp > aEp) {
+      primary = b;
+      secondary = a;
+    } else if (aEp === bEp) {
+      if (a.kind !== b.kind && b.kind === "value") {
+        primary = b;
+        secondary = a;
+      } else if (a.kind === b.kind && (bSeq > aSeq || (bSeq === aSeq && b.id.localeCompare(a.id) > 0))) {
+        primary = b;
+        secondary = a;
+      }
+    }
+  }
+
+  const bestEpistemic = aEp >= bEp ? a.epistemicStatus : b.epistemicStatus;
+  const bestKind = a.kind === "value" || b.kind === "value" ? "value" : "pointer";
+  const bestLoc = chooseBestLocator(primary.location, secondary.location);
+  const bestSeq = Math.max(aSeq, bSeq);
+  const bestTierRank = Math.max(
+    a.reDerivationTier ? REDERIVATION_TIER_RANK[a.reDerivationTier] : 0,
+    b.reDerivationTier ? REDERIVATION_TIER_RANK[b.reDerivationTier] : 0,
+  );
+  const bestTier: ReDerivationTier | undefined =
+    bestTierRank === 3 ? "high" : bestTierRank === 2 ? "medium" : bestTierRank === 1 ? "low" : undefined;
+  const fusedEpisodes = [
+    ...new Set([
+      ...(primary.activeForEpisodes ?? []),
+      ...(secondary.activeForEpisodes ?? []),
+      ...(secondary.producedByEpisode && secondary.producedByEpisode.trim().length > 0
+        ? [secondary.producedByEpisode]
+        : []),
+    ]),
+  ];
+  const verifyHandle = primary.verifyHandle ?? secondary.verifyHandle;
+
+  const survivor: WorkingFactRecord = {
+    ...primary,
+    kind: bestKind,
+    epistemicStatus: bestEpistemic,
+    ...(bestLoc !== undefined ? { location: bestLoc } : {}),
+    ...(verifyHandle !== undefined ? { verifyHandle } : {}),
+    ...(bestTier !== undefined ? { reDerivationTier: bestTier } : {}),
+    ...(fusedEpisodes.length > 0 || primary.activeForEpisodes !== undefined
+      ? { activeForEpisodes: fusedEpisodes }
+      : {}),
+    lastConfirmedTurn: Math.max(currentTurn, a.lastConfirmedTurn, b.lastConfirmedTurn),
+    lastConfirmedSeq: bestSeq,
+  };
+  return { survivor, loser: secondary };
+}
+
+export interface CollapseClusterDuplicatesResult {
+  cluster: WorkingFactCluster;
+  tombstones: WorkingFactEpistemicTombstone[];
+  archived: ArchivedWorkingFact[];
+  collapsedCount: number;
+}
+
+/**
+ * Deterministic duplicate/subset collapse inside a connected Working-Fact cluster (`design/25`)
+ * ahead of listwise JEV adjudication: fuses `activeForEpisodes`, best dereferenceable locator,
+ * highest epistemic status, and latest `lastConfirmedSeq`.
+ */
+export function collapseClusterDuplicates(
+  cluster: WorkingFactCluster,
+  currentTurn: number,
+  currentSeq?: number,
+): CollapseClusterDuplicatesResult {
+  if (cluster.members.length < 2) {
+    return { cluster, tombstones: [], archived: [], collapsedCount: 0 };
+  }
+  const ordered = [...cluster.members].sort(
+    (a, b) =>
+      effectiveFactSeq(a.fact) - effectiveFactSeq(b.fact) ||
+      a.fact.sourceSeq - b.fact.sourceSeq ||
+      a.fact.id.localeCompare(b.fact.id),
+  );
+  const surviving: WorkingFactClusterMember[] = [];
+  const tombstones: WorkingFactEpistemicTombstone[] = [];
+  const archived: ArchivedWorkingFact[] = [];
+  const monotoneSeq = Math.max(
+    currentSeq ?? 0,
+    ...ordered.map((m) => effectiveFactSeq(m.fact)),
+  );
+  let collapsedCount = 0;
+
+  for (const incomingMember of ordered) {
+    let absorbed = false;
+    for (let i = 0; i < surviving.length; i++) {
+      const existingMember = surviving[i]!;
+      if (!areDeterministicDuplicateOrSubset(existingMember.fact, incomingMember.fact)) {
+        continue;
+      }
+      const { survivor, loser } = fuseDuplicatePair(
+        existingMember.fact,
+        incomingMember.fact,
+        currentTurn,
+      );
+      const archSeq = Math.max(monotoneSeq, effectiveFactSeq(survivor), effectiveFactSeq(loser));
+      tombstones.push(
+        toEpistemicTombstone(loser, "superseded", currentTurn, archSeq, survivor.id),
+      );
+      archived.push(
+        toArchivedWorkingFact(loser, "superseded", currentTurn, survivor.id, "superseded", archSeq),
+      );
+      const survivorWasIncoming = survivor.id === incomingMember.fact.id;
+      const editStale = survivorWasIncoming ? incomingMember.editStale : existingMember.editStale;
+      const staleWitnessSeq = survivorWasIncoming
+        ? incomingMember.staleWitnessSeq
+        : existingMember.staleWitnessSeq;
+      const staleWitnessSummary = survivorWasIncoming
+        ? incomingMember.staleWitnessSummary
+        : existingMember.staleWitnessSummary;
+      surviving[i] = {
+        fact: survivor,
+        editStale,
+        ...(staleWitnessSeq !== undefined ? { staleWitnessSeq } : {}),
+        ...(staleWitnessSummary !== undefined ? { staleWitnessSummary } : {}),
+      };
+      collapsedCount++;
+      absorbed = true;
+      break;
+    }
+    if (!absorbed) {
+      surviving.push({
+        ...incomingMember,
+        fact: {
+          ...incomingMember.fact,
+          ...(incomingMember.fact.activeForEpisodes
+            ? { activeForEpisodes: [...incomingMember.fact.activeForEpisodes] }
+            : {}),
+        },
+      });
+    }
+  }
+
+  surviving.sort(
+    (a, b) =>
+      effectiveFactSeq(a.fact) - effectiveFactSeq(b.fact) ||
+      a.fact.sourceSeq - b.fact.sourceSeq ||
+      a.fact.id.localeCompare(b.fact.id),
+  );
+  const survivingIds = new Set(surviving.map((m) => m.fact.id));
+  const nextPairs = cluster.pairs.filter(
+    (p) => survivingIds.has(p.olderId) && survivingIds.has(p.newerId),
+  );
+  return {
+    cluster: {
+      clusterId: cluster.clusterId,
+      members: surviving,
+      pairs: nextPairs,
+    },
+    tombstones,
+    archived,
+    collapsedCount,
+  };
+}
+
+export interface ApplyWorkingFactClusterRevisionResult {
+  active: WorkingFactRecord[];
+  archived: ArchivedWorkingFact[];
+  epistemicTombstones: WorkingFactEpistemicTombstone[];
+  archivedCount: number;
+}
+
+function pickEntrenchedVerifiedMember(
+  members: readonly WorkingFactClusterMember[],
+): WorkingFactClusterMember | undefined {
+  const entrenched = members.filter(
+    (m) =>
+      !m.editStale &&
+      (m.fact.epistemicStatus === "verified" || m.fact.epistemicStatus === "measured"),
+  );
+  if (entrenched.length === 0) return undefined;
+  entrenched.sort((a, b) => {
+    const epDiff =
+      (EPISTEMIC_STATUS_SCORE[b.fact.epistemicStatus] ?? 1) -
+      (EPISTEMIC_STATUS_SCORE[a.fact.epistemicStatus] ?? 1);
+    if (epDiff !== 0) return epDiff;
+    return effectiveFactSeq(b.fact) - effectiveFactSeq(a.fact) || a.fact.id.localeCompare(b.fact.id);
+  });
+  return entrenched[0];
+}
+
+function buildContrastiveDefeatNote(
+  losers: readonly WorkingFactClusterMember[],
+  baseReason: string | undefined,
+): WorkingFactDefeatNote | undefined {
+  const measuredOrVerifiedLosers = losers.filter(
+    (m) => m.fact.epistemicStatus === "verified" || m.fact.epistemicStatus === "measured",
+  );
+  if (measuredOrVerifiedLosers.length === 0) return undefined;
+  const primaryLoser = [...measuredOrVerifiedLosers].sort((a, b) => {
+    const epDiff =
+      (EPISTEMIC_STATUS_SCORE[b.fact.epistemicStatus] ?? 1) -
+      (EPISTEMIC_STATUS_SCORE[a.fact.epistemicStatus] ?? 1);
+    if (epDiff !== 0) return epDiff;
+    return effectiveFactSeq(b.fact) - effectiveFactSeq(a.fact);
+  })[0]!;
+  const reason =
+    primaryLoser.staleWitnessSeq !== undefined
+      ? `stale after edit at seq ${primaryLoser.staleWitnessSeq}`
+      : baseReason && baseReason.trim().length > 0
+        ? baseReason.trim()
+        : `superseded by newer ${primaryLoser.fact.epistemicStatus === "verified" ? "verification" : "measurement"}`;
+  return {
+    defeatedClaim: trimAtBoundary(collapseOneLine(primaryLoser.fact.claim), 60),
+    reason: trimAtBoundary(collapseOneLine(reason), 60),
+    defeatedId: primaryLoser.fact.id,
+    defeatedSeq: primaryLoser.fact.sourceSeq,
+  };
+}
+
+/**
+ * Apply one cluster-level Working-Fact revision outcome (`design/25`) after duplicate collapse:
+ *   - Enforces the `hypothesis` entrenchment guard against unedited `verified`/`measured` claims
+ *   - Fuses `activeForEpisodes` onto resolved winners and attaches contrastive `defeated` notes
+ *     when a winner overturns a `measured` or `verified` claim
+ *   - Annotates paired `conflictWith` metadata on `unresolved_conflict`
+ *   - Records defeated claims in Class A `epistemicTombstones` with monotonic `archivedAtSeq`.
+ */
+export function applyWorkingFactClusterRevision(
+  active: readonly WorkingFactRecord[],
+  archived: readonly ArchivedWorkingFact[],
+  tombstones: readonly WorkingFactEpistemicTombstone[],
+  cluster: WorkingFactCluster,
+  decision: WorkingFactClusterDecision,
+  currentTurn: number,
+  currentSeq?: number,
+): ApplyWorkingFactClusterRevisionResult {
+  const activeMap = new Map<string, WorkingFactRecord>();
+  for (const f of active) {
+    activeMap.set(f.id, {
+      ...f,
+      ...(f.activeForEpisodes ? { activeForEpisodes: [...f.activeForEpisodes] } : {}),
+    });
+  }
+  const nextArchived = archived.map((a) => ({
+    ...a,
+    ...(a.activeForEpisodes ? { activeForEpisodes: [...a.activeForEpisodes] } : {}),
+  }));
+  const nextTombstones = tombstones.map((t) => ({ ...t }));
+
+  // Update active members from any prior duplicate collapse first.
+  const clusterMembers: WorkingFactClusterMember[] = [];
+  for (const m of cluster.members) {
+    const live = activeMap.get(m.fact.id);
+    if (live) {
+      const mergedMember: WorkingFactRecord = {
+        ...live,
+        ...m.fact,
+      };
+      activeMap.set(m.fact.id, mergedMember);
+      clusterMembers.push({ ...m, fact: mergedMember });
+    }
+  }
+  if (clusterMembers.length < 2) {
+    return {
+      active: active.map((f) => activeMap.get(f.id)).filter((f): f is WorkingFactRecord => f !== undefined),
+      archived: nextArchived.slice(0, MAX_ARCHIVED_WORKING_FACTS),
+      epistemicTombstones: nextTombstones.slice(0, MAX_EPISTEMIC_TOMBSTONES),
+      archivedCount: 0,
+    };
+  }
+
+  if (
+    !Number.isFinite(decision.confidence) ||
+    decision.confidence < BELIEF_REVISION_CONFIDENCE_FLOOR ||
+    decision.outcome === "orthogonal_siblings"
+  ) {
+    return {
+      active: active.map((f) => activeMap.get(f.id)).filter((f): f is WorkingFactRecord => f !== undefined),
+      archived: nextArchived.slice(0, MAX_ARCHIVED_WORKING_FACTS),
+      epistemicTombstones: nextTombstones.slice(0, MAX_EPISTEMIC_TOMBSTONES),
+      archivedCount: 0,
+    };
+  }
+
+  if (decision.outcome === "unresolved_conflict") {
+    for (const member of clusterMembers) {
+      const peers: WorkingFactConflictPeer[] = clusterMembers
+        .filter((other) => other.fact.id !== member.fact.id)
+        .map((other) => ({ id: other.fact.id, sourceSeq: other.fact.sourceSeq }));
+      const updated: WorkingFactRecord = { ...member.fact, conflictWith: peers };
+      delete updated.defeated;
+      activeMap.set(member.fact.id, updated);
+    }
+    return {
+      active: active.map((f) => activeMap.get(f.id)).filter((f): f is WorkingFactRecord => f !== undefined),
+      archived: nextArchived.slice(0, MAX_ARCHIVED_WORKING_FACTS),
+      epistemicTombstones: nextTombstones.slice(0, MAX_EPISTEMIC_TOMBSTONES),
+      archivedCount: 0,
+    };
+  }
+
+  // `single_winner` with `hypothesis` entrenchment guard.
+  let winnerMember =
+    clusterMembers.find((m) => m.fact.id === decision.winnerId) ??
+    [...clusterMembers].sort(
+      (a, b) =>
+        Number(a.editStale) - Number(b.editStale) ||
+        (EPISTEMIC_STATUS_SCORE[b.fact.epistemicStatus] ?? 1) -
+          (EPISTEMIC_STATUS_SCORE[a.fact.epistemicStatus] ?? 1) ||
+        effectiveFactSeq(b.fact) - effectiveFactSeq(a.fact),
+    )[0]!;
+  let defeatReason = decision.defeatReason;
+  if (winnerMember.fact.epistemicStatus === "hypothesis") {
+    const entrenched = pickEntrenchedVerifiedMember(clusterMembers);
+    if (entrenched && entrenched.fact.id !== winnerMember.fact.id) {
+      winnerMember = entrenched;
+      defeatReason = "entrenched verified claim";
+    }
+  }
+
+  const losers = clusterMembers.filter((m) => m.fact.id !== winnerMember.fact.id);
+  const fusedEpisodes = [
+    ...new Set([
+      ...(winnerMember.fact.activeForEpisodes ?? []),
+      ...losers.flatMap((l) => [
+        ...(l.fact.activeForEpisodes ?? []),
+        ...(l.fact.producedByEpisode && l.fact.producedByEpisode.trim().length > 0
+          ? [l.fact.producedByEpisode]
+          : []),
+      ]),
+    ]),
+  ];
+  const defeatedNote = buildContrastiveDefeatNote(losers, defeatReason);
+  const nextWinner: WorkingFactRecord = {
+    ...winnerMember.fact,
+    ...(fusedEpisodes.length > 0 || winnerMember.fact.activeForEpisodes !== undefined
+      ? { activeForEpisodes: fusedEpisodes }
+      : {}),
+    ...(defeatedNote ? { defeated: defeatedNote } : {}),
+  };
+  if (!defeatedNote) delete nextWinner.defeated;
+  delete nextWinner.conflictWith;
+  activeMap.set(nextWinner.id, nextWinner);
+
+  const monotoneSeq = Math.max(
+    currentSeq ?? 0,
+    effectiveFactSeq(nextWinner),
+    ...losers.map((l) => effectiveFactSeq(l.fact)),
+  );
+  let archivedCount = 0;
+  for (const loser of losers) {
+    activeMap.delete(loser.fact.id);
+    const archSeq = Math.max(monotoneSeq, effectiveFactSeq(loser.fact));
+    nextTombstones.unshift(
+      toEpistemicTombstone(loser.fact, "superseded", currentTurn, archSeq, nextWinner.id),
+    );
+    archivedCount++;
+  }
+
+  return {
+    active: active.map((f) => activeMap.get(f.id)).filter((f): f is WorkingFactRecord => f !== undefined),
+    archived: nextArchived.slice(0, MAX_ARCHIVED_WORKING_FACTS),
+    epistemicTombstones: nextTombstones.slice(0, MAX_EPISTEMIC_TOMBSTONES),
+    archivedCount,
+  };
+}
+
+/**
+ * Convenience batch applier for cluster-first Working-Fact revision (`design/25`): applies
+ * pre-collapsed duplicate tombstones and all cluster adjudication decisions in sequence.
+ */
+export function applyWorkingFactClusterRevisions(
+  active: readonly WorkingFactRecord[],
+  archived: readonly ArchivedWorkingFact[],
+  tombstones: readonly WorkingFactEpistemicTombstone[],
+  entries: ReadonlyArray<{
+    cluster: WorkingFactCluster;
+    decision?: WorkingFactClusterDecision;
+    collapsedTombstones?: readonly WorkingFactEpistemicTombstone[];
+    collapsedArchived?: readonly ArchivedWorkingFact[];
+  }>,
+  currentTurn: number,
+  currentSeq?: number,
+): ApplyWorkingFactClusterRevisionResult {
+  let currActive = active.map((f) => ({
+    ...f,
+    ...(f.activeForEpisodes ? { activeForEpisodes: [...f.activeForEpisodes] } : {}),
+  }));
+  let currArchived = archived.map((a) => ({
+    ...a,
+    ...(a.activeForEpisodes ? { activeForEpisodes: [...a.activeForEpisodes] } : {}),
+  }));
+  let currTombstones = tombstones.map((t) => ({ ...t }));
+  let totalArchivedCount = 0;
+
+  for (const entry of entries) {
+    if (entry.collapsedTombstones && entry.collapsedTombstones.length > 0) {
+      const collapsedIds = new Set(entry.collapsedTombstones.map((t) => t.id));
+      currActive = currActive.filter((f) => !collapsedIds.has(f.id));
+      for (const member of entry.cluster.members) {
+        const idx = currActive.findIndex((f) => f.id === member.fact.id);
+        if (idx >= 0) currActive[idx] = { ...member.fact };
+      }
+      currTombstones = [...entry.collapsedTombstones, ...currTombstones].slice(
+        0,
+        MAX_EPISTEMIC_TOMBSTONES,
+      );
+      if (entry.collapsedArchived && entry.collapsedArchived.length > 0) {
+        currArchived = [...entry.collapsedArchived, ...currArchived].slice(
+          0,
+          MAX_ARCHIVED_WORKING_FACTS,
+        );
+      }
+      totalArchivedCount += entry.collapsedTombstones.length;
+    }
+    if (entry.decision) {
+      const res = applyWorkingFactClusterRevision(
+        currActive,
+        currArchived,
+        currTombstones,
+        entry.cluster,
+        entry.decision,
+        currentTurn,
+        currentSeq,
+      );
+      currActive = res.active;
+      currArchived = res.archived;
+      currTombstones = res.epistemicTombstones;
+      totalArchivedCount += res.archivedCount;
+    }
+  }
+
+  return {
+    active: currActive,
+    archived: currArchived,
+    epistemicTombstones: currTombstones,
+    archivedCount: totalArchivedCount,
   };
 }
 

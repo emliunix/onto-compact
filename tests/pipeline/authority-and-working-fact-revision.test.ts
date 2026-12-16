@@ -11,7 +11,10 @@ import type { JudgeBackend, JudgeBackendRequest, JudgeBackendResponse } from "de
 import { describe, expect, it } from "vitest";
 
 import { serializeCheckpoint } from "../../src/memory/index.js";
-import { OntoCompactOrchestrator } from "../../src/pipeline/orchestrator.js";
+import {
+  extractEditStalenessWitnesses,
+  OntoCompactOrchestrator,
+} from "../../src/pipeline/orchestrator.js";
 import {
   buildColdPass2EpisodePrompt,
   buildColdPass2InstinctPrompt,
@@ -358,14 +361,19 @@ describe("design/18 pipeline integration", () => {
       async complete(req: JudgeBackendRequest): Promise<JudgeBackendResponse> {
         return {
           answers: req.questions.map((q) => {
-            if (q.id.startsWith("wf_rev__")) {
-              revisionAsked.push(q.id);
-              const isSphere = q.id.includes("FACT-01");
+            if (q.id.startsWith("wf_cluster__")) {
+              const stateFacts = ((req.state as Record<string, unknown>)["facts"] as Array<Record<string, unknown>>) ?? [];
+              for (const f of stateFacts) {
+                revisionAsked.push(String(f["id"] ?? ""));
+              }
+              const winner = stateFacts.find((f) => String(f["claim"] ?? "").includes("(0,-0.5,-5)"));
               return {
                 id: q.id,
                 kind: "choose" as const,
-                value: isSphere ? "contradicts" : "independent",
-                confidence: isSphere ? 0.92 : 0.9,
+                value: winner
+                  ? `single_winner__${String(winner["id"])}__newer_verification`
+                  : "orthogonal_siblings",
+                confidence: 0.92,
                 basis: "calibrated" as const,
               };
             }
@@ -455,18 +463,23 @@ describe("design/18 pipeline integration", () => {
     expect(listedPrior.length).toBeLessThanOrEqual(30);
     expect(listedPrior.length).toBeGreaterThan(0);
 
-    // Blocked JEV belief revision collapsed FACT-01 ((0,-1,-5)) in favor of newer (0,-0.5,-5)
-    expect(revisionAsked.some((id) => id.includes("FACT-01"))).toBe(true);
+    // Blocked cluster JEV belief revision collapsed FACT-01 ((0,-1,-5)) in favor of newer (0,-0.5,-5)
+    // and preserved a contrastive defeat clause + Class A epistemic tombstone.
+    expect(revisionAsked.some((id) => id === "FACT-01")).toBe(true);
     expect(res.diagnosticReceipt.probeActivity?.workingFactsBeliefRevisionCalls).toBe(1);
     expect(res.diagnosticReceipt.probeActivity?.workingFactsBeliefArchived).toBe(1);
     const activeFacts = res.checkpoint.manifest.workingFacts ?? [];
     expect(activeFacts.some((f) => f.id === "FACT-01")).toBe(false);
-    expect(activeFacts.some((f) => f.claim.includes("(0,-0.5,-5)"))).toBe(true);
-    // Explicit supersedesId archived FACT-02 directly
+    const winnerFact = activeFacts.find((f) => f.claim.includes("(0,-0.5,-5)"));
+    expect(winnerFact).toBeDefined();
+    expect(winnerFact?.defeated).toBeDefined();
+    expect(res.checkpoint.renderedText).toContain("replaces sphere_center=(0,-1,-5)");
+    // Explicit supersedesId archived FACT-02 directly into Class A epistemicTombstones
     expect(activeFacts.some((f) => f.id === "FACT-02")).toBe(false);
     expect(activeFacts.some((f) => f.claim.includes("fov=45.00"))).toBe(true);
-    expect(res.checkpoint.manifest.archivedWorkingFacts?.some((a) => a.id === "FACT-01" && a.state === "superseded")).toBe(true);
-    expect(res.checkpoint.manifest.archivedWorkingFacts?.some((a) => a.id === "FACT-02" && a.state === "superseded")).toBe(true);
+    expect(res.checkpoint.manifest.epistemicTombstones?.some((a) => a.id === "FACT-01" && a.reason === "superseded")).toBe(true);
+    expect(res.checkpoint.manifest.epistemicTombstones?.some((a) => a.id === "FACT-02" && a.reason === "superseded")).toBe(true);
+    expect(res.checkpoint.manifest.archivedWorkingFacts).toBeUndefined();
     // Fabricated literal drop surfaced on probeActivity.workingFactsLintDrops
     expect(res.diagnosticReceipt.probeActivity?.workingFactsLintDropped).toBe(1);
     expect(res.diagnosticReceipt.probeActivity?.workingFactsLintDrops).toEqual([
@@ -657,5 +670,212 @@ describe("design/18 pipeline integration", () => {
     const demotedSrc = facts.filter((f) => f.subject.startsWith("/app/render.c:") && f.kind === "pointer");
     expect(demotedSrc.length).toBeGreaterThanOrEqual(1);
     expect(res.diagnosticReceipt.probeActivity?.workingFactsDemotedToPointer).toBeGreaterThanOrEqual(1);
+  });
+
+  it("extracts edit-staleness witnesses from span edits, resolves 3-fact cluster in 1 call before eviction, and renders unresolved_conflict markers", async () => {
+    const priorFacts: WorkingFactRecord[] = [
+      {
+        id: "FACT-01",
+        subject: "/app/scene.c:step",
+        kind: "value",
+        claim: "ray_step=0.05 in /app/scene.c",
+        location: "/app/scene.c:10",
+        epistemicStatus: "measured",
+        sourceSeq: 15,
+        producedByEpisode: "ep-render",
+        activeForEpisodes: ["ep-render"],
+        lastConfirmedTurn: 1,
+      },
+      {
+        id: "FACT-02",
+        subject: "net:timeout_a",
+        kind: "value",
+        claim: "retry_budget=3 on worker_pool",
+        epistemicStatus: "measured",
+        sourceSeq: 18,
+        producedByEpisode: "ep-render",
+        activeForEpisodes: ["ep-render"],
+        lastConfirmedTurn: 1,
+      },
+    ];
+    const priorManifest: CheckpointManifest = {
+      schemaVersion: 2,
+      episodes: [
+        {
+          id: "ep-render",
+          title: "Scene Tuning",
+          status: "open",
+          summary: "Tuning /app/scene.c and worker_pool.",
+          anchors: ["/app/scene.c"],
+          seqRanges: [{ start: 1, end: 25 }],
+          lastUpdatedTurn: 1,
+        },
+      ],
+      instincts: [],
+      pinnedConstraints: [],
+      workingFacts: priorFacts,
+    };
+    const priorCkpt = serializeCheckpoint(priorManifest, 6_000, {
+      workingFacts: true,
+      maxWorkingFactsTokens: 2_400,
+    });
+
+    const editCard = makeCard("T01-S05", 1, 5, 50, 55, {
+      assistantText: "Edited /app/scene.c to reduce ray_step and observed new retry_budget=5 on worker_pool.",
+      toolCalls: [
+        {
+          seq: 50,
+          callId: "c50",
+          name: "edit",
+          argsPreview: '{"file_path":"/app/scene.c"}',
+          rawArguments: '{"file_path":"/app/scene.c","old_string":"0.05","new_string":"0.01"}',
+        },
+      ],
+      toolOutputs: [
+        {
+          seq: 52,
+          callId: "c50",
+          toolName: "edit",
+          isError: false,
+          preview: "Updated /app/scene.c",
+          fullText: "Updated /app/scene.c ray_step=0.01 and retry_budget=5 on worker_pool",
+          tokenCount: 15,
+        },
+      ],
+    });
+    const witnesses = extractEditStalenessWitnesses([editCard]);
+    expect(witnesses).toHaveLength(1);
+    expect(witnesses[0]!.paths).toContain("/app/scene.c");
+    expect(witnesses[0]!.seq).toBe(50);
+
+    const span = makeSpan([editCard], {
+      priorCheckpointText: priorCkpt.renderedText,
+      priorCheckpointManifest: priorCkpt.manifestArtifact,
+    });
+
+    const clusterStates: Array<Record<string, unknown>> = [];
+    const judge: JudgeBackend = {
+      id: "design25-cluster-judge",
+      capabilities: {
+        calibrated: true,
+        probability: true,
+        confidence: true,
+        independentQuestions: true,
+        batch: true,
+        structuredCriteria: true,
+        maxQuestions: 128,
+        maxOptions: 255,
+        maxLevels: 10,
+        stateTokenBudget: 32_000,
+      },
+      async complete(req: JudgeBackendRequest): Promise<JudgeBackendResponse> {
+        return {
+          answers: req.questions.map((q) => {
+            if (q.id.startsWith("wf_cluster__")) {
+              const stateObj = req.state as Record<string, unknown>;
+              clusterStates.push(stateObj);
+              const facts = (stateObj["facts"] as Array<Record<string, unknown>>) ?? [];
+              const hasRay = facts.some((f) => String(f["claim"] ?? "").includes("ray_step"));
+              if (hasRay) {
+                const newest = facts[facts.length - 1]!;
+                return {
+                  id: q.id,
+                  kind: "choose" as const,
+                  value: `single_winner__${String(newest["id"])}__post_edit_update`,
+                  confidence: 0.93,
+                  basis: "calibrated" as const,
+                };
+              }
+              return {
+                id: q.id,
+                kind: "choose" as const,
+                value: "unresolved_conflict",
+                confidence: 0.88,
+                basis: "calibrated" as const,
+              };
+            }
+            if (q.kind === "rate") {
+              return { id: q.id, kind: "rate" as const, value: "high", levelIndex: 3, score: 0.75, confidence: 0.9, basis: "calibrated" as const };
+            }
+            if (q.kind === "choose") {
+              return { id: q.id, kind: "choose" as const, value: "ep-render", confidence: 0.9, basis: "calibrated" as const };
+            }
+            return { id: q.id, kind: "verify" as const, probability: 0.1, confidence: 0.9, basis: "calibrated" as const };
+          }),
+        };
+      },
+    };
+
+    const llm: LlmClient = {
+      async generate(req: LlmGenerateRequest): Promise<LlmGenerateResponse> {
+        if (req.purpose === "pass0-cold") {
+          return {
+            text: JSON.stringify({
+              episodes: [{ id: "ep-render", title: "Scene Tuning", inclusionCriteria: "Scene", status: "open" }],
+              priorEpisodeUpdates: [],
+              instinctGuidance: "",
+            }),
+          };
+        }
+        if (req.purpose === "pass2-episode") {
+          return {
+            text: JSON.stringify({
+              title: "Scene Tuning",
+              status: "open",
+              summary: "Edited /app/scene.c ray_step and observed retry_budget=5.",
+              anchors: ["/app/scene.c"],
+              workingFacts: [
+                {
+                  subject: "scene:ray_step_updated",
+                  kind: "value",
+                  claim: "ray_step=0.01 in /app/scene.c",
+                  location: "/app/scene.c:10",
+                  epistemicStatus: "derived",
+                  sourceSeq: 52,
+                  producedByEpisode: "ep-render",
+                },
+                {
+                  subject: "net:timeout_b",
+                  kind: "value",
+                  claim: "retry_budget=5 on worker_pool",
+                  epistemicStatus: "measured",
+                  sourceSeq: 52,
+                  producedByEpisode: "ep-render",
+                },
+              ],
+            }),
+          };
+        }
+        return { text: JSON.stringify({ instincts: [] }) };
+      },
+    };
+
+    const orch = new OntoCompactOrchestrator({
+      policy: { workingFacts: true, maxWorkingFactsTokens: 2_400 },
+      judgeBackend: judge,
+      primaryLlm: llm,
+      coldLlm: llm,
+    });
+    const res = await orch.compact(span, { cacheState: "cold" });
+
+    expect(clusterStates).toHaveLength(2);
+    const rayCluster = clusterStates.find((s) =>
+      ((s["facts"] as Array<Record<string, unknown>>) ?? []).some((f) => String(f["claim"]).includes("ray_step")),
+    )!;
+    const rayFacts = rayCluster["facts"] as Array<Record<string, unknown>>;
+    expect(rayFacts[0]).toMatchObject({ id: "FACT-01", editStale: true, staleWitnessSeq: 50 });
+    expect(rayFacts[1]).toMatchObject({ epistemicStatus: "derived", editStale: false });
+
+    const finalFacts = res.checkpoint.manifest.workingFacts ?? [];
+    expect(finalFacts.some((f) => f.id === "FACT-01")).toBe(false);
+    const rayWinner = finalFacts.find((f) => f.claim.includes("ray_step=0.01"))!;
+    expect(rayWinner.defeated?.reason).toContain("stale after edit at seq 50");
+    expect(res.checkpoint.renderedText).toContain("replaces ray_step=0.05 in /app/scene.c: stale after edit at seq 50");
+
+    // Unresolved conflict kept BOTH competing retry_budget claims with CONFLICT + seq anchors
+    const timeoutFacts = finalFacts.filter((f) => f.claim.includes("retry_budget="));
+    expect(timeoutFacts).toHaveLength(2);
+    expect(res.checkpoint.renderedText).toContain("(CONFLICT: seq 18 vs");
+    expect(res.checkpoint.renderedText).toContain("(CONFLICT: seq 52 vs");
   });
 });

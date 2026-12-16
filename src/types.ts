@@ -702,6 +702,8 @@ export interface InstinctRecord {
   anchorSeq?: number;
   provisional?: boolean;
   lastConfirmedTurn: number;
+  /** Monotonic confirmation sequence clock for single-turn recency ordering (design/25). */
+  lastConfirmedSeq?: number;
   category?: string;
   /**
    * M2 anti-dogma: applicability precondition / scope boundary. The recorded premise the
@@ -746,6 +748,10 @@ export interface SupersededInstinctAudit {
   supersededBy?: string;
   evidenceSeq?: number;
   supersededAtTurn: number;
+  /** Monotonic retirement sequence clock (design/25). */
+  supersededAtSeq?: number;
+  /** Last confirmed sequence clock carried by the retired instinct (design/25). */
+  lastConfirmedSeq?: number;
 }
 
 export type PinnedConstraintScope = "global" | "episode";
@@ -805,6 +811,22 @@ export interface WorkingFactRecord {
   lastConfirmedTurn: number;
   /** Monotonic event-seq clock updated on refresh/confirmation (design/18). */
   lastConfirmedSeq?: number;
+  /** Contrastive defeat rationale when this winner overturned a measured/verified claim (design/25). */
+  defeated?: WorkingFactDefeatNote;
+  /** Paired competing claims when cluster revision yields `unresolved_conflict` (design/25). */
+  conflictWith?: WorkingFactConflictPeer[];
+}
+
+export interface WorkingFactDefeatNote {
+  defeatedClaim: string;
+  reason: string;
+  defeatedId?: string;
+  defeatedSeq?: number;
+}
+
+export interface WorkingFactConflictPeer {
+  id: string;
+  sourceSeq: number;
 }
 
 export interface SlimWorkingFactMeta {
@@ -821,6 +843,8 @@ export interface SlimWorkingFactMeta {
   reDerivationTier?: ReDerivationTier;
   lastConfirmedTurn: number;
   lastConfirmedSeq?: number;
+  defeated?: WorkingFactDefeatNote;
+  conflictWith?: WorkingFactConflictPeer[];
 }
 
 /** Bounded provenance-lint drop summary emitted on diagnostic receipts (design/18). */
@@ -891,7 +915,63 @@ export interface WorkingFactBeliefRevisionResult {
   usage?: JevUsageStats;
 }
 
-/** Out-of-band archived Working Fact (superseded or retired on consumer closure); never rendered unless reopened. */
+/** Deterministic mutation witness extracted from span tool calls/outputs (design/25). */
+export interface EditStalenessEvent {
+  seq: number;
+  toolName: string;
+  paths: string[];
+  symbols: string[];
+  summary: string;
+}
+
+export interface WorkingFactClusterMember {
+  fact: WorkingFactRecord;
+  editStale: boolean;
+  staleWitnessSeq?: number;
+  staleWitnessSummary?: string;
+}
+
+export interface WorkingFactCluster {
+  clusterId: string;
+  members: WorkingFactClusterMember[];
+  pairs: WorkingFactCandidatePair[];
+}
+
+export type WorkingFactClusterOutcome =
+  | "single_winner"
+  | "unresolved_conflict"
+  | "orthogonal_siblings";
+
+export interface WorkingFactClusterDecision {
+  clusterId: string;
+  outcome: WorkingFactClusterOutcome;
+  winnerId?: string;
+  defeatReason?: string;
+  confidence: number;
+}
+
+export interface WorkingFactClusterRevisionResult {
+  decisions: WorkingFactClusterDecision[];
+  calls: number;
+  questions: number;
+  latencyMs: number;
+  clustersConsidered: number;
+  usage?: JevUsageStats;
+}
+
+/** Class A permanent epistemic tombstone (`superseded` or `steered_retire`), isolated from reopen cache (design/25). */
+export interface WorkingFactEpistemicTombstone {
+  id: string;
+  subject: string;
+  claimSignature: string;
+  sourceSeq: number;
+  reason: "superseded" | "steered_retire";
+  supersededBy?: string;
+  archivedAtTurn: number;
+  archivedAtSeq: number;
+}
+
+/** Out-of-band archived Working Fact (Class B dormant reopen-grace or Class C capacity eviction). */
 export interface ArchivedWorkingFact {
   id: string;
   subject: string;
@@ -901,11 +981,15 @@ export interface ArchivedWorkingFact {
   sourceSeq: number;
   producedByEpisode?: string;
   activeForEpisodes?: string[];
-  state: "superseded" | "retired";
+  state: "superseded" | "retired" | "capacity_evicted";
   supersededBy?: string;
-  /** Optional retirement reason (e.g. `"steered_retire"` under design/19). */
+  /** Retirement/eviction reason (e.g. `"episode_closed"`, `"steered_retire"`, `"capacity_evicted"`). */
   reason?: string;
   archivedAtTurn: number;
+  /** Monotonic archival sequence clock (design/25). */
+  archivedAtSeq?: number;
+  /** Remaining closed-episode compactions in the bounded Class B reopen-grace window (1..3). */
+  reopenGraceRemaining?: number;
 }
 
 /**
@@ -953,8 +1037,12 @@ export interface CheckpointManifest {
    * Omitted when empty so a default manifest is byte-identical.
    */
   workingFacts?: WorkingFactRecord[];
-  /** Out-of-band archived (superseded/retired) Working Facts for audit and reopen re-materialization. */
+  /** Class A permanent epistemic tombstones (`superseded` / `steered_retire`), separate from reopen cache (design/25). */
+  epistemicTombstones?: WorkingFactEpistemicTombstone[];
+  /** Class B dormant retired Working Facts in bounded reopen-grace window for zero-LLM reopen re-materialization. */
   archivedWorkingFacts?: ArchivedWorkingFact[];
+  /** Class C budget-evicted Working Facts (`capacity_evicted`) distinct from epistemic falsification (design/25). */
+  capacityEvictedWorkingFacts?: ArchivedWorkingFact[];
 }
 
 export interface SlimEpisodeMeta {
@@ -977,6 +1065,7 @@ export interface SlimInstinctMeta {
   anchorSeq?: number;
   provisional?: boolean;
   lastConfirmedTurn: number;
+  lastConfirmedSeq?: number;
   category?: string;
   /** M2 metadata-only lifecycle fields (prose lives solely in the Markdown body). */
   narrowedCount?: number;
@@ -1017,8 +1106,12 @@ export interface SlimCheckpointManifest {
   extraNotes?: SlimExtraNoteMeta[];
   /** Metadata for `## Working Facts` (design/17). Omitted when empty. */
   workingFacts?: SlimWorkingFactMeta[];
-  /** Out-of-band archived Working Facts for audit and zero-LLM reopen re-materialization. */
+  /** Class A permanent epistemic tombstones (`superseded` / `steered_retire`), separate from reopen cache (design/25). */
+  epistemicTombstones?: WorkingFactEpistemicTombstone[];
+  /** Class B dormant retired Working Facts for zero-LLM reopen re-materialization. */
   archivedWorkingFacts?: ArchivedWorkingFact[];
+  /** Class C budget-evicted Working Facts (`capacity_evicted`) distinct from epistemic falsification (design/25). */
+  capacityEvictedWorkingFacts?: ArchivedWorkingFact[];
 }
 
 /**

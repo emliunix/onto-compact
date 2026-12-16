@@ -286,6 +286,15 @@ export function mergeInstinctPair(
   } else {
     delete merged.provisional;
   }
+  const eConfirmedSeq = existing.lastConfirmedSeq ?? existing.anchorSeq;
+  const cConfirmedSeq = candidate.lastConfirmedSeq ?? candidate.anchorSeq;
+  const mergedConfirmedSeq =
+    eConfirmedSeq !== undefined && cConfirmedSeq !== undefined
+      ? Math.max(eConfirmedSeq, cConfirmedSeq)
+      : (eConfirmedSeq ?? cConfirmedSeq);
+  if (mergedConfirmedSeq !== undefined) {
+    merged.lastConfirmedSeq = mergedConfirmedSeq;
+  }
   if (primary.category ?? existing.category ?? candidate.category) {
     merged.category = (primary.category ?? existing.category ?? candidate.category)!;
   }
@@ -417,7 +426,12 @@ function isDuplicateOf(existing: InstinctRecord, candidate: InstinctRecord): boo
   return combSim >= 0.55 && reflexesCompatible(existing.reflex, candidate.reflex) && (tSim >= 0.2 || tOverlap >= 0.34);
 }
 
-function toAuditEntry(inst: InstinctRecord, decision: SupersessionDecision, currentTurn: number): SupersededInstinctAudit {
+function toAuditEntry(
+  inst: InstinctRecord,
+  decision: SupersessionDecision,
+  currentTurn: number,
+  currentSeq?: number,
+): SupersededInstinctAudit {
   const entry: SupersededInstinctAudit = {
     id: inst.id,
     trigger: trimAtBoundary(collapseOneLine(inst.trigger), 72),
@@ -427,16 +441,24 @@ function toAuditEntry(inst: InstinctRecord, decision: SupersessionDecision, curr
   const by = decision.supersededBy ?? (decision.evidenceSeq !== undefined ? `seq ${decision.evidenceSeq}` : undefined);
   if (by) entry.supersededBy = by;
   if (decision.evidenceSeq !== undefined) entry.evidenceSeq = decision.evidenceSeq;
+  const atSeq = decision.evidenceSeq ?? currentSeq ?? inst.lastConfirmedSeq ?? inst.anchorSeq;
+  if (atSeq !== undefined && Number.isFinite(atSeq)) entry.supersededAtSeq = atSeq;
+  const confirmedSeq = inst.lastConfirmedSeq ?? inst.anchorSeq;
+  if (confirmedSeq !== undefined && Number.isFinite(confirmedSeq)) {
+    entry.lastConfirmedSeq = confirmedSeq;
+  }
   return entry;
 }
 
 function isResurrectionOfSuperseded(candidate: InstinctRecord, audit: readonly SupersededInstinctAudit[]): boolean {
+  const candidateSeq = candidate.lastConfirmedSeq ?? candidate.anchorSeq;
   for (const entry of audit) {
     if (entry.anchorSeq !== undefined && candidate.anchorSeq === entry.anchorSeq) return true;
+    const retirementSeq = entry.evidenceSeq ?? entry.supersededAtSeq;
     if (
-      candidate.anchorSeq !== undefined &&
-      entry.evidenceSeq !== undefined &&
-      candidate.anchorSeq < entry.evidenceSeq &&
+      candidateSeq !== undefined &&
+      retirementSeq !== undefined &&
+      candidateSeq < retirementSeq &&
       triggerSimilarity(entry.trigger, candidate.trigger) >= 0.8
     ) {
       return true;
@@ -474,21 +496,34 @@ function seqInRanges(seq: number | undefined, ranges: readonly SeqRange[] | unde
  * uniqueness among siblings. Closed-only evidence is demoted, but never below a durable
  * owner / privacy / pin rule. Provisional instincts always rank into the lowest band.
  */
+function effectiveInstinctSeq(inst: InstinctRecord): number | undefined {
+  const anchor =
+    inst.anchorSeq !== undefined && Number.isFinite(inst.anchorSeq) ? inst.anchorSeq : undefined;
+  const confirmed =
+    inst.lastConfirmedSeq !== undefined && Number.isFinite(inst.lastConfirmedSeq)
+      ? inst.lastConfirmedSeq
+      : undefined;
+  if (anchor !== undefined && confirmed !== undefined) return Math.max(anchor, confirmed);
+  return confirmed ?? anchor;
+}
+
 export function instinctSeverityScore(inst: InstinctRecord, ctx: InstinctSeverityContext): number {
   const turnRecency = (5 * inst.lastConfirmedTurn) / Math.max(1, ctx.maxTurn);
   let seqRecency = 0;
-  if (inst.anchorSeq !== undefined && Number.isFinite(inst.anchorSeq)) {
-    let minSeq = inst.anchorSeq;
-    let maxSeq = inst.anchorSeq;
+  const instSeq = effectiveInstinctSeq(inst);
+  if (instSeq !== undefined) {
+    let minSeq = instSeq;
+    let maxSeq = instSeq;
     for (const sibling of ctx.siblings) {
-      if (sibling.anchorSeq !== undefined && Number.isFinite(sibling.anchorSeq)) {
-        if (sibling.anchorSeq < minSeq) minSeq = sibling.anchorSeq;
-        if (sibling.anchorSeq > maxSeq) maxSeq = sibling.anchorSeq;
+      const sibSeq = effectiveInstinctSeq(sibling);
+      if (sibSeq !== undefined) {
+        if (sibSeq < minSeq) minSeq = sibSeq;
+        if (sibSeq > maxSeq) maxSeq = sibSeq;
       }
     }
     const normalized =
       maxSeq > minSeq
-        ? (inst.anchorSeq - minSeq) / (maxSeq - minSeq)
+        ? (instSeq - minSeq) / (maxSeq - minSeq)
         : maxSeq > 0
           ? 1
           : 0;
@@ -557,6 +592,8 @@ export interface InstinctMergeOptions {
   /** Audit entries carried from the prior checkpoint. */
   priorSuperseded?: readonly SupersededInstinctAudit[];
   currentTurn?: number;
+  /** Monotonic sequence clock of the current compaction span (design/25). */
+  currentSeq?: number;
   /** Seq ranges of JEV-pinned hard-constraint cards for severity ranking. */
   pinnedSeqRanges?: readonly SeqRange[];
   /** Open-episode seq ranges: an anchor here outranks equal closed-episode evidence. */
@@ -617,6 +654,7 @@ export function mergeAndEnforceInstinctCap(
     decisionMap.set(d.instinctId, d);
   }
   const currentTurn = options.currentTurn ?? 0;
+  const currentSeq = options.currentSeq;
   const stats = emptyMergeStats();
   stats.candidates = newInstincts.length;
 
@@ -632,7 +670,14 @@ export function mergeAndEnforceInstinctCap(
     const decision = decisionMap.get(prior.id);
     if (!decision || decision.verdict === "still_valid") {
       if (decision) stats.supersession.stillValid++;
-      active.push({ ...prior });
+      const nextPrior: InstinctRecord = { ...prior };
+      if (decision?.evidenceSeq !== undefined && Number.isFinite(decision.evidenceSeq)) {
+        nextPrior.lastConfirmedSeq = Math.max(
+          nextPrior.lastConfirmedSeq ?? nextPrior.anchorSeq ?? 0,
+          decision.evidenceSeq,
+        );
+      }
+      active.push(nextPrior);
     } else if (decision.verdict === "narrowed") {
       stats.supersession.narrowed++;
       const triggerChanged =
@@ -675,6 +720,10 @@ export function mergeAndEnforceInstinctCap(
       if (decision.evidenceSeq !== undefined) {
         const evidence = unionBounded(updated.evidenceSeqs, [prior.anchorSeq ?? decision.evidenceSeq], decision.evidenceSeq);
         updated.anchorSeq = decision.evidenceSeq;
+        updated.lastConfirmedSeq = Math.max(
+          prior.lastConfirmedSeq ?? prior.anchorSeq ?? 0,
+          decision.evidenceSeq,
+        );
         if (evidence) updated.evidenceSeqs = evidence;
         delete updated.provisional;
       }
@@ -682,7 +731,7 @@ export function mergeAndEnforceInstinctCap(
     } else {
       stats.supersession.superseded++;
       supersededIds.push(prior.id);
-      superseded.unshift(toAuditEntry(prior, decision, currentTurn));
+      superseded.unshift(toAuditEntry(prior, decision, currentTurn, currentSeq));
     }
   }
   if (superseded.length > MAX_SUPERSEDED_AUDIT_ENTRIES) {

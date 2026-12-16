@@ -23,12 +23,14 @@ import {
 } from "../../src/pipeline/parsers.js";
 import {
   buildColdPass2EpisodePrompt,
+  buildPass0PriorEpisodesContext,
   buildWarmPrefixSteeringPrompt,
 } from "../../src/pipeline/prompts.js";
 import {
   mergeEpisodes,
   parseCheckpoint,
   resolveMaxWorkingFactsTokens,
+  serializeCheckpoint,
   ShrinkInvariantError,
 } from "../../src/memory/index.js";
 import { validateDiagnosticReceipt } from "../../src/pipeline/diagnostics.js";
@@ -38,6 +40,7 @@ import type {
   CheckpointManifest,
   DshEvent,
   DshSessionHeader,
+  EpisodeRecord,
   LlmClient,
   LlmGenerateRequest,
   LlmGenerateResponse,
@@ -1932,11 +1935,11 @@ ${JSON.stringify({
       expect(closureQuestions).toContain("close__ep-17");
       expect(res.checkpoint.manifest.episodes.find((e) => e.id === "ep-17")?.status).toBe("open");
       expect(res.diagnosticReceipt.probeActivity?.closuresReopened).toBe(1);
-      // FACT-01 retired with steered_retire; FACT-02 preserved active
+      // FACT-01 retired with steered_retire into Class A epistemicTombstones (never in Class B reopen cache); FACT-02 preserved active
       expect(res.checkpoint.manifest.workingFacts?.map((f) => f.id)).toEqual(["FACT-02"]);
-      const archivedF1 = res.checkpoint.manifest.archivedWorkingFacts?.find((f) => f.id === "FACT-01");
-      expect(archivedF1?.state).toBe("retired");
-      expect(archivedF1?.reason).toBe("steered_retire");
+      const tombstonedF1 = res.checkpoint.manifest.epistemicTombstones?.find((f) => f.id === "FACT-01");
+      expect(tombstonedF1?.reason).toBe("steered_retire");
+      expect(res.checkpoint.manifest.archivedWorkingFacts?.some((f) => f.id === "FACT-01")).toBeFalsy();
     });
 
     it("contains zero legacy monolithic Hot Pass-2 symbols anywhere under src/", () => {
@@ -3005,5 +3008,154 @@ ${JSON.stringify({
     ]);
     expect(recoverPrompt.indexOf("T01-S01")).toBeGreaterThanOrEqual(0);
     expect(recoverPrompt.indexOf("T01-S01")).toBeLessThan(recoverPrompt.indexOf("T04-S01"));
+  });
+
+  it("grounds Pass-0 prompts with ongoing context strictly for open prior episodes while keeping closed stubs minimal (design/25)", async () => {
+    const priorEpisodes: EpisodeRecord[] = [
+      {
+        id: "ep-closed-1",
+        title: "Bootstrap setup",
+        status: "closed",
+        summary: "SECRET_CLOSED_NARRATIVE installed toolchain and verified build.",
+        anchors: ["/app/closed-only.sh"],
+        seqRanges: [{ start: 1, end: 10 }],
+        lastUpdatedTurn: 1,
+      },
+      {
+        id: "ep-open-2",
+        title: "Investigate task",
+        status: "open",
+        summary: "Decoding .rodata float table in /app/orig and fixing ray_hit in /app/render.c.",
+        anchors: ["/app/render.c", "/app/orig"],
+        seqRanges: [{ start: 11, end: 30 }],
+        lastUpdatedTurn: 2,
+      },
+    ];
+    const nextSteps = [
+      "ep-open-2: verify normalized L2 >= 0.99 on /app/render.c",
+      "ep-closed-1: archived historical step",
+    ];
+
+    // Direct helper check: open episode gets ongoing-work grounding; closed episode omits it.
+    const parsedCtx = JSON.parse(
+      buildPass0PriorEpisodesContext(priorEpisodes, nextSteps),
+    ) as Array<Record<string, unknown>>;
+    expect(parsedCtx).toHaveLength(2);
+    expect(parsedCtx[0]).toEqual({
+      id: "ep-closed-1",
+      title: "Bootstrap setup",
+      status: "closed",
+      seqRanges: [{ start: 1, end: 10 }],
+    });
+    expect(parsedCtx[1]).toMatchObject({
+      id: "ep-open-2",
+      title: "Investigate task",
+      status: "open",
+      seqRanges: [{ start: 11, end: 30 }],
+      activeAnchors: ["/app/render.c", "/app/orig"],
+      activeNextSteps: ["ep-open-2: verify normalized L2 >= 0.99 on /app/render.c"],
+    });
+    expect(String(parsedCtx[1]!["activeSummaryExcerpt"])).toContain("ray_hit in /app/render.c");
+
+    // Falsifier: marking the episode closed omits ongoing-work grounding completely.
+    const closedCopyCtx = JSON.parse(
+      buildPass0PriorEpisodesContext([{ ...priorEpisodes[1]!, status: "closed" }], nextSteps),
+    ) as Array<Record<string, unknown>>;
+    expect(closedCopyCtx[0]).toEqual({
+      id: "ep-open-2",
+      title: "Investigate task",
+      status: "closed",
+      seqRanges: [{ start: 11, end: 30 }],
+    });
+
+    // End-to-end Pass-0 prompt verification through OntoCompactOrchestrator
+    const priorCkpt = serializeCheckpoint(
+      {
+        schemaVersion: 2,
+        episodes: priorEpisodes,
+        instincts: [],
+        pinnedConstraints: [],
+        activeNextSteps: nextSteps,
+      },
+      6_000,
+    );
+    const span: ProjectedSpan = {
+      sessionId: "sess-pass0-grounding",
+      delegationDepth: 0,
+      span: { start: 31, end: 40 },
+      shadowedSeqs: [31, 32, 40],
+      shadowedRouteTokenCount: 20_000,
+      cards: [
+        {
+          cardId: "T03-S01",
+          turn: 3,
+          step: 1,
+          time: 1_700_000_000_000,
+          seqRange: { start: 31, end: 40 },
+          seqs: [31, 32, 40],
+          userExcerpts: [],
+          assistantText: "Continuing ray_hit fixes in /app/render.c.",
+          toolCalls: [],
+          ptcDispatches: [],
+          toolOutputs: [],
+          hasError: false,
+          rawTokenCount: 2_000,
+          cardTokenEstimate: 80,
+        },
+      ],
+      turnOutline: [
+        {
+          turn: 3,
+          startTime: 1_700_000_000_000,
+          endTime: 1_700_000_010_000,
+          seqRange: { start: 31, end: 40 },
+          stepCount: 1,
+          userExcerpt: "",
+          toolNames: [],
+          ptcToolNames: [],
+          errorCount: 0,
+          assistantClosing: "Continuing ray_hit fixes in /app/render.c.",
+        },
+      ],
+      priorCheckpointText: priorCkpt.renderedText,
+      priorCheckpointManifest: priorCkpt.manifestArtifact,
+      liveSurfacePrefix: [],
+      lastActivityTime: 1_700_000_010_000,
+    };
+
+    let pass0Prompt = "";
+    const llm: LlmClient = {
+      async generate(req): Promise<LlmGenerateResponse> {
+        if (req.purpose === "pass0-cold") {
+          pass0Prompt = req.messages[0]!.content.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+          return {
+            text: JSON.stringify({
+              episodes: [{ id: "ep-open-2", title: "Investigate task", inclusionCriteria: "render", status: "open" }],
+              priorEpisodeUpdates: [],
+              instinctGuidance: "",
+            }),
+          };
+        }
+        if (req.purpose === "pass2-episode") {
+          return {
+            text: JSON.stringify({
+              title: "Investigate task",
+              status: "open",
+              summary: "Updated ray_hit in /app/render.c.",
+              anchors: ["/app/render.c"],
+            }),
+          };
+        }
+        return { text: JSON.stringify({ instincts: [] }) };
+      },
+    };
+    const orch = new OntoCompactOrchestrator({ primaryLlm: llm, coldLlm: llm });
+    await orch.compact(span, { cacheState: "cold" });
+
+    expect(pass0Prompt).toContain("activeSummaryExcerpt");
+    expect(pass0Prompt).toContain("/app/render.c");
+    expect(pass0Prompt).toContain("verify normalized L2 >= 0.99");
+    expect(pass0Prompt).not.toContain("SECRET_CLOSED_NARRATIVE");
+    expect(pass0Prompt).not.toContain("/app/closed-only.sh");
   });
 });

@@ -3,13 +3,15 @@
  * and card formatters.
  */
 import { CONSTRAINT_CUE_RE, extractCardConstraintHints } from "../projection/projector.js";
-import { boundHeadTail, boundHeadTailWithRules } from "../projection/tokens.js";
+import { boundHeadTail, boundHeadTailWithRules, trimAtBoundary } from "../projection/tokens.js";
+import { collapseOneLine, selectDistinctiveAnchors } from "../memory/index.js";
 import { extractGenericCardIdentifiers } from "./parsers.js";
 import type {
   BorderlineCard,
   CheckpointManifest,
   CompactionKnobs,
   EpisodeDefinition,
+  EpisodeRecord,
   ProjectedSpan,
   StepCard,
   WorkingFactRecord,
@@ -228,6 +230,63 @@ export function formatBorderlineIndex(borderlineCards: readonly BorderlineCard[]
 
 
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Build the bounded Pass-0 prior-episodes JSON payload (`design/25`):
+ *   - `status === "open"` prior episodes (capped to `maxOpenDetails`) carry ongoing-work
+ *     grounding (`activeSummaryExcerpt`, top `activeAnchors`, and matching `activeNextSteps`)
+ *     so Pass 0 reuses existing episode IDs instead of minting duplicates.
+ *   - `closed` and `reopened` stubs carry strictly `{ id, title, status, seqRanges }`.
+ */
+export function buildPass0PriorEpisodesContext(
+  episodes: readonly EpisodeRecord[],
+  activeNextSteps: readonly string[] = [],
+  maxOpenDetails = 8,
+): string {
+  if (episodes.length === 0) return "[]";
+  const allEpisodeIdRes = episodes.map((ep) => ({
+    id: ep.id,
+    re: new RegExp(`\\b${escapeRegExp(ep.id)}\\b`),
+  }));
+  let openDetailed = 0;
+  const payload = episodes.map((e) => {
+    const stub = {
+      id: e.id,
+      title: e.title,
+      status: e.status,
+      seqRanges: e.seqRanges,
+    };
+    if (e.status !== "open" || openDetailed >= maxOpenDetails) {
+      return stub;
+    }
+    openDetailed++;
+    const activeSummaryExcerpt =
+      e.summary.trim().length > 0
+        ? trimAtBoundary(collapseOneLine(e.summary), 220)
+        : undefined;
+    const activeAnchors = selectDistinctiveAnchors(e.anchors, 6);
+    const epRegex = allEpisodeIdRes.find((item) => item.id === e.id)?.re;
+    const epNextSteps = activeNextSteps
+      .filter((step) => {
+        if (epRegex && epRegex.test(step)) return true;
+        return !allEpisodeIdRes.some((other) => other.re.test(step));
+      })
+      .map((step) => trimAtBoundary(collapseOneLine(step), 120))
+      .filter((step) => step.length > 0)
+      .slice(0, 3);
+    return {
+      ...stub,
+      ...(activeSummaryExcerpt ? { activeSummaryExcerpt } : {}),
+      ...(activeAnchors.length > 0 ? { activeAnchors } : {}),
+      ...(epNextSteps.length > 0 ? { activeNextSteps: epNextSteps } : {}),
+    };
+  });
+  return JSON.stringify(payload);
+}
+
 export function buildPass0Prompt(
   priorEpisodesText: string,
   steeringKnobs?: CompactionKnobs,
@@ -246,6 +305,7 @@ export function buildPass0Prompt(
     "Generate a compact JSON compaction ontology for this DSH session span.",
     "Rules:",
     "- Emit concise, distinct task/topic episodes (typically 1 to 6; reuse existing `priorEpisodes` IDs whenever continuing or refining prior work rather than inventing duplicate IDs for the same workstream) covering the ENTIRE span chronologically from the first turn to the last turn without omitting major tasks or investigations.",
+    "- Open `priorEpisodes` include `activeSummaryExcerpt`, `activeAnchors`, and `activeNextSteps` describing ongoing work; match continuing work on those files, symbols, or next steps to the existing open episode ID rather than minting a new ID.",
     "- Inspect intra-turn segments (`[seg k/n]`), `topics=[...]`, and `actions:` closely: keep genuinely distinct concurrent workstreams (different sub-projects/bugs, or — when present in the session — separate issue/thread IDs, branches, or subagent tasks) in separate episodes, while consolidating sequential phases of the same task under one existing episode ID.",
     "- NEVER mark an episode `closed` while its work has unresolved errors, failing tests, active background processes, or unverified deliverables; mark `closed` ONLY when the evidence explicitly shows verified completion or an explicit decision to stop/defer.",
     "- NEVER include a `noise` episode (noise filtering is handled separately).",

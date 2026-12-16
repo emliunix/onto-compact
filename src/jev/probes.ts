@@ -18,6 +18,10 @@ import type {
   UserSpecConflictResult,
   WorkingFactBeliefRevisionResult,
   WorkingFactCandidatePair,
+  WorkingFactCluster,
+  WorkingFactClusterDecision,
+  WorkingFactClusterMember,
+  WorkingFactClusterRevisionResult,
   WorkingFactRecord,
   WorkingFactRevisionAction,
   WorkingFactRevisionDecision,
@@ -1044,5 +1048,267 @@ export async function runWorkingFactBeliefRevisionProbe(
   } catch (error) {
     if (signal?.aborted || config.failClosed) throw error;
     return independentBeliefResult(chosen);
+  }
+}
+
+const CLUSTER_DEFEAT_REASON_LABELS: Record<string, string> = {
+  post_edit_update: "post-edit update",
+  newer_verification: "newer verification",
+  higher_authority: "higher epistemic authority",
+  superseded: "superseded by newer claim",
+};
+
+const CLUSTER_EPISTEMIC_PRIORITY: Record<WorkingFactRecord["epistemicStatus"], number> = {
+  verified: 5,
+  measured: 4,
+  derived: 3,
+  falsified: 2,
+  hypothesis: 1,
+};
+
+function sortClusterMembersChronologically(
+  members: readonly WorkingFactClusterMember[],
+): WorkingFactClusterMember[] {
+  return [...members].sort((a, b) => {
+    const aSeq = Math.max(a.fact.sourceSeq, a.fact.lastConfirmedSeq ?? 0);
+    const bSeq = Math.max(b.fact.sourceSeq, b.fact.lastConfirmedSeq ?? 0);
+    return aSeq - bSeq || a.fact.sourceSeq - b.fact.sourceSeq || a.fact.id.localeCompare(b.fact.id);
+  });
+}
+
+function clusterMemberWitness(member: WorkingFactClusterMember, textCap: number): JsonValue {
+  const { fact } = member;
+  return {
+    id: fact.id,
+    subject: clipWitnessText(fact.subject, textCap),
+    kind: fact.kind,
+    claim: clipWitnessText(fact.claim, textCap),
+    epistemicStatus: fact.epistemicStatus,
+    sourceSeq: fact.sourceSeq,
+    ...(typeof fact.lastConfirmedSeq === "number"
+      ? { lastConfirmedSeq: fact.lastConfirmedSeq }
+      : {}),
+    location: fact.location !== undefined ? clipWitnessText(fact.location, textCap) : null,
+    editStale: member.editStale,
+    ...(member.staleWitnessSeq !== undefined ? { staleWitnessSeq: member.staleWitnessSeq } : {}),
+  };
+}
+
+function buildClusterRevisionState(
+  clusterId: string,
+  members: readonly WorkingFactClusterMember[],
+  textCap: number,
+): JsonValue {
+  return {
+    clusterId,
+    facts: members.map((member) => clusterMemberWitness(member, textCap)),
+  };
+}
+
+function orthogonalClusterResult(clusterId: string, clustersConsidered: number): WorkingFactClusterRevisionResult {
+  return {
+    decisions: [
+      {
+        clusterId,
+        outcome: "orthogonal_siblings",
+        confidence: 0,
+      },
+    ],
+    calls: 0,
+    questions: 0,
+    latencyMs: 0,
+    clustersConsidered,
+  };
+}
+
+function pickFallbackClusterWinner(members: readonly WorkingFactClusterMember[]): WorkingFactClusterMember {
+  return [...members].sort((a, b) => {
+    const staleDiff = Number(a.editStale) - Number(b.editStale);
+    if (staleDiff !== 0) return staleDiff;
+    const epDiff =
+      (CLUSTER_EPISTEMIC_PRIORITY[b.fact.epistemicStatus] ?? 1) -
+      (CLUSTER_EPISTEMIC_PRIORITY[a.fact.epistemicStatus] ?? 1);
+    if (epDiff !== 0) return epDiff;
+    const aSeq = Math.max(a.fact.sourceSeq, a.fact.lastConfirmedSeq ?? 0);
+    const bSeq = Math.max(b.fact.sourceSeq, b.fact.lastConfirmedSeq ?? 0);
+    return bSeq - aSeq || a.fact.id.localeCompare(b.fact.id);
+  })[0]!;
+}
+
+function parseClusterRevisionDecision(
+  clusterId: string,
+  members: readonly WorkingFactClusterMember[],
+  rawValue: string | undefined,
+  rawConfidence: number,
+): WorkingFactClusterDecision {
+  const confidence = Math.max(0, Math.min(1, rawConfidence));
+  if (!(confidence >= WORKING_FACT_REVISION_MIN_CONFIDENCE)) {
+    return { clusterId, outcome: "orthogonal_siblings", confidence };
+  }
+  if (rawValue === "unresolved_conflict") {
+    return { clusterId, outcome: "unresolved_conflict", confidence };
+  }
+  if (rawValue === "orthogonal_siblings" || !rawValue) {
+    return { clusterId, outcome: "orthogonal_siblings", confidence };
+  }
+  if (rawValue === "single_winner") {
+    const winner = pickFallbackClusterWinner(members);
+    return {
+      clusterId,
+      outcome: "single_winner",
+      winnerId: winner.fact.id,
+      defeatReason: members.some((m) => m.editStale)
+        ? "post-edit update"
+        : "higher epistemic priority",
+      confidence,
+    };
+  }
+  for (const member of members) {
+    const exactPrefix = `single_winner__${member.fact.id}`;
+    if (rawValue === exactPrefix || rawValue.startsWith(`${exactPrefix}__`)) {
+      const reasonTag =
+        rawValue.length > exactPrefix.length + 2
+          ? rawValue.slice(exactPrefix.length + 2)
+          : "superseded";
+      return {
+        clusterId,
+        outcome: "single_winner",
+        winnerId: member.fact.id,
+        defeatReason: CLUSTER_DEFEAT_REASON_LABELS[reasonTag] ?? reasonTag.replace(/_/g, " "),
+        confidence,
+      };
+    }
+  }
+  return { clusterId, outcome: "orthogonal_siblings", confidence };
+}
+
+/**
+ * Single listwise JEV adjudication call per connected Working-Fact cluster (`design/25`).
+ * Sends cluster members sorted chronologically by `seq` alongside `epistemicStatus` and
+ * `editStale` witness flags, returning `single_winner` (with causal defeat reason),
+ * `unresolved_conflict`, or `orthogonal_siblings`.
+ */
+export async function runWorkingFactClusterRevisionProbe(
+  config: JevScannerConfig,
+  cluster: WorkingFactCluster,
+  signal?: AbortSignal,
+): Promise<WorkingFactClusterRevisionResult> {
+  if (cluster.members.length < 2) {
+    return {
+      decisions: [],
+      calls: 0,
+      questions: 0,
+      latencyMs: 0,
+      clustersConsidered: 0,
+    };
+  }
+  if (!config.judgeBackend) {
+    if (config.failClosed) {
+      throw new Error("JevScanner: failClosed is enabled but no JEV judgeBackend is configured");
+    }
+    return orthogonalClusterResult(cluster.clusterId, 1);
+  }
+  if (config.judgeBackend.capabilities.calibrated !== true) {
+    return orthogonalClusterResult(cluster.clusterId, 1);
+  }
+
+  const sortedMembers = sortClusterMembersChronologically(cluster.members);
+  const budget = witnessStateBudget(config.maxStateTokens);
+  const fitted = fitJsonState(sortedMembers.length, budget, (take, textCap) =>
+    buildClusterRevisionState(cluster.clusterId, sortedMembers.slice(0, take), textCap),
+  );
+  if (estimateTextTokens(JSON.stringify(fitted.state)) > budget || fitted.take < 2) {
+    return orthogonalClusterResult(cluster.clusterId, 1);
+  }
+  const chosenMembers = sortedMembers.slice(0, fitted.take);
+  const maxOptions = config.judgeBackend.capabilities.maxOptions ?? 255;
+  const detailedReasons = chosenMembers.length * 3 + 2 <= maxOptions;
+  const options = [
+    ...chosenMembers.flatMap((member) => {
+      const id = member.fact.id;
+      if (!detailedReasons) {
+        return [
+          {
+            id: `single_winner__${id}__superseded`,
+            description: `${id} wins and supersedes the other cluster claim(s).`,
+          },
+        ];
+      }
+      return [
+        {
+          id: `single_winner__${id}__post_edit_update`,
+          description: `${id} wins as a post-edit update/measurement replacing older stale claim(s).`,
+        },
+        {
+          id: `single_winner__${id}__newer_verification`,
+          description: `${id} wins as a newer verified/measured observation superseding prior claim(s).`,
+        },
+        {
+          id: `single_winner__${id}__higher_authority`,
+          description: `${id} wins on higher epistemic authority (verified/measured over unverified hypothesis/derived).`,
+        },
+      ];
+    }),
+    {
+      id: "unresolved_conflict",
+      description:
+        "Mutually incompatible claims with no deciding evidence — retain competing claims marked CONFLICT.",
+    },
+    {
+      id: "orthogonal_siblings",
+      description: "Distinct non-conflicting facts — retain all members.",
+    },
+  ];
+  const memberSummary = chosenMembers
+    .map(
+      (m) =>
+        `${m.fact.id} [${m.fact.epistemicStatus}; seq=${m.fact.sourceSeq}${m.editStale ? `; editStale@seq=${m.staleWitnessSeq ?? "?"}` : ""}]`,
+    )
+    .join(" -> ");
+  const questions: JudgeQuestion[] = [
+    {
+      id: `wf_cluster__${cluster.clusterId}`,
+      kind: "choose",
+      instruction: [
+        `Adjudicate connected Working-Fact cluster ${cluster.clusterId} ordered chronologically: ${memberSummary}.`,
+        "Return single_winner (selecting the surviving fact ID and causal defeat reason) when one claim supersedes/updates the rest.",
+        "An unverified hypothesis cannot defeat an unedited verified/measured claim unless editStale is true.",
+        "Return unresolved_conflict when competing claims are mutually incompatible with no deciding evidence.",
+        "Return orthogonal_siblings when the facts describe distinct aspects that should all stay active.",
+      ].join(" "),
+      options,
+    },
+  ];
+
+  try {
+    const { answers, latencyMs, usage, model } = await completeWithTimeout(
+      config.judgeBackend,
+      fitted.state,
+      questions,
+      config.timeoutMs,
+      signal,
+    );
+    const answer = answers.find((a) => a.id === `wf_cluster__${cluster.clusterId}`) ?? answers[0];
+    const rawConf =
+      typeof answer?.confidence === "number" && Number.isFinite(answer.confidence)
+        ? answer.confidence
+        : 0;
+    const decision = parseClusterRevisionDecision(
+      cluster.clusterId,
+      chosenMembers,
+      answer?.value,
+      rawConf,
+    );
+    return {
+      decisions: [decision],
+      calls: 1,
+      questions: 1,
+      latencyMs,
+      clustersConsidered: 1,
+      ...usageSpread(usage, model),
+    };
+  } catch (error) {
+    if (signal?.aborted || config.failClosed) throw error;
+    return orthogonalClusterResult(cluster.clusterId, 1);
   }
 }

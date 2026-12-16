@@ -52,6 +52,8 @@ import {
   formatWorkingFactLine,
   isCheapPointerDemotable,
   MAX_ARCHIVED_WORKING_FACTS,
+  MAX_CAPACITY_EVICTED_WORKING_FACTS,
+  MAX_EPISTEMIC_TOMBSTONES,
   pickLowestUtilityWorkingFactId,
   rankWorkingFactsBySalience,
   resolveMaxWorkingFactsTokens,
@@ -61,6 +63,7 @@ import {
 } from "./working-facts.js";
 import { mergeExtraNotes, noteSalienceScore, resolveMaxExtraNotesTokens, sanitizeNoteTopic } from "./extra-notes.js";
 import type {
+  ArchivedWorkingFact,
   CheckpointManifest,
   CheckpointManifestArtifact,
   CheckpointTokenBreakdown,
@@ -77,7 +80,10 @@ import type {
   SlimCheckpointManifest,
   SlimExtraNoteMeta,
   SlimWorkingFactMeta,
+  WorkingFactConflictPeer,
+  WorkingFactDefeatNote,
   WorkingFactEpistemicStatus,
+  WorkingFactEpistemicTombstone,
   WorkingFactKind,
   WorkingFactRecord,
 } from "../types.js";
@@ -229,6 +235,8 @@ interface ParsedWorkingFactBody {
   epistemicStatus: WorkingFactEpistemicStatus;
   verifyHandle?: string;
   sourceSeq: number;
+  defeated?: WorkingFactDefeatNote;
+  conflictWith?: WorkingFactConflictPeer[];
 }
 
 interface ParsedMarkdownSections {
@@ -554,6 +562,29 @@ function parseMarkdownBody(
 const WORKING_FACT_LINE_RE =
   /^-\s+(FACT-\d+)\s+\[(?:(pointer)(?:\/(verified|measured|derived|falsified|hypothesis))?|(verified|measured|derived|falsified|hypothesis));\s*seq\s+(\d+)\]\s+(.+?)\s+—\s+(.+)$/;
 
+function stripTrailingBalancedClause(
+  rest: string,
+  opener: string,
+): { inner?: string; rest: string } {
+  const idx = rest.lastIndexOf(opener);
+  if (idx < 0 || !rest.endsWith(")")) return { rest };
+  const openParenIdx = idx + 1; // points at '('
+  let depth = 0;
+  for (let i = openParenIdx; i < rest.length; i++) {
+    if (rest[i] === "(") depth++;
+    else if (rest[i] === ")") {
+      depth--;
+      if (depth === 0) {
+        if (i !== rest.length - 1) return { rest };
+        const inner = rest.slice(idx + opener.length, rest.length - 1).trim();
+        if (inner.length === 0) return { rest };
+        return { inner, rest: rest.slice(0, idx).trim() };
+      }
+    }
+  }
+  return { rest };
+}
+
 function parseWorkingFactLine(
   trimmed: string,
 ): { id: string; body: ParsedWorkingFactBody } | undefined {
@@ -569,6 +600,40 @@ function parseWorkingFactLine(
 
   const verify = stripTrailingLabeled(rest, "verify");
   if (verify.inner !== undefined) rest = verify.rest;
+
+  let defeated: WorkingFactDefeatNote | undefined;
+  const rep = stripTrailingBalancedClause(rest, " (replaces ");
+  if (rep.inner !== undefined) {
+    const colonIdx = rep.inner.lastIndexOf(": ");
+    if (colonIdx > 0) {
+      const defeatedClaim = rep.inner.slice(0, colonIdx).trim();
+      const reason = rep.inner.slice(colonIdx + 2).trim();
+      if (defeatedClaim.length > 0 && reason.length > 0) {
+        defeated = { defeatedClaim, reason };
+        rest = rep.rest;
+      }
+    }
+  }
+
+  let conflictWith: WorkingFactConflictPeer[] | undefined;
+  const conf = stripTrailingBalancedClause(rest, " (CONFLICT: ");
+  if (conf.inner !== undefined) {
+    const vsIdx = conf.inner.indexOf(" vs ");
+    if (vsIdx >= 0) {
+      const peerText = conf.inner.slice(vsIdx + 4);
+      const peers: WorkingFactConflictPeer[] = [];
+      for (const pm of peerText.matchAll(/([^\s,]+)\s+seq\s+(\d+)/g)) {
+        const peerSeq = Number(pm[2]);
+        if (pm[1] && Number.isFinite(peerSeq)) {
+          peers.push({ id: pm[1], sourceSeq: peerSeq });
+        }
+      }
+      if (peers.length > 0) {
+        conflictWith = peers;
+      }
+    }
+    rest = conf.rest;
+  }
 
   let claim = rest;
   let location: string | undefined;
@@ -592,6 +657,8 @@ function parseWorkingFactLine(
       epistemicStatus,
       ...(verify.inner ? { verifyHandle: verify.inner } : {}),
       sourceSeq,
+      ...(defeated ? { defeated } : {}),
+      ...(conflictWith ? { conflictWith } : {}),
     },
   };
 }
@@ -646,6 +713,16 @@ function assembleWorkingFacts(
       ...(typeof meta.lastConfirmedSeq === "number"
         ? { lastConfirmedSeq: meta.lastConfirmedSeq }
         : {}),
+      ...(meta.defeated
+        ? { defeated: meta.defeated }
+        : md?.defeated
+          ? { defeated: md.defeated }
+          : {}),
+      ...(Array.isArray(meta.conflictWith) && meta.conflictWith.length > 0
+        ? { conflictWith: meta.conflictWith }
+        : md?.conflictWith && md.conflictWith.length > 0
+          ? { conflictWith: md.conflictWith }
+          : {}),
     };
     out.push(rec);
   }
@@ -661,6 +738,8 @@ function assembleWorkingFacts(
       ...(md.verifyHandle !== undefined ? { verifyHandle: md.verifyHandle } : {}),
       sourceSeq: md.sourceSeq,
       lastConfirmedTurn: 0,
+      ...(md.defeated ? { defeated: md.defeated } : {}),
+      ...(md.conflictWith && md.conflictWith.length > 0 ? { conflictWith: md.conflictWith } : {}),
     });
   }
   return out;
@@ -748,6 +827,7 @@ function rebuildFromSlim(
     };
     if (typeof meta.anchorSeq === "number") rec.anchorSeq = meta.anchorSeq;
     if (meta.provisional === true) rec.provisional = true;
+    if (typeof meta.lastConfirmedSeq === "number") rec.lastConfirmedSeq = meta.lastConfirmedSeq;
     if (typeof meta.category === "string" && meta.category.length > 0) {
       rec.category = meta.category;
     }
@@ -832,11 +912,29 @@ function rebuildFromSlim(
       const workingFacts = assembleWorkingFacts(slim.workingFacts, sections.workingFactsById);
       return workingFacts.length > 0 ? { workingFacts } : {};
     })(),
+    ...(Array.isArray(slim.epistemicTombstones) && slim.epistemicTombstones.length > 0
+      ? {
+          epistemicTombstones: slim.epistemicTombstones
+            .filter(
+              (t): t is WorkingFactEpistemicTombstone =>
+                Boolean(t) && typeof t === "object" && typeof t.id === "string",
+            )
+            .slice(0, MAX_EPISTEMIC_TOMBSTONES),
+        }
+      : {}),
     ...(Array.isArray(slim.archivedWorkingFacts) && slim.archivedWorkingFacts.length > 0
       ? {
           archivedWorkingFacts: slim.archivedWorkingFacts
             .filter((a) => a && typeof a === "object" && typeof a.id === "string")
             .slice(0, MAX_ARCHIVED_WORKING_FACTS),
+        }
+      : {}),
+    ...(Array.isArray(slim.capacityEvictedWorkingFacts) &&
+    slim.capacityEvictedWorkingFacts.length > 0
+      ? {
+          capacityEvictedWorkingFacts: slim.capacityEvictedWorkingFacts
+            .filter((a) => a && typeof a === "object" && typeof a.id === "string")
+            .slice(0, MAX_CAPACITY_EVICTED_WORKING_FACTS),
         }
       : {}),
   };
@@ -979,6 +1077,9 @@ export function buildSlimManifest(manifest: CheckpointManifest): SlimCheckpointM
       ...(inst.anchorSeq !== undefined ? { anchorSeq: inst.anchorSeq } : {}),
       ...(inst.provisional ? { provisional: true } : {}),
       lastConfirmedTurn: inst.lastConfirmedTurn,
+      ...(typeof inst.lastConfirmedSeq === "number"
+        ? { lastConfirmedSeq: inst.lastConfirmedSeq }
+        : {}),
       ...(inst.category ? { category: inst.category } : {}),
       ...(inst.narrowedCount ? { narrowedCount: inst.narrowedCount } : {}),
       ...(inst.evidenceSeqs && inst.evidenceSeqs.length > 0 ? { evidenceSeqs: inst.evidenceSeqs } : {}),
@@ -1030,10 +1131,23 @@ export function buildSlimManifest(manifest: CheckpointManifest): SlimCheckpointM
       ...(typeof fact.lastConfirmedSeq === "number"
         ? { lastConfirmedSeq: fact.lastConfirmedSeq }
         : {}),
+      ...(fact.defeated ? { defeated: fact.defeated } : {}),
+      ...(fact.conflictWith && fact.conflictWith.length > 0
+        ? { conflictWith: fact.conflictWith }
+        : {}),
     }));
+  }
+  if (manifest.epistemicTombstones && manifest.epistemicTombstones.length > 0) {
+    out.epistemicTombstones = manifest.epistemicTombstones.slice(0, MAX_EPISTEMIC_TOMBSTONES);
   }
   if (manifest.archivedWorkingFacts && manifest.archivedWorkingFacts.length > 0) {
     out.archivedWorkingFacts = manifest.archivedWorkingFacts.slice(0, MAX_ARCHIVED_WORKING_FACTS);
+  }
+  if (manifest.capacityEvictedWorkingFacts && manifest.capacityEvictedWorkingFacts.length > 0) {
+    out.capacityEvictedWorkingFacts = manifest.capacityEvictedWorkingFacts.slice(
+      0,
+      MAX_CAPACITY_EVICTED_WORKING_FACTS,
+    );
   }
   return out;
 }
@@ -1125,6 +1239,9 @@ export interface SerializeCheckpointOptions {
   instinctRankingContext?:
     | Pick<InstinctMergeOptions, "pinnedSeqRanges" | "openSeqRanges" | "closedSeqRanges">
     | undefined;
+  /** Optional current turn and monotonic seq clock for Class C capacity eviction records. */
+  currentTurn?: number | undefined;
+  currentSeq?: number | undefined;
 }
 
 export function serializeCheckpoint(
@@ -1521,9 +1638,29 @@ export function serializeCheckpoint(
               if (typeof fact.lastConfirmedSeq === "number") {
                 normalized.lastConfirmedSeq = fact.lastConfirmedSeq;
               }
+              if (fact.defeated) {
+                normalized.defeated = {
+                  defeatedClaim: canon(shortenDigestTokens(collapseOneLine(fact.defeated.defeatedClaim))),
+                  reason: canon(shortenDigestTokens(collapseOneLine(fact.defeated.reason))),
+                  ...(fact.defeated.defeatedId ? { defeatedId: fact.defeated.defeatedId } : {}),
+                  ...(typeof fact.defeated.defeatedSeq === "number"
+                    ? { defeatedSeq: fact.defeated.defeatedSeq }
+                    : {}),
+                };
+              }
+              if (fact.conflictWith && fact.conflictWith.length > 0) {
+                normalized.conflictWith = fact.conflictWith.map((p) => ({ ...p }));
+              }
               return normalized;
             })
             .filter((fact) => fact.subject.length > 0 && fact.claim.length > 0),
+        }
+      : {}),
+    ...(options?.workingFacts === true &&
+    manifest.epistemicTombstones &&
+    manifest.epistemicTombstones.length > 0
+      ? {
+          epistemicTombstones: manifest.epistemicTombstones.slice(0, MAX_EPISTEMIC_TOMBSTONES),
         }
       : {}),
     ...(options?.workingFacts === true &&
@@ -1531,6 +1668,16 @@ export function serializeCheckpoint(
     manifest.archivedWorkingFacts.length > 0
       ? {
           archivedWorkingFacts: manifest.archivedWorkingFacts.slice(0, MAX_ARCHIVED_WORKING_FACTS),
+        }
+      : {}),
+    ...(options?.workingFacts === true &&
+    manifest.capacityEvictedWorkingFacts &&
+    manifest.capacityEvictedWorkingFacts.length > 0
+      ? {
+          capacityEvictedWorkingFacts: manifest.capacityEvictedWorkingFacts.slice(
+            0,
+            MAX_CAPACITY_EVICTED_WORKING_FACTS,
+          ),
         }
       : {}),
   };
@@ -1601,6 +1748,66 @@ export function serializeCheckpoint(
       .filter((e) => e.status === "open")
       .map((e) => `${e.title}\n${e.summary}\n${e.anchors.join(" ")}`)
       .join("\n");
+
+  const recordCapacityEvictedFact = (droppedFact: WorkingFactRecord): void => {
+    const archTurn =
+      typeof options?.currentTurn === "number"
+        ? options.currentTurn
+        : droppedFact.lastConfirmedTurn;
+    const archSeq = Math.max(
+      options?.currentSeq ?? 0,
+      droppedFact.lastConfirmedSeq ?? droppedFact.sourceSeq,
+    );
+    const entry: ArchivedWorkingFact = {
+      id: droppedFact.id,
+      subject: droppedFact.subject,
+      claim: droppedFact.claim,
+      ...(droppedFact.location ? { location: droppedFact.location } : {}),
+      epistemicStatus: droppedFact.epistemicStatus,
+      sourceSeq: droppedFact.sourceSeq,
+      ...(droppedFact.producedByEpisode ? { producedByEpisode: droppedFact.producedByEpisode } : {}),
+      ...(droppedFact.activeForEpisodes && droppedFact.activeForEpisodes.length > 0
+        ? { activeForEpisodes: [...droppedFact.activeForEpisodes] }
+        : {}),
+      state: "capacity_evicted",
+      reason: "capacity_evicted",
+      archivedAtTurn: archTurn,
+      archivedAtSeq: archSeq,
+    };
+    const nextCap = [entry, ...(working.capacityEvictedWorkingFacts ?? [])].slice(
+      0,
+      MAX_CAPACITY_EVICTED_WORKING_FACTS,
+    );
+    working = { ...working, capacityEvictedWorkingFacts: nextCap };
+  };
+
+  const stripContrastiveDefeatTailsWhileOverBudget = (
+    stillOver: (facts: WorkingFactRecord[]) => boolean,
+  ): void => {
+    const currentFacts = working.workingFacts;
+    if (!currentFacts || currentFacts.length === 0) return;
+    if (!currentFacts.some((f) => f.defeated !== undefined)) return;
+    const ranked = rankWorkingFactsBySalience(
+      currentFacts,
+      working.episodes,
+      nonFactProseForSalience(),
+    );
+    const stripOrder = [...ranked]
+      .reverse()
+      .filter((f) => f.defeated !== undefined)
+      .map((f) => f.id);
+    if (stripOrder.length === 0) return;
+    const nextFacts = currentFacts.map((f) => ({ ...f }));
+    for (const targetId of stripOrder) {
+      if (!stillOver(nextFacts)) break;
+      const idx = nextFacts.findIndex((f) => f.id === targetId);
+      if (idx < 0 || !nextFacts[idx]!.defeated) continue;
+      delete nextFacts[idx]!.defeated;
+      working = { ...working, workingFacts: nextFacts };
+      built = renderWithBreakdown(working);
+      tokenCount = built.breakdown.total;
+    }
+  };
 
   // Progressive, priority-ordered budget enforcement: guarantee `tokenCount <= maxCheckpointTokens`.
   // Yield order (measured, goals/01 WS3/WS4): closed-episode narrative first — with the manifest
@@ -1867,6 +2074,11 @@ export function serializeCheckpoint(
           };
           changed = true;
         } else if (workingFactsEnabled && (working.workingFacts?.length ?? 0) > 0) {
+          // Contrastive defeat tails yield before any core Working-Fact claim is evicted.
+          if (working.workingFacts!.some((f) => f.defeated !== undefined)) {
+            stripContrastiveDefeatTailsWhileOverBudget(() => tokenCount > maxCheckpointTokens);
+            if (tokenCount <= maxCheckpointTokens) break;
+          }
           // Fallback Working-Fact eviction under severe overall checkpoint pressure:
           // runs only after instincts reach the 8-instinct floor and strictly before
           // absolute-last-resort instinct core tightening (design/03 INV-06).
@@ -1877,6 +2089,8 @@ export function serializeCheckpoint(
             openEpisodeProseForMmr(),
             steeredKeepValueIds,
           );
+          const droppedFact = facts.find((f) => f.id === dropId);
+          if (droppedFact) recordCapacityEvictedFact(droppedFact);
           const nextFacts = facts.filter((f) => f.id !== dropId);
           wfTrimmed++;
           if (nextFacts.length > 0) {
@@ -1945,7 +2159,13 @@ export function serializeCheckpoint(
   if (workingFactsEnabled) {
     // yieldRank 25: demote cheap file-backed `value` Working Facts to `pointer` before boilerplate
     // compresses or any sole-carrier fact is evicted (design/18 cost-aware gate).
+    // Contrastive defeat tails yield ahead of demoting or evicting core fact values (design/25).
     stepsById.set("working-facts-demote-to-pointer", () => {
+      stripContrastiveDefeatTailsWhileOverBudget(
+        (facts) =>
+          tokenCount > maxCheckpointTokens ||
+          workingFactsSectionTokens(facts) > maxWorkingFactsTokens,
+      );
       const currentFacts = working.workingFacts ?? [];
       if (currentFacts.length === 0) return;
       const ranked = rankWorkingFactsBySalience(
@@ -1986,6 +2206,9 @@ export function serializeCheckpoint(
     // under-cap Working Facts for overall checkpoint pressure ahead of open-narrative/pin/instinct
     // trims (severe overall overflow falls back to `hard-clamp` before instinct core tightening).
     stepsById.set("working-facts-trim-low-salience", () => {
+      stripContrastiveDefeatTailsWhileOverBudget(
+        (facts) => workingFactsSectionTokens(facts) > maxWorkingFactsTokens,
+      );
       let facts = working.workingFacts ? [...working.workingFacts] : [];
       while (
         facts.length > 0 &&
@@ -1997,6 +2220,8 @@ export function serializeCheckpoint(
           openEpisodeProseForMmr(),
           steeredKeepValueIds,
         );
+        const droppedFact = facts.find((f) => f.id === dropId);
+        if (droppedFact) recordCapacityEvictedFact(droppedFact);
         facts = facts.filter((f) => f.id !== dropId);
         wfTrimmed++;
         if (facts.length > 0) {

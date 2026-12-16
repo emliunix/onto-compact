@@ -29,6 +29,7 @@ import type {
   EpisodeRecord,
   InstinctRecord,
   SupersessionDecision,
+  WorkingFactRecord,
 } from "../../src/types.js";
 
 const BASELINE_SUMMARY_PATH = path.resolve(
@@ -1350,5 +1351,122 @@ describe("checkpoint", () => {
       expect(serialized.renderedText).toContain("/tmp/rt/orig.asm");
       expect(serialized.renderedText).toContain("intersect_sphere");
     });
+  });
+
+  it("renders contrastive defeat clauses and paired CONFLICT markers, strips defeat tails ahead of core claims under tight budget, and records capacity_evicted (design/25)", () => {
+    const ep: EpisodeRecord = {
+      id: "ep-1",
+      title: "Render",
+      status: "open",
+      summary: "Rendering.",
+      anchors: ["/app/render.c"],
+      seqRanges: [{ start: 1, end: 100 }],
+      lastUpdatedTurn: 1,
+    };
+    const winnerWithDefeat: WorkingFactRecord = {
+      id: "FACT-01",
+      subject: "/app/render.c:step",
+      kind: "value",
+      claim: "ray_step=0.01",
+      epistemicStatus: "derived",
+      sourceSeq: 60,
+      producedByEpisode: "ep-1",
+      activeForEpisodes: ["ep-1"],
+      reDerivationTier: "high",
+      lastConfirmedTurn: 1,
+      lastConfirmedSeq: 60,
+      defeated: {
+        defeatedClaim: "ray_step=0.05 in older build",
+        reason: "stale after edit at seq 50 with extra diagnostic detail",
+        defeatedId: "FACT-00",
+        defeatedSeq: 20,
+      },
+    };
+    const conflictA: WorkingFactRecord = {
+      id: "FACT-02",
+      subject: "net:timeout_a",
+      kind: "value",
+      claim: "retry_budget=3",
+      epistemicStatus: "measured",
+      sourceSeq: 30,
+      producedByEpisode: "ep-1",
+      activeForEpisodes: ["ep-1"],
+      reDerivationTier: "high",
+      lastConfirmedTurn: 1,
+      conflictWith: [{ id: "FACT-03", sourceSeq: 70 }],
+    };
+    const conflictB: WorkingFactRecord = {
+      id: "FACT-03",
+      subject: "net:timeout_b",
+      kind: "value",
+      claim: "retry_budget=5",
+      epistemicStatus: "measured",
+      sourceSeq: 70,
+      producedByEpisode: "ep-1",
+      activeForEpisodes: ["ep-1"],
+      reDerivationTier: "high",
+      lastConfirmedTurn: 1,
+      conflictWith: [{ id: "FACT-02", sourceSeq: 30 }],
+    };
+
+    const manifest: CheckpointManifest = {
+      schemaVersion: 2,
+      episodes: [ep],
+      instincts: [],
+      pinnedConstraints: [],
+      workingFacts: [winnerWithDefeat, conflictA, conflictB],
+      epistemicTombstones: [
+        {
+          id: "FACT-00",
+          subject: "/app/render.c:step",
+          claimSignature: "ray_step=0.05 in older build",
+          sourceSeq: 20,
+          reason: "superseded",
+          supersededBy: "FACT-01",
+          archivedAtTurn: 1,
+          archivedAtSeq: 60,
+        },
+      ],
+    };
+
+    const full = serializeCheckpoint(manifest, 6_000, { workingFacts: true, currentTurn: 1, currentSeq: 80 });
+    expect(full.renderedText).toContain("(replaces ray_step=0.05 in older build: stale after edit at seq 50 with extra diagnostic detail)");
+    expect(full.renderedText).toContain("(CONFLICT: seq 30 vs FACT-03 seq 70)");
+    expect(full.renderedText).toContain("(CONFLICT: seq 70 vs FACT-02 seq 30)");
+
+    const roundTrip = parseCheckpoint(full.renderedText, { manifest: full.manifestArtifact });
+    expect(roundTrip.manifest.workingFacts?.[0]?.defeated).toMatchObject({
+      defeatedClaim: "ray_step=0.05 in older build",
+    });
+    expect(roundTrip.manifest.workingFacts?.[1]?.conflictWith).toEqual([{ id: "FACT-03", sourceSeq: 70 }]);
+    expect(roundTrip.manifest.epistemicTombstones).toHaveLength(1);
+
+    // Tight Working-Fact cap: contrastive defeat tail yields BEFORE any core fact claim is evicted!
+    const tightTailTrim = serializeCheckpoint(
+      { ...manifest, workingFacts: [winnerWithDefeat, conflictA] },
+      6_000,
+      { workingFacts: true, maxWorkingFactsTokens: 48, currentTurn: 1, currentSeq: 80 },
+    );
+    expect(tightTailTrim.manifest.workingFacts?.map((f) => f.id)).toEqual(["FACT-01", "FACT-02"]);
+    expect(tightTailTrim.manifest.workingFacts?.[0]?.defeated).toBeUndefined();
+    expect(tightTailTrim.renderedText).toContain("ray_step=0.01");
+    expect(tightTailTrim.renderedText).not.toContain("replaces ray_step=0.05");
+
+    // Extreme cap forcing eviction of a Working Fact records Class C `capacity_evicted` with monotonic archivedAtSeq
+    const tightEvict = serializeCheckpoint(
+      manifest,
+      6_000,
+      { workingFacts: true, maxWorkingFactsTokens: 32, currentTurn: 2, currentSeq: 95 },
+    );
+    expect((tightEvict.manifest.workingFacts?.length ?? 0)).toBeLessThan(3);
+    expect(tightEvict.manifest.capacityEvictedWorkingFacts?.length).toBeGreaterThanOrEqual(1);
+    expect(tightEvict.manifest.capacityEvictedWorkingFacts?.[0]).toMatchObject({
+      state: "capacity_evicted",
+      reason: "capacity_evicted",
+      archivedAtTurn: 2,
+      archivedAtSeq: 95,
+    });
+    const parsedEvicted = parseCheckpoint(tightEvict.renderedText, { manifest: tightEvict.manifestArtifact });
+    expect(parsedEvicted.manifest.capacityEvictedWorkingFacts).toEqual(tightEvict.manifest.capacityEvictedWorkingFacts);
   });
 });
