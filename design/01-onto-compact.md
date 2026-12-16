@@ -84,8 +84,9 @@ two-pass-JEV, cache-lifecycle-aware pipeline**.
      `## Episodes & Active State`) where each item carries inline structured metadata
      (`id`, `status`, `scope`, `seq` anchors) plus a **slim metadata-only** machine
      manifest (IDs, `status`, `scope`, `anchorSeq`, `seqRanges`, `lastConfirmedTurn` —
-     **never duplicating narrative prose or full instinct text** so the `<= 6k` token
-     budget is spent entirely on unique content).
+     **never duplicating narrative prose or full instinct text** so the `<= 10k` token
+     budget (amended from `<= 6k` by `design/26-checkpoint-macro-frame-and-10k-budget.md`)
+     is spent entirely on unique content).
    - On subsequent compactions, `onto-compact` parses the structured Markdown + slim
      manifest deterministically; if a session starts from a legacy
      `dsh-compaction-basic` checkpoint without a manifest, it falls back cleanly to
@@ -140,7 +141,7 @@ pairing:
        predicate **strictly overrides** a `noise`/low-`keep_value` drop.
      - High-confidence hard constraints / owner directives (`p >= 0.85`) are pinned
        verbatim subject to a **per-pin cap (`<= 300` tokens)** and **total-pin cap
-       (`<= 2,000` tokens)**; oversized payloads are head/tail-bounded with a `seq`
+       (`<= 1,000` tokens, amended from `2,000` by `design/26-checkpoint-macro-frame-and-10k-budget.md`)**; oversized payloads are head/tail-bounded with a `seq`
        pointer.
      - Borderline cards (`0.35 < p < 0.70` or split `choose` confidence) are recorded
        in a compact index for Pass 3.
@@ -300,8 +301,8 @@ baseline at `seq 4548` scored 16/24 anchors kept and 10/29 instincts kept at ~2.
 checkpoint / ~142k total post-compaction surface). Run **both hot-cache mode and
 cold-cache mode independently**. The check fails if either mode keeps fewer than 20/24
 anchors or fewer than 22/29 instincts, drops any anchor kept by the baseline, exceeds a
-`<= 6k`-token checkpoint budget, or exceeds total post-compaction surface budgets
-(`<= 18k` idle / `<= 40k` active).
+`<= 10k`-token checkpoint budget, or exceeds total post-compaction surface budgets
+(`<= 22k` idle / `<= 40k` active, amended by `design/26-checkpoint-macro-frame-and-10k-budget.md`).
 
 ### JEV Pass 1 precision, recall, episode accuracy, and fallback
 Run an automated evaluation suite over labeled `ac193334` step cards (housekeeping

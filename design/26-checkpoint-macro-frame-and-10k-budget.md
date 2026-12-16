@@ -2,9 +2,9 @@
 
 ## Status
 
-draft
+reviewed
 
-Note: Queued for owner review alongside `design/25-episode-grounding-cluster-revision-and-kg-forgetting.md` (notably the `surfaceBudgetIdleTokens` `18,000` -> `22,000` gate amendment in `design/01-onto-compact.md` and `experiments/architecture-gates/policy-baseline.json`) before updating module canon documents and dispatching implementation.
+Note: Owner-ratified 2026-12-17 under `goals/04-state-hygiene-and-kg-revision.md` (WS-1) alongside `design/25-episode-grounding-cluster-revision-and-kg-forgetting.md` (including `surfaceBudgetIdleTokens` `18,000` -> `22,000`, `maxCheckpointTokens` `6,000` -> `10,000`, and `maxTotalPinTokens` `2,000` -> `1,000` in `design/01-onto-compact.md` and `experiments/architecture-gates/policy-baseline.json`), authorizing module canon updates and implementation dispatch.
 
 ## Goal
 
@@ -105,4 +105,4 @@ Not touched: the 50 frozen checkpoint fixtures governed by `tests/data/checkpoin
 
 ## Review
 
-Authored 2026-12-17 by the coordinating session from live-agent compaction evaluation feedback, cross-harness benchmarking across 14 systems/frameworks, and codebase ground-truth audits (`src/memory/checkpoint.ts`, `src/jev/scan.ts`, `src/categories/budget.ts`, `experiments/architecture-gates/policy-baseline.json`). Queued as `draft` alongside `design/25-episode-grounding-cluster-revision-and-kg-forgetting.md` pending explicit owner sign-off (including the `surfaceBudgetIdleTokens` `18k -> 22k` amendment) prior to module canon updates and implementation dispatch.
+Authored 2026-12-17 by the coordinating session from live-agent compaction evaluation feedback, cross-harness benchmarking across 14 systems/frameworks, and codebase ground-truth audits (`src/memory/checkpoint.ts`, `src/jev/scan.ts`, `src/categories/budget.ts`, `experiments/architecture-gates/policy-baseline.json`). Promoted to `reviewed` on 2026-12-17 under `goals/04-state-hygiene-and-kg-revision.md` (WS-1) with owner ratification of `surfaceBudgetIdleTokens` (`18,000 -> 22,000`), `maxCheckpointTokens` (`6,000 -> 10,000`), and `maxTotalPinTokens` (`2,000 -> 1,000`).

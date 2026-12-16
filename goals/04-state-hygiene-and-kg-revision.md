@@ -1,6 +1,6 @@
 # 04 — State hygiene, checkpoint macro-frame, and KG belief revision — OPEN
 
-Note: Authored 2026-12-17 following the deep project retrospective, live-agent compaction evaluation, and cross-harness compaction benchmark. Both `design/25-episode-grounding-cluster-revision-and-kg-forgetting.md` and `design/26-checkpoint-macro-frame-and-10k-budget.md` enter as `draft` awaiting explicit owner sign-off in WS-1 before module canon updates and implementation dispatch.
+Note: Authored 2026-12-17 following the deep project retrospective, live-agent compaction evaluation, and cross-harness compaction benchmark. WS-1 owner ratification completed 2026-12-17: `design/25-episode-grounding-cluster-revision-and-kg-forgetting.md` and `design/26-checkpoint-macro-frame-and-10k-budget.md` promoted to `reviewed` alongside `design/01-onto-compact.md` and `experiments/architecture-gates/policy-baseline.json` alignment.
 
 ## Goal
 
@@ -18,8 +18,8 @@ Close the state-hygiene, causal knowledge-graph revision, and checkpoint-framing
 
 ## Design files
 
-- `design/25-episode-grounding-cluster-revision-and-kg-forgetting.md` (Pass-0 open-episode grounding, union-find cluster-first listwise revision, contrastive defeat notes and unresolved conflicts, and three-class KG forgetting with monotonic `seq` clocks; `draft`).
-- `design/26-checkpoint-macro-frame-and-10k-budget.md` (always-on four-section macro-frame, dual-heading reader compatibility, grounded `### State Now` and `### Reference Anchors`, end-of-span Next-Steps pruning, pin admission honesty and anti-truncation rules, `10,000`-token content cap, reconsidered `v3` budget table, and `surfaceBudgetIdleTokens` `18,000 -> 22,000` amendment; `draft`).
+- `design/25-episode-grounding-cluster-revision-and-kg-forgetting.md` (Pass-0 open-episode grounding, union-find cluster-first listwise revision, contrastive defeat notes and unresolved conflicts, and three-class KG forgetting with monotonic `seq` clocks; `reviewed`).
+- `design/26-checkpoint-macro-frame-and-10k-budget.md` (always-on four-section macro-frame, dual-heading reader compatibility, grounded `### State Now` and `### Reference Anchors`, end-of-span Next-Steps pruning, pin admission honesty and anti-truncation rules, `10,000`-token content cap, reconsidered `v3` budget table, and `surfaceBudgetIdleTokens` `18,000 -> 22,000` amendment; `reviewed`).
 - `design/01-onto-compact.md` (receives the `surfaceBudgetIdleTokens` `18,000 -> 22,000` and `maxCheckpointTokens` / pin-cap alignment once WS-1 approves).
 - `design/03-checkpoint-output-contract.md` and `design/05-checkpoint-budget-distribution.md` (manifest-free content accounting, `INV-01..06` boundary preserved while `v3` rows carry `provisional` grades).
 - `design/17-working-facts-and-experience-pointers.md` and `design/18-provenance-authority-and-working-fact-revision.md` (Working Facts representation and authority revision foundation extended by `design/25`).

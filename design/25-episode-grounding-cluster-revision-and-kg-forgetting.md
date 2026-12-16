@@ -2,9 +2,9 @@
 
 ## Status
 
-draft
+reviewed
 
-Note: Queued for owner review before updating module canon documents and dispatching implementation.
+Note: Owner-ratified 2026-12-17 under `goals/04-state-hygiene-and-kg-revision.md` (WS-1), authorizing module canon updates and implementation dispatch. (`design/26-checkpoint-macro-frame-and-10k-budget.md` governs the lifted `10,000`-token content ceiling.)
 
 ## Goal
 
@@ -87,4 +87,4 @@ Not touched: warm-steering Pass-0 bypass, closed-loop feedback from prior invari
 
 ## Review
 
-Authored 2026-12-17 by the coordinating session from the project retrospective, multi-domain `/reframe` analysis, and owner architectural review. Queued as `draft` pending owner approval to update the named module canon documents and dispatch implementation.
+Authored 2026-12-17 by the coordinating session from the project retrospective, multi-domain `/reframe` analysis, and owner architectural review. Promoted to `reviewed` on 2026-12-17 under `goals/04-state-hygiene-and-kg-revision.md` (WS-1) to authorize module canon updates and implementation dispatch.

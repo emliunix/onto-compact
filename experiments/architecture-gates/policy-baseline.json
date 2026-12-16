@@ -21,7 +21,7 @@
     {
       "field": "maxCheckpointTokens",
       "binding": "exact",
-      "design": { "value": 6000, "quote": "exceeds a `<= 6k`-token checkpoint budget", "ref": "design/01 §Verification; design/02 §L3" },
+      "design": { "value": 10000, "quote": "exceeds a `<= 10k`-token checkpoint budget", "ref": "design/01 §Verification; design/26 §Model" },
       "impl": { "engineDefault": 6000 },
       "owningMilestoneIfDrifted": "M2 engine"
     },
@@ -43,9 +43,9 @@
     {
       "field": "maxTotalPinTokens",
       "binding": "exact",
-      "design": { "value": 2000, "relation": "<=", "quote": "**total-pin cap (`<= 2,000` tokens)**", "ref": "design/01 §Model/Pass 1 routing; design/02 §L0 'or `2,000` total tokens'" },
+      "design": { "value": 1000, "relation": "<=", "quote": "**total-pin cap (`<= 1,000` tokens", "ref": "design/01 §Model/Pass 1 routing; design/26 §Model" },
       "impl": { "engineDefault": 550, "scannerDefault": 2000 },
-      "note": "Same cross-path pattern as maxPinTokens: DEFAULT_POLICY uses 550 and the scanner default remains 2000. Both satisfy <= 2000, and there is no intentionalOverrides entry. The disagreement is REQUIRED. 550 is 3.6x tighter than the design cap. design/02 §Generalization case (a) 'pin-cap stress (10,000-token owner directive ... within the <= 6k checkpoint cap)' was never written as a test, so the effective 130/550 budget has no adversarial witness.",
+      "note": "Same cross-path pattern as maxPinTokens: DEFAULT_POLICY uses 550 and the scanner default remains 2000. Amended from 2000 to 1000 in design/26 §Decision (WS-1 ratified 2026-12-17) so both engine and scanner unify on 1000 in WS-3.",
       "owningMilestoneIfDrifted": "M2 engine"
     },
     {
@@ -107,7 +107,7 @@
     {
       "field": "surfaceBudgetActiveTokens",
       "binding": "exact",
-      "design": { "value": 40000, "relation": "<=", "quote": "exceeds total post-compaction surface budgets (`<= 18k` idle / `<= 40k` active)", "ref": "design/01 §Verification; design/02 §L3" },
+      "design": { "value": 40000, "relation": "<=", "quote": "exceeds total post-compaction surface budgets (`<= 22k` idle / `<= 40k` active", "ref": "design/01 §Verification; design/02 §L3" },
       "impl": { "derived": "activeRetainTokens + maxCheckpointTokens" },
       "note": "Derived invariant: the default retain budget plus the default checkpoint cap must not exceed the design's active surface budget.",
       "owningMilestoneIfDrifted": "M2 engine"
@@ -115,7 +115,7 @@
     {
       "field": "surfaceBudgetIdleTokens",
       "binding": "exact",
-      "design": { "value": 18000, "relation": "<=", "quote": "(`<= 18k` idle / `<= 40k` active)", "ref": "design/01 §Verification; design/02 §L3" },
+      "design": { "value": 22000, "relation": "<=", "quote": "(`<= 22k` idle / `<= 40k` active", "ref": "design/01 §Verification; design/26 §Decision" },
       "impl": { "derived": "idleRetainTokens + maxCheckpointTokens" },
       "owningMilestoneIfDrifted": "M2 engine"
     },
