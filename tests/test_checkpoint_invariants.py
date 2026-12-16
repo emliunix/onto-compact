@@ -371,3 +371,63 @@ def test_scanner_digest_detector_is_honest_on_seeded_input(tmp_path):
     fixture.write_text(short)
     result = scan.scan_checkpoint(fixture)
     assert result["invariants"]["INV-01"] == 0, "digest prefix wrongly flagged"
+
+
+def test_dual_heading_macro_frame_and_subsections_preserve_inv_ids(tmp_path):
+    """Both design/26 macro-frame headings and legacy headings parse into the exact INV-01..06
+    unit types without introducing any new invariant IDs beyond INV-01..06."""
+    digest = "fd94dcbb7623e04acc33c6f72d95442d313b1b3ab24461857747426c2ba3c3bd"
+    assert scan.INVARIANT_IDS == ("INV-01", "INV-02", "INV-03", "INV-04", "INV-05", "INV-06")
+
+    macro = "\n".join(
+        [
+            "<compacted-summary>",
+            "## Session Intent",
+            "- Ship the 10k macro-frame refactor.",
+            "## Standing Constraints",
+            "### Pinned Constraints",
+            "- [PIN-01 @ seq 9, p=0.92]: Never push without explicit approval.",
+            "### Active Instincts",
+            "- INST-01 [repo/env; seq 10]: When in /tmp/work -> run pytest directly (Why: avoids downgrade)",
+            "- INST-02 [user; seq 11]: When committing -> never amend (Why: a much longer boilerplate clause that outweighs the short core reflex text)",
+            "## Current State",
+            "### State Now",
+            f"- Build: passing on {digest}",
+            "### Working Facts",
+            "- FACT-01 [verified; seq 15] budget — cap is 10000",
+            "### Episodes",
+            "### ep-01 — Setup (closed; seq 1..20)",
+            "Closed line one without outcome.",
+            "Closed line two excess.",
+            "### Extra Notes",
+            "- NOTE-01 [seq 18] misc: extra observation",
+            "### Reference Anchors",
+            "- commit abc1234 (seq 15)",
+            "## Next Steps",
+            "- Verify all gates in /tmp/work.",
+            "</compacted-summary>",
+        ]
+    )
+    units = scan.parse_onto(macro)
+    unit_map = {line: unit for unit, line in units}
+    assert unit_map["- Ship the 10k macro-frame refactor."] == "session-intent"
+    assert unit_map["- [PIN-01 @ seq 9, p=0.92]: Never push without explicit approval."] == "verbatim-pins"
+    assert unit_map["- INST-01 [repo/env; seq 10]: When in /tmp/work -> run pytest directly (Why: avoids downgrade)"] == "instinct"
+    assert unit_map[f"- Build: passing on {digest}"] == "state-now"
+    assert unit_map["- FACT-01 [verified; seq 15] budget — cap is 10000"] == "working-facts"
+    assert unit_map["### ep-01 — Setup (closed; seq 1..20)"] == "closed-episode-handle"
+    assert unit_map["Closed line one without outcome."] == "closed-episode-narrative"
+    assert unit_map["- NOTE-01 [seq 18] misc: extra observation"] == "extra-notes"
+    assert unit_map["- commit abc1234 (seq 15)"] == "reference-anchors"
+    assert unit_map["- Verify all gates in /tmp/work."] == "next-steps"
+
+    fixture = tmp_path / "macro.md"
+    fixture.write_text(macro)
+    result = scan.scan_checkpoint(fixture)
+    assert set(result["invariants"]) == set(scan.INVARIANT_IDS)
+    assert result["invariants"]["INV-01"] == 1
+    assert result["invariants"]["INV-02"] == 2
+    assert result["invariants"]["INV-03"] == 1
+    assert result["invariants"]["INV-04"] == 1
+    assert result["invariants"]["INV-05"] == 0
+    assert result["invariants"]["INV-06"] == 0

@@ -1,22 +1,20 @@
 /**
- * WS-C0 — the checkpoint budget table as parameters.
+ * WS-C0 / design/26 — the checkpoint budget table as parameters.
  *
- * The design/05 v2 distribution (content-only basis, manifest out of the checkpoint) enters
- * the pipeline here as data: one row per content category, each carrying its token ceiling,
- * its evidence grade, whether the serializer emits that lane today, and its design/03 yield
- * position. Nothing in `src/` hardcodes a category ceiling; callers resolve this table and
- * pass it down.
+ * The design/26 v3 distribution (content-only basis at 10,000 tokens, manifest out of the
+ * checkpoint) enters the pipeline here as data: one row per content category, each carrying its
+ * token ceiling, its evidence grade, whether the serializer emits that lane today, and its
+ * yield position. Nothing in `src/` hardcodes a category ceiling; callers resolve this table
+ * and pass it down.
  *
  * Two rules this module exists to keep honest:
  *
  * 1. **A ceiling is not a fill target.** Rows are ceilings at the content-only cap; the
  *    allocation sums to the cap only because the table distributes it, never because a lane
  *    is entitled to spend it.
- * 2. **Enforcement is not law yet.** design/05 bars new ratchet invariants until the
- *    category experiments produce ablation data, so the table is measurement-and-parameter
- *    machinery: the trim ladder reads it, and ceiling enforcement is an explicit opt-in.
- *
- * This module imports nothing, so the policy types can depend on it without a cycle.
+ * 2. **Enforcement is not law yet.** design/05 and design/26 bar new ratchet invariants until
+ *    ablation data lands, so the table is measurement-and-parameter machinery: the trim ladder
+ *    reads it, and ceiling enforcement is an explicit opt-in.
  */
 
 import type {
@@ -33,6 +31,17 @@ import type {
   ResolvedCategoryBudget,
 } from "../types.js";
 
+/**
+ * design/26 v3 category IDs, extending `types.ts` `CategoryId` while `src/types.ts` belongs
+ * to Wave 1 (`ws2-kg-revision`). Wave 2 (`ws3-macro-frame`) widens `CategoryId` in `src/types.ts`.
+ */
+export type V3CategoryId =
+  | CategoryId
+  | "extra-notes"
+  | "current-state-episodes"
+  | "working-facts"
+  | "next-steps";
+
 export type {
   CategoryBudgetOverrides,
   CategoryBudgetRow,
@@ -47,93 +56,115 @@ export type {
   ResolvedCategoryBudget,
 };
 
-/** The content-only checkpoint cap the v2 table distributes. */
-export const CONTENT_CAP_TOKENS = 6_000;
+/** The content-only checkpoint cap the design/26 v3 table distributes. */
+export const CONTENT_CAP_TOKENS = 10_000;
 
 /**
- * The v2 distribution table. Token values are the manifest-free re-derivation of the
- * design/05 scan table; evidence grades travel with every row so nothing hardens silently.
+ * The design/26 v3 distribution table summing to 10,000 tokens.
+ * Evidence grades travel with every row so nothing hardens silently.
+ * Retired lanes (`lexicon`, `dead-end`, `open-loops`, `env-facts`) sit at `0`.
  */
 export const CATEGORY_BUDGET_TABLE: readonly CategoryBudgetRow[] = [
   {
-    id: "episodes",
-    tokens: 1_065,
-    evidenceGrade: "ablation-backed",
+    id: "extra-notes" as CategoryId,
+    tokens: 500,
+    evidenceGrade: "provisional",
     resident: true,
     yieldRank: 10,
   },
   {
     id: "lexicon",
-    tokens: 60,
+    tokens: 0,
     evidenceGrade: "provisional",
     resident: false,
-    yieldRank: 20,
+    yieldRank: 11,
   },
   {
     id: "dead-end",
-    tokens: 300,
+    tokens: 0,
     evidenceGrade: "provisional",
     resident: false,
-    yieldRank: 21,
+    yieldRank: 12,
   },
   {
     id: "open-loops",
-    tokens: 300,
+    tokens: 0,
     evidenceGrade: "provisional",
     resident: false,
-    yieldRank: 22,
+    yieldRank: 13,
   },
   {
     id: "env-facts",
-    tokens: 240,
+    tokens: 0,
     evidenceGrade: "provisional",
     resident: false,
-    yieldRank: 23,
+    yieldRank: 14,
   },
   {
-    id: "intent",
-    tokens: 360,
-    evidenceGrade: "density-inferred",
-    resident: false,
-    yieldRank: 24,
+    id: "current-state-episodes" as CategoryId,
+    tokens: 1_400,
+    evidenceGrade: "provisional",
+    resident: true,
+    yieldRank: 20,
   },
   {
     id: "verdicts-boilerplate",
-    tokens: 990,
+    tokens: 900,
     evidenceGrade: "ablation-backed",
     resident: true,
     yieldRank: 30,
   },
   {
     id: "handles",
-    tokens: 600,
+    tokens: 900,
     evidenceGrade: "ablation-backed",
     resident: true,
-    yieldRank: 40,
+    yieldRank: 70,
   },
   {
-    id: "pins",
-    tokens: 273,
-    evidenceGrade: "ablation-backed",
+    id: "working-facts" as CategoryId,
+    tokens: 2_400,
+    evidenceGrade: "provisional",
+    resident: true,
+    yieldRank: 75,
+  },
+  {
+    id: "next-steps" as CategoryId,
+    tokens: 550,
+    evidenceGrade: "provisional",
     resident: true,
     yieldRank: 80,
   },
   {
+    id: "pins",
+    tokens: 1_000,
+    evidenceGrade: "provisional",
+    resident: true,
+    yieldRank: 85,
+  },
+  {
     id: "verdicts",
-    tokens: 1_812,
+    tokens: 2_000,
     evidenceGrade: "ablation-backed",
     resident: true,
     yieldRank: 90,
   },
+  {
+    id: "intent",
+    tokens: 350,
+    evidenceGrade: "density-inferred",
+    resident: true,
+    yieldRank: 95,
+  },
 ] as const;
 
 /**
- * Merge caller overrides over the v2 table. Overrides are parameters, never silent law: an
+ * Merge caller overrides over the v3 table. Overrides are parameters, never silent law: an
  * unknown id, a negative ceiling, or a non-finite ceiling throws rather than degrading into
  * an allocation nobody chose.
  */
 export function resolveCategoryBudget(
-  overrides: CategoryBudgetOverrides = {},
+  overrides: Partial<Record<V3CategoryId, number>> = {},
   cap: number = CONTENT_CAP_TOKENS,
 ): ResolvedCategoryBudget {
   if (!Number.isFinite(cap) || cap <= 0) {
@@ -143,7 +174,7 @@ export function resolveCategoryBudget(
   // proportionally. An override is absolute — the caller named a ceiling, not a share.
   const scale = cap / CONTENT_CAP_TOKENS;
   const rows = CATEGORY_BUDGET_TABLE.map((row) => {
-    const override = overrides[row.id];
+    const override = overrides[row.id as V3CategoryId];
     if (override === undefined) {
       return scale === 1 ? row : { ...row, tokens: Math.round(row.tokens * scale) };
     }
@@ -154,8 +185,8 @@ export function resolveCategoryBudget(
     }
     return { ...row, tokens: override };
   });
-  const known = new Set(rows.map((r) => r.id));
-  for (const id of Object.keys(overrides) as CategoryId[]) {
+  const known = new Set<string>(rows.map((r) => r.id));
+  for (const id of Object.keys(overrides)) {
     if (!known.has(id)) throw new RangeError(`unknown category budget id '${id}'`);
   }
   const byId = Object.fromEntries(rows.map((r) => [r.id, r])) as Record<
@@ -166,8 +197,8 @@ export function resolveCategoryBudget(
   return { cap, rows, byId, allocated, unallocated: cap - allocated };
 }
 
-export function categoryCeiling(budget: ResolvedCategoryBudget, id: CategoryId): number {
-  return budget.byId[id].tokens;
+export function categoryCeiling(budget: ResolvedCategoryBudget, id: V3CategoryId): number {
+  return budget.byId[id as CategoryId].tokens;
 }
 
 /** Category ids in design/03 yield order: first-to-yield first. */

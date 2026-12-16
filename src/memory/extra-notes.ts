@@ -1,12 +1,18 @@
 /**
  * Open-world Extra Notes: budget resolution, topic sanitization, merge, and deduplication.
  */
+import {
+  CONTENT_CAP_TOKENS,
+  categoryCeiling,
+  resolveCategoryBudget,
+  type V3CategoryId,
+} from "../categories/budget.js";
 import { estimateTextTokens, trimAtBoundary } from "../projection/tokens.js";
 import type { ExtraNoteRecord } from "../types.js";
 import { sanitizeInline, triggerSimilarity } from "./episodes.js";
 import { extractTechnicalLiterals } from "./working-facts.js";
 
-/** Default extra-notes budget: `min(1080, floor(maxCheckpointTokens * 0.18))`. */
+/** Default extra-notes budget: yields to the resolved `extra-notes` category ceiling (`500` at `10,000`). */
 export function resolveMaxExtraNotesTokens(
   maxCheckpointTokens: number,
   configured?: number,
@@ -14,8 +20,11 @@ export function resolveMaxExtraNotesTokens(
   if (typeof configured === "number" && Number.isFinite(configured) && configured > 0) {
     return Math.floor(configured);
   }
-  const cap = Number.isFinite(maxCheckpointTokens) ? maxCheckpointTokens : 6_000;
-  return Math.min(1_080, Math.floor(cap * 0.18));
+  const cap =
+    Number.isFinite(maxCheckpointTokens) && maxCheckpointTokens > 0
+      ? maxCheckpointTokens
+      : CONTENT_CAP_TOKENS;
+  return categoryCeiling(resolveCategoryBudget({}, cap), "extra-notes" as V3CategoryId);
 }
 
 

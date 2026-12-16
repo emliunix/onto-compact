@@ -187,10 +187,13 @@ describe("jev-scanner", () => {
       totalPinTok += pin.tokenCount;
     }
     expect(totalPinTok).toBeLessThanOrEqual(2_000);
-    // Oversized card 1 pin was truncated with seq pointer
+    // Oversized card 1 pin was paraphrased without ellipsis and includes a seq pointer
     const card1Pin = res.pinnedConstraints.find((p) => p.cardId === cards[1]!.cardId);
     expect(card1Pin?.truncated).toBe(true);
-    expect(card1Pin?.text).toContain("seq 15");
+    expect(card1Pin?.text).toContain("[paraphrased; full text at seq 15]");
+    expect(card1Pin?.text).not.toContain("...");
+    expect(card1Pin?.text).not.toContain("…");
+    expect(card1Pin?.text).not.toContain("[truncated");
 
     // Borderline card 13 recorded for Pass 3
     expect(res.borderlineCards.some((b) => b.cardId === cards[13]!.cardId)).toBe(true);
@@ -720,5 +723,130 @@ describe("jev-scanner", () => {
     expect(wireText).not.toContain("shared worktree/venv");
     expect(wireText).toContain("decoded constants/ABI/layout specs");
     expect(wireText).toContain("do not infer an approval gate unless the card explicitly states one");
+  });
+
+  it("rejects sub-0.85 pins (0.62 and 0.70/0.42 backdoors removed) and lifts 380-char clamp with zero ellipsis", async () => {
+    const cards: StepCard[] = [
+      // Card 0: scores 0.62 on userCorrectionOrPushback (previously admitted by 0.62 backdoor)
+      makeSyntheticCard(0, {
+        userExcerpts: [
+          {
+            seq: 100,
+            sourceKind: "user",
+            preview: "Prefer tabs over spaces in this file.",
+            fullText: "Prefer tabs over spaces in this file.",
+          },
+        ],
+      }),
+      // Card 1: scores 0.75 collab + 0.45 correction (previously admitted by 0.70/0.42 backdoor)
+      makeSyntheticCard(1, {
+        userExcerpts: [
+          {
+            seq: 110,
+            sourceKind: "user",
+            preview: "Never merge PRs without review in this repo.",
+            fullText: "Never merge PRs without review in this repo.",
+          },
+        ],
+      }),
+      // Card 2: scores 0.73 on userCorrectionOrPushback (< 0.85)
+      makeSyntheticCard(2, {
+        userExcerpts: [
+          {
+            seq: 120,
+            sourceKind: "user",
+            preview: "Do not skip unit tests.",
+            fullText: "Do not skip unit tests.",
+          },
+        ],
+      }),
+      // Card 3: scores 0.88 (>= 0.85) -> admitted verbatim without ellipsis
+      makeSyntheticCard(3, {
+        userExcerpts: [
+          {
+            seq: 130,
+            sourceKind: "user",
+            preview: "Never push to origin or amend published commits.",
+            fullText: "Never push to origin or amend published commits.",
+          },
+        ],
+      }),
+    ];
+
+    const backend: JudgeBackend = {
+      id: "pin-threshold-jev",
+      capabilities: {
+        calibrated: true,
+        probability: true,
+        confidence: true,
+        independentQuestions: true,
+        batch: true,
+        structuredCriteria: true,
+        maxQuestions: 128,
+        maxOptions: 255,
+        maxLevels: 10,
+        stateTokenBudget: 32_000,
+      },
+      async complete(req: JudgeBackendRequest): Promise<JudgeBackendResponse> {
+        return {
+          answers: req.questions.map((q) => {
+            if (q.kind === "rate") {
+              return { id: q.id, kind: "rate" as const, value: "high", distribution: [0, 0, 0.1, 0.8, 0.1], basis: "calibrated" as const };
+            }
+            if (q.kind === "choose") {
+              return { id: q.id, kind: "choose" as const, value: "ep-17", confidence: 0.9, basis: "calibrated" as const };
+            }
+            if (q.id === `s1a_instinct__${cards[0]!.cardId}` || q.id === `s1b_corr__${cards[0]!.cardId}`) {
+              return { id: q.id, kind: "verify" as const, value: "yes", probability: 0.62, basis: "calibrated" as const };
+            }
+            if (q.id === `s1b_collab__${cards[1]!.cardId}`) {
+              return { id: q.id, kind: "verify" as const, value: "yes", probability: 0.75, basis: "calibrated" as const };
+            }
+            if (q.id === `s1a_instinct__${cards[1]!.cardId}` || q.id === `s1b_corr__${cards[1]!.cardId}`) {
+              return { id: q.id, kind: "verify" as const, value: "yes", probability: 0.45, basis: "calibrated" as const };
+            }
+            if (q.id === `s1a_instinct__${cards[2]!.cardId}` || q.id === `s1b_corr__${cards[2]!.cardId}`) {
+              return { id: q.id, kind: "verify" as const, value: "yes", probability: 0.73, basis: "calibrated" as const };
+            }
+            if (q.id.includes(cards[3]!.cardId)) {
+              return { id: q.id, kind: "verify" as const, value: "yes", probability: 0.88, basis: "calibrated" as const };
+            }
+            return { id: q.id, kind: "verify" as const, value: "no", probability: 0.2, basis: "calibrated" as const };
+          }),
+        };
+      },
+    };
+
+    const scanner = new JevScanner({ judgeBackend: backend });
+    const res = await scanner.scanCards(cards, SAMPLE_ONTOLOGY);
+
+    expect(res.pinnedConstraints.map((p) => p.cardId)).toEqual([cards[3]!.cardId]);
+    expect(res.pinnedConstraints[0]!.truncated).toBe(false);
+    expect(res.pinnedConstraints[0]!.text).not.toContain("...");
+    expect(res.pinnedConstraints[0]!.text).not.toContain("…");
+
+    // Verify 380-char clamp is lifted and default maxPinTokens = 300 allows >380 chars intact with zero ellipsis
+    const longRule =
+      "Never run destructive database migrations against production clusters without explicit owner approval, " +
+      "and never expose private credentials or message text in commits, logs, test fixtures, or reports; " +
+      "always run read-only verification first and keep every worktree strictly isolated from main checkout " +
+      "so concurrent agent edits cannot collide across branches or corrupt active build artifacts on disk.";
+    expect(longRule.length).toBeGreaterThan(380);
+    const longAgentCard = makeSyntheticCard(4, {
+      userExcerpts: [
+        {
+          seq: 140,
+          sourceKind: "agent-instructions",
+          preview: "Long instructions",
+          fullText: `${longRule}\n${longRule.replace("production", "staging")}`,
+        },
+      ],
+      assistantText: "",
+    });
+    const extracted = extractPinText(longAgentCard);
+    expect(extracted).toBeDefined();
+    expect(extracted!.text.length).toBeGreaterThan(500);
+    expect(extracted!.text).not.toContain("...");
+    expect(extracted!.text).not.toContain("…");
   });
 });

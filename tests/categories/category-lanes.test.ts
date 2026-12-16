@@ -22,7 +22,15 @@ import path from "node:path";
 import type { JudgeBackend, JudgeBackendRequest, JudgeBackendResponse } from "deepclause-sdk";
 import { beforeEach, describe, expect, it } from "vitest";
 
+import {
+  CONTENT_CAP_TOKENS,
+  categoryCeiling,
+  categoryYieldOrder,
+  resolveCategoryBudget,
+} from "../../src/categories/budget.js";
+import { TRIM_HIERARCHY, resolveTrimHierarchy } from "../../src/memory/trim-hierarchy.js";
 import { parseCheckpoint, serializeCheckpoint } from "../../src/memory/index.js";
+import { V3_BUDGET_EXPECTED } from "./fixtures.js";
 import {
   CATEGORY_PREDICATE_DEFINITIONS,
   categoryPredicateIdsFor,
@@ -1362,6 +1370,36 @@ describe("WS-C1 L0 verification-only discipline", () => {
     }
     expect(violations).toEqual([]);
   });
+
+  it("distributes the design/26 v3 10,000-token budget and reorders pin-width-cap below boilerplate-eliminate", () => {
+    expect(CONTENT_CAP_TOKENS).toBe(10_000);
+    const budget = resolveCategoryBudget({}, 10_000);
+    expect(budget.cap).toBe(10_000);
+    expect(budget.allocated).toBe(10_000);
+    expect(budget.unallocated).toBe(0);
+    for (const [id, spec] of Object.entries(V3_BUDGET_EXPECTED.rows)) {
+      const row = budget.rows.find((r) => r.id === id);
+      expect(row, `missing v3 row ${id}`).toBeDefined();
+      expect(row!.tokens).toBe(spec.tokens);
+      expect(row!.evidenceGrade).toBe(spec.evidenceGrade);
+      expect(row!.resident).toBe(spec.resident);
+      expect(row!.yieldRank).toBe(spec.yieldRank);
+    }
+    expect(categoryCeiling(budget, "working-facts")).toBe(2_400);
+    expect(categoryCeiling(budget, "extra-notes")).toBe(500);
+    expect(categoryCeiling(budget, "next-steps")).toBe(550);
+    expect(categoryCeiling(budget, "current-state-episodes")).toBe(1_400);
+    expect(categoryCeiling(budget, "pins")).toBe(1_000);
+    expect(categoryYieldOrder(budget)[0]).toBe("extra-notes");
+
+    const hierarchy = resolveTrimHierarchy().map((r) => r.id);
+    expect(hierarchy.indexOf("boilerplate-eliminate")).toBeLessThan(
+      hierarchy.indexOf("pin-width-cap"),
+    );
+    expect(TRIM_HIERARCHY.find((r) => r.id === "hard-clamp")!.yieldRank).toBeGreaterThan(
+      TRIM_HIERARCHY.find((r) => r.id === "pin-width-cap")!.yieldRank,
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1587,5 +1625,35 @@ describe("WS-C1 end to end", () => {
       }
     }
     expect(violations).toEqual([]);
+  });
+
+  it("distributes the design/26 v3 10,000-token budget and reorders pin-width-cap below boilerplate-eliminate", () => {
+    expect(CONTENT_CAP_TOKENS).toBe(10_000);
+    const budget = resolveCategoryBudget({}, 10_000);
+    expect(budget.cap).toBe(10_000);
+    expect(budget.allocated).toBe(10_000);
+    expect(budget.unallocated).toBe(0);
+    for (const [id, spec] of Object.entries(V3_BUDGET_EXPECTED.rows)) {
+      const row = budget.rows.find((r) => r.id === id);
+      expect(row, `missing v3 row ${id}`).toBeDefined();
+      expect(row!.tokens).toBe(spec.tokens);
+      expect(row!.evidenceGrade).toBe(spec.evidenceGrade);
+      expect(row!.resident).toBe(spec.resident);
+      expect(row!.yieldRank).toBe(spec.yieldRank);
+    }
+    expect(categoryCeiling(budget, "working-facts")).toBe(2_400);
+    expect(categoryCeiling(budget, "extra-notes")).toBe(500);
+    expect(categoryCeiling(budget, "next-steps")).toBe(550);
+    expect(categoryCeiling(budget, "current-state-episodes")).toBe(1_400);
+    expect(categoryCeiling(budget, "pins")).toBe(1_000);
+    expect(categoryYieldOrder(budget)[0]).toBe("extra-notes");
+
+    const hierarchy = resolveTrimHierarchy().map((r) => r.id);
+    expect(hierarchy.indexOf("boilerplate-eliminate")).toBeLessThan(
+      hierarchy.indexOf("pin-width-cap"),
+    );
+    expect(TRIM_HIERARCHY.find((r) => r.id === "hard-clamp")!.yieldRank).toBeGreaterThan(
+      TRIM_HIERARCHY.find((r) => r.id === "pin-width-cap")!.yieldRank,
+    );
   });
 });

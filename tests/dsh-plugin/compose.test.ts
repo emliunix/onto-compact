@@ -76,7 +76,7 @@ describe("P-dsh-08 arm overlays", () => {
     expect(active).not.toContain("author:");
     expect(active).toContain("authorConcurrency: 1");
     expect(active).toContain("mode: typesafe");
-    expect(active).toContain("maxContentTokens: 6000");
+    expect(active).toContain("maxContentTokens: 10000");
     for (const flag of ["intent", "deadEnd", "openLoops", "envFacts", "lexicon"]) {
       expect(active).toContain(`${flag}: false`);
     }
@@ -103,7 +103,7 @@ describe("P-dsh-08 arm overlays", () => {
     expect(active).not.toContain("author:");
     expect(active).toContain("authorConcurrency: 1");
     expect(active).toContain("mode: typesafe");
-    expect(active).toContain("maxContentTokens: 6000");
+    expect(active).toContain("maxContentTokens: 10000");
     for (const flag of ["intent", "deadEnd", "openLoops", "envFacts", "lexicon"]) {
       expect(active).toContain(`${flag}: false`);
     }

@@ -752,12 +752,10 @@ export async function runJevCardScan(
         // Pin high-confidence explicit owner/reviewer directives, approval gates, and
         // non-negotiable safety/privacy constraints verbatim; `extractPinText` strictly
         // excludes passive notification banners and routine tool tracebacks.
+        // Admit strictly at probability >= pinProbabilityThreshold (0.85 default; no backdoors).
         const isHardConstraintPin =
           Math.max(s1aProb, predicates.userCorrectionOrPushback) >=
-            config.pinProbabilityThreshold ||
-          predicates.userCorrectionOrPushback >= 0.62 ||
-          (predicates.collaborationOrTasteSignal >= 0.7 &&
-            predicates.userCorrectionOrPushback >= 0.42);
+          config.pinProbabilityThreshold;
         const isBorderline =
           (maxInstinctProb > 0.35 && maxInstinctProb < config.instinctSelectionThreshold) ||
           episodeConfidence < 0.65;

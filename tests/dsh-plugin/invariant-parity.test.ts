@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
+  parseOnto,
   scanCheckpointInvariants,
   splitInstinctLine,
 } from "../../packages/dsh-plugin/src/invariants.js";
@@ -135,5 +136,66 @@ describe("P-dsh-13 Python/TypeScript invariant parity", () => {
       expect(scan.counts, `counts @${index}`).toEqual(python[index]!.counts);
       expect(scan.diagnostics, `diagnostics @${index}`).toEqual(python[index]!.diagnostics);
     }
+  });
+
+  it("matches Python dual-heading parsing on the design/26 macro-frame headings", () => {
+    const digest = "fd94dcbb7623e04acc33c6f72d95442d313b1b3ab24461857747426c2ba3c3bd";
+    const macroCheckpoint = [
+      "<compacted-summary>",
+      "## Session Intent",
+      "- Ship the 10k macro-frame refactor cleanly.",
+      "## Standing Constraints",
+      "### Pinned Constraints",
+      "- [PIN-01 @ seq 9, p=0.92]: Never push without explicit approval.",
+      "### Active Instincts",
+      "- INST-01 [repo/env; seq 10]: When testing /app/src -> run pytest directly (Why: avoids wrapper downgrade)",
+      "- INST-02 [scope:everywhere; seq 12]: When in /tmp/x -> verify sha256:" + digest,
+      "## Current State",
+      "### State Now",
+      "- Build: passing on commit abc1234",
+      "### Working Facts",
+      "- FACT-01 [verified; seq 15] budget — CONTENT_CAP_TOKENS is 10000",
+      "### Episodes",
+      "### ep-01-closed — Cleanup (closed; seq 1..20)",
+      "Closed narrative line 1.",
+      "Closed narrative line 2 without outcome verb.",
+      "### Extra Notes",
+      "- NOTE-01 [seq 18] note: extra observation",
+      "### Reference Anchors",
+      "- commit abc1234 (seq 15)",
+      "## Next Steps",
+      "- Run full gate suite in /app/src.",
+      "</compacted-summary>",
+    ].join("\n");
+
+    const tsUnits = parseOnto(macroCheckpoint);
+    const tsScan = scanCheckpointInvariants(macroCheckpoint);
+    const python = JSON.parse(execFileSync(
+      "python3",
+      ["-c", [
+        "import json, sys, tempfile",
+        "from pathlib import Path",
+        "sys.path.insert(0, 'tests')",
+        "import checkpoint_invariant_scan as law",
+        "text = sys.stdin.read()",
+        "with tempfile.TemporaryDirectory() as directory:",
+        "    path = Path(directory) / 'macro.md'",
+        "    path.write_text(text)",
+        "    scanned = law.scan_checkpoint(path)",
+        "    print(json.dumps({'units': law.parse_onto(text), 'counts': scanned['invariants'], 'diagnostics': scanned['diagnostics']}))",
+      ].join("\n")],
+      { input: macroCheckpoint, encoding: "utf8" },
+    )) as {
+      units: Array<[string, string]>;
+      counts: Record<string, number>;
+      diagnostics: Record<string, string[]>;
+    };
+
+    expect(tsUnits).toEqual(python.units);
+    expect(tsScan.counts).toEqual(python.counts);
+    expect(tsScan.diagnostics).toEqual(python.diagnostics);
+    expect(tsScan.counts["INV-01"]).toBe(1);
+    expect(tsScan.counts["INV-02"]).toBe(2);
+    expect(tsScan.counts["INV-03"]).toBe(0);
   });
 });

@@ -35,7 +35,7 @@ describe("P-dsh-07 config extends the base schema", () => {
     expect(resolved.plugin.authorConcurrency).toBe(1);
     expect(resolved.plugin.jev.mode).toBe("heuristic");
     expect(resolved.plugin.jev.apiKeyEnv).toBe("TYPESAFE_API_KEY");
-    expect(resolved.plugin.maxContentTokens).toBe(6000);
+    expect(resolved.plugin.maxContentTokens).toBe(10000);
     expect(resolved.plugin.extraNotes).toBe(false);
     expect(resolved.plugin.jevProbes).toBeUndefined();
     expect(resolved.plugin.maxExtraNotesTokens).toBeUndefined();
@@ -77,7 +77,7 @@ describe("P-dsh-07 config extends the base schema", () => {
     expect(engine.config.modelPolicies?.[0]?.maxTokens).toBe(128000);
     expect(engine.pluginConfig.models).toBeUndefined();
     expect(engine.pluginConfig.authorConcurrency).toBe(1);
-    expect(engine.pluginConfig.maxContentTokens).toBe(6000);
+    expect(engine.pluginConfig.maxContentTokens).toBe(10000);
   });
 
   it("accepts extraNotes and jevProbes opt-ins without leaking them into inherited policy", () => {
