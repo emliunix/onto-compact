@@ -881,4 +881,60 @@ describe("M2 premise coherence on narrowed rewrite and instinct merge", () => {
     expect(mergedReverse.appliesWhile).toBeUndefined();
     expect(mergedReverse.recheckWhen).toBeUndefined();
   });
+
+  it("orders turn===1 autonomous recency by monotonic lastConfirmedSeq over creation anchorSeq and records supersededAtSeq tombstones (design/25)", () => {
+    const earlyCreatedLaterConfirmed = inst({
+      id: "INST-RECONFIRMED",
+      scope: "session",
+      trigger: "Running tests in /app/src",
+      reflex: "Use isolated tmpdir",
+      why: "Prevents fixture collision",
+      anchorSeq: 20,
+      lastConfirmedTurn: 1,
+      lastConfirmedSeq: 200,
+    });
+    const newerCreatedUnconfirmed = inst({
+      id: "INST-UNCONFIRMED",
+      scope: "session",
+      trigger: "Inspecting logs in /app/var",
+      reflex: "Tail last 50 lines",
+      why: "Reduces stdout noise",
+      anchorSeq: 80,
+      lastConfirmedTurn: 1,
+    });
+    const ctx = {
+      maxTurn: 1,
+      siblings: [earlyCreatedLaterConfirmed, newerCreatedUnconfirmed],
+    };
+    // Confirmed at seq 200 MUST outrank unconfirmed rule created at anchorSeq 80
+    expect(instinctSeverityScore(earlyCreatedLaterConfirmed, ctx)).toBeGreaterThan(
+      instinctSeverityScore(newerCreatedUnconfirmed, ctx),
+    );
+
+    // Capacity eviction under cap=1 keeps the rule confirmed at seq 200 and does NOT put evicted rule into Class A tombstones
+    const merged = mergeAndEnforceInstinctCap(
+      [earlyCreatedLaterConfirmed, newerCreatedUnconfirmed],
+      [],
+      [],
+      1,
+      { currentTurn: 1, currentSeq: 210 },
+    );
+    expect(merged.active.map((i) => i.id)).toEqual(["INST-RECONFIRMED"]);
+    expect(merged.evicted.map((i) => i.id)).toEqual(["INST-UNCONFIRMED"]);
+    expect(merged.superseded).toHaveLength(0);
+
+    // Superseding an instinct writes monotonic supersededAtSeq & lastConfirmedSeq on Class A tombstone
+    const sup = mergeAndEnforceInstinctCap(
+      [earlyCreatedLaterConfirmed],
+      [],
+      [{ instinctId: "INST-RECONFIRMED", verdict: "superseded", confidence: 0.95, evidenceSeq: 240 }],
+      5,
+      { currentTurn: 1, currentSeq: 240 },
+    );
+    expect(sup.superseded[0]).toMatchObject({
+      id: "INST-RECONFIRMED",
+      supersededAtSeq: 240,
+      lastConfirmedSeq: 200,
+    });
+  });
 });

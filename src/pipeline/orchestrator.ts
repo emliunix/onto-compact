@@ -14,8 +14,10 @@
 import {
   allocateNonCollidingInstinctId,
   applySteeredWorkingFactRetirements,
-  applyWorkingFactBeliefRevision,
+  applyWorkingFactClusterRevisions,
   assertShrinkInvariant,
+  buildWorkingFactClusters,
+  collapseClusterDuplicates,
   DEFAULT_MAX_EPISODES,
   MAX_APPLIES_WHILE_CHARS,
   MAX_RECHECK_WHEN_CHARS,
@@ -81,6 +83,7 @@ import {
   buildColdPass2ConsolidationPrompt,
   buildColdPass2EpisodePrompt,
   buildColdPass2InstinctPrompt,
+  buildPass0PriorEpisodesContext,
   buildPass0Prompt,
   buildPass2RecoverPrompt,
   buildWarmPrefixSteeringPrompt,
@@ -116,6 +119,7 @@ import type {
   DiagnosticTriggerKind,
   DshMessage,
   DshUsage,
+  EditStalenessEvent,
   EpisodeRecord,
   ExtraNoteRecord,
   InstinctMergeStats,
@@ -136,6 +140,9 @@ import type {
   StepCard,
   SupersededInstinctAudit,
   SupersessionDecision,
+  WorkingFactCluster,
+  WorkingFactClusterDecision,
+  WorkingFactEpistemicTombstone,
   WorkingFactLintDropSummary,
   WorkingFactRecord,
 } from "../types.js";
@@ -502,6 +509,8 @@ export class OntoCompactOrchestrator {
     workingFactSteering?: SerializeCheckpointOptions["workingFactSteering"];
     onWorkingFactsTrim?: (stats: { demotedToPointer: number; trimmed: number }) => void;
     instinctRankingContext?: SerializeCheckpointOptions["instinctRankingContext"];
+    currentTurn?: number | undefined;
+    currentSeq?: number | undefined;
   }): SerializeCheckpointOptions {
     return {
       ...extra,
@@ -772,6 +781,7 @@ export class OntoCompactOrchestrator {
     }, 0);
 
     const currentTurn = span.cards.reduce((m, c) => Math.max(m, c.turn), 0);
+    const currentSeq = span.span.end;
     const cardsById = new Map(span.cards.map((c) => [c.cardId, c]));
 
     // Iteration-2 deterministic authoring support (no model cost): the session-level
@@ -861,17 +871,10 @@ export class OntoCompactOrchestrator {
     // Pass 0 — Unified compact ontology generation (conditioned on steering knobs)
     // =========================================================================
     const pass0Started = Date.now();
-    const priorEpisodesText =
-      priorManifest.episodes.length > 0
-        ? JSON.stringify(
-            priorManifest.episodes.map((e) => ({
-              id: e.id,
-              title: e.title,
-              status: e.status,
-              seqRanges: e.seqRanges,
-            })),
-          )
-        : "[]";
+    const priorEpisodesText = buildPass0PriorEpisodesContext(
+      priorManifest.episodes,
+      priorManifest.activeNextSteps,
+    );
 
     const pass0Prompt = buildPass0Prompt(priorEpisodesText, appliedKnobs);
     const outlineForPass0 = formatTurnOutline(span.turnOutline, 6_000);
@@ -1750,6 +1753,7 @@ export class OntoCompactOrchestrator {
       {
         ...(priorManifest.supersededInstincts ? { priorSuperseded: priorManifest.supersededInstincts } : {}),
         currentTurn,
+        currentSeq,
         ...rankingContext,
         ...(consolidationGroups ? { consolidationGroups } : {}),
       },
@@ -2173,8 +2177,16 @@ export class OntoCompactOrchestrator {
 
     let mergedWorkingFacts: WorkingFactRecord[] | undefined;
     let mergedArchivedWorkingFacts: ArchivedWorkingFact[] | undefined;
+    let mergedEpistemicTombstones: WorkingFactEpistemicTombstone[] | undefined;
+    const carriedCapacityEvicted =
+      this.policy.workingFacts === true &&
+      priorManifest.capacityEvictedWorkingFacts &&
+      priorManifest.capacityEvictedWorkingFacts.length > 0
+        ? priorManifest.capacityEvictedWorkingFacts
+        : undefined;
     if (this.policy.workingFacts === true) {
       const priorFacts = priorManifest.workingFacts ?? [];
+      const priorTombstones = priorManifest.epistemicTombstones ?? [];
       const inheritedIds = new Set(priorFacts.map((f) => f.id));
       const liveSurfaceEvidence = extractLiveSurfaceProvenanceEvidence(span.liveSurfacePrefix);
       const extraEvidenceTexts: string[] = [];
@@ -2245,52 +2257,84 @@ export class OntoCompactOrchestrator {
         remappedKeptFacts,
         mergedEpisodes,
         currentTurn,
+        {
+          priorEpistemicTombstones: priorTombstones,
+          currentSeq,
+        },
       );
       let wfActive = wfMerged.active;
-      let wfArchived = wfMerged.archived;
+      let wfDormant = wfMerged.dormant;
+      let wfTombstones = wfMerged.epistemicTombstones;
       workingFactsRetired = wfMerged.stats.retired;
 
-      // design/19: apply clamped steered retirements (`retireFactIds`).
+      // design/19 + design/25: steered retirements move into Class A `epistemicTombstones`.
       if (appliedKnobs.retireFactIds && appliedKnobs.retireFactIds.length > 0) {
         const steeredRet = applySteeredWorkingFactRetirements(
           wfActive,
-          wfArchived,
+          wfDormant,
           appliedKnobs.retireFactIds,
           currentTurn,
+          { priorEpistemicTombstones: wfTombstones, currentSeq },
         );
         wfActive = steeredRet.active;
-        wfArchived = steeredRet.archived;
+        wfDormant = steeredRet.dormant;
+        wfTombstones = steeredRet.epistemicTombstones;
         workingFactsRetired += steeredRet.retiredCount;
       }
 
-      // design/18: two-stage blocked Working-Fact belief revision (`O(N)` blocker + 1 JEV batch).
+      // design/25: cluster-first Working-Fact revision strictly BEFORE Landlord/MMR eviction.
       if (wfActive.length >= 2) {
         const newlyAuthoredIds = new Set(
           wfActive.filter((f) => !inheritedIds.has(f.id)).map((f) => f.id),
         );
         const candidatePairs = findWorkingFactCandidatePairs(wfActive, newlyAuthoredIds, 24);
-        if (candidatePairs.length > 0 && this.jevScanner.isCalibrated()) {
-          const revRes = await this.jevScanner.evaluateWorkingFactBeliefRevision(
-            wfActive,
-            candidatePairs,
-            signal,
-          );
-          noteJev(revRes);
-          workingFactsBeliefRevisionCalls += revRes.calls;
-          const appliedRev = applyWorkingFactBeliefRevision(
-            wfActive,
-            wfArchived,
-            revRes.decisions,
-            currentTurn,
-          );
-          wfActive = appliedRev.active;
-          wfArchived = appliedRev.archived;
-          workingFactsBeliefArchived += appliedRev.archivedCount;
+        if (candidatePairs.length > 0) {
+          const editWitnesses = extractEditStalenessWitnesses(span.cards);
+          const rawClusters = buildWorkingFactClusters(wfActive, candidatePairs, editWitnesses);
+          const revisionEntries: Array<{
+            cluster: WorkingFactCluster;
+            decision?: WorkingFactClusterDecision;
+            collapsedTombstones?: WorkingFactEpistemicTombstone[];
+            collapsedArchived?: ArchivedWorkingFact[];
+          }> = [];
+          for (const rawCluster of rawClusters) {
+            const collapsed = collapseClusterDuplicates(rawCluster, currentTurn, currentSeq);
+            let decision: WorkingFactClusterDecision | undefined;
+            if (collapsed.cluster.members.length >= 2 && this.jevScanner.isCalibrated()) {
+              const clusterRes = await this.jevScanner.evaluateWorkingFactClusterRevision(
+                collapsed.cluster,
+                signal,
+              );
+              noteJev(clusterRes);
+              workingFactsBeliefRevisionCalls += clusterRes.calls;
+              decision = clusterRes.decisions[0];
+            }
+            revisionEntries.push({
+              cluster: collapsed.cluster,
+              ...(decision ? { decision } : {}),
+              ...(collapsed.tombstones.length > 0 ? { collapsedTombstones: collapsed.tombstones } : {}),
+            });
+          }
+          if (revisionEntries.length > 0) {
+            const appliedRev = applyWorkingFactClusterRevisions(
+              wfActive,
+              wfDormant,
+              wfTombstones,
+              revisionEntries,
+              currentTurn,
+              currentSeq,
+            );
+            wfActive = appliedRev.active;
+            wfDormant = appliedRev.archived;
+            wfTombstones = appliedRev.epistemicTombstones;
+            workingFactsBeliefArchived += appliedRev.archivedCount;
+          }
         }
       }
 
       if (wfActive.length > 0) mergedWorkingFacts = wfActive;
-      if (wfArchived.length > 0) mergedArchivedWorkingFacts = wfArchived;
+      if (wfDormant.length > 0) mergedArchivedWorkingFacts = wfDormant;
+      if (wfTombstones.length > 0) mergedEpistemicTombstones = wfTombstones;
     }
 
     const finalManifest: CheckpointManifest = {
@@ -2300,7 +2344,9 @@ export class OntoCompactOrchestrator {
       pinnedConstraints: scopedPins,
       ...(mergedExtraNotes ? { extraNotes: mergedExtraNotes } : {}),
       ...(mergedWorkingFacts ? { workingFacts: mergedWorkingFacts } : {}),
+      ...(mergedEpistemicTombstones ? { epistemicTombstones: mergedEpistemicTombstones } : {}),
       ...(mergedArchivedWorkingFacts ? { archivedWorkingFacts: mergedArchivedWorkingFacts } : {}),
+      ...(carriedCapacityEvicted ? { capacityEvictedWorkingFacts: carriedCapacityEvicted } : {}),
       ...(crossEpisodeDependencies.length > 0 ? { crossEpisodeDependencies } : {}),
       ...(activeNextSteps.length > 0 ? { activeNextSteps } : {}),
       ...(supersededAudit.length > 0 ? { supersededInstincts: supersededAudit } : {}),
@@ -2323,7 +2369,7 @@ export class OntoCompactOrchestrator {
         (appliedKnobs.demoteToPointerIds?.length ?? 0) > 0)
     ) {
       const activeWfIds = new Set((mergedWorkingFacts ?? []).map((f) => f.id));
-      const archivedWf = mergedArchivedWorkingFacts ?? [];
+      const archivedWf = mergedEpistemicTombstones ?? [];
       const keepValueFactIds = remapSteeredFactIds(
         appliedKnobs.keepValueFactIds,
         activeWfIds,
@@ -2357,6 +2403,8 @@ export class OntoCompactOrchestrator {
         homePrefix,
         uuidIndex,
         instinctRankingContext: rankingContext,
+        currentTurn,
+        currentSeq,
         ...(steeredWfCap !== undefined ? { maxWorkingFactsTokens: steeredWfCap } : {}),
         ...(workingFactSteering !== undefined ? { workingFactSteering } : {}),
         onWorkingFactsTrim: (stats) => {
@@ -2773,6 +2821,81 @@ function deduplicatePinsBySeq(
     combined.push(p);
   }
   return combined;
+}
+
+const DIRECT_MUTATION_TOOL_RE =
+  /^(?:write|edit|patch|apply_patch|create_file|write_file|edit_file|replace_file_content|multi_replace_file_content|notebook_edit)$/i;
+const SHELL_OR_EXEC_TOOL_RE = /^(?:bash|sh|shell|exec|run_command|python|python3)$/i;
+const MUTATING_SHELL_CMD_RE =
+  /\b(?:gcc|g\+\+|clang|clang\+\+|make|cmake|ninja|cargo|rustc|go\s+build|npm\s+run\s+build|tsc|javac|ld|ar|sed\s+-i|tee|patch|apply_patch|git\s+(?:apply|checkout|reset|commit|merge)|write_text|write_bytes)\b|(?:^|[^0-9&])>{1,2}\s*(?!\/dev\/null\b|&\d)\S+/i;
+const MUTATION_PATH_RE =
+  /\/(?:[\w.+-]+\/)+[\w.+-]+|\b[\w.-]+\.(?:c|h|cpp|hpp|cc|py|ts|tsx|js|jsx|rs|go|java|json|toml|yaml|yml|md|sh|o|a|so|elf|bin|wasm)\b/gi;
+const MUTATION_SYM_RE = /\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|\b[a-z]+[A-Z][a-zA-Z0-9]*\b/g;
+
+/**
+ * Deterministically extract write/edit/build mutation witnesses from span tool calls, PTC
+ * dispatches, and tool outputs (`design/25`) so cluster belief revision knows whether an older
+ * measurement or verification was potentially invalidated by an intervening mutation.
+ */
+export function extractEditStalenessWitnesses(cards: readonly StepCard[]): EditStalenessEvent[] {
+  const events: EditStalenessEvent[] = [];
+
+  const extractDetails = (text: string): { paths: string[]; symbols: string[] } => {
+    const paths = new Set<string>();
+    const symbols = new Set<string>();
+    for (const m of text.matchAll(MUTATION_PATH_RE)) {
+      const cleaned = m[0].replace(/[.,;:)"'`]+$/, "");
+      if (cleaned.length >= 3) paths.add(cleaned);
+    }
+    for (const m of text.matchAll(MUTATION_SYM_RE)) {
+      if (m[0].length >= 4) symbols.add(m[0]);
+    }
+    return { paths: [...paths], symbols: [...symbols] };
+  };
+
+  for (const card of cards) {
+    const outputsByCallId = new Map<string, string>();
+    for (const out of card.toolOutputs) {
+      if (out.callId) outputsByCallId.set(out.callId, out.fullText || out.preview);
+    }
+    for (const tc of card.toolCalls) {
+      const argsText = tc.rawArguments || tc.argsPreview || "";
+      const outText = tc.callId ? (outputsByCallId.get(tc.callId) ?? "") : "";
+      const isDirect = DIRECT_MUTATION_TOOL_RE.test(tc.name);
+      const isMutatingShell =
+        SHELL_OR_EXEC_TOOL_RE.test(tc.name) && MUTATING_SHELL_CMD_RE.test(`${argsText}\n${outText}`);
+      if (!isDirect && !isMutatingShell) continue;
+      const details = extractDetails(`${argsText}\n${outText}`);
+      if (details.paths.length === 0 && details.symbols.length === 0) continue;
+      events.push({
+        seq: tc.seq,
+        toolName: tc.name,
+        paths: details.paths,
+        symbols: details.symbols,
+        summary: `${tc.name}(${tc.argsPreview.replace(/\s+/g, " ").slice(0, 80)})`,
+      });
+    }
+    for (const ptc of card.ptcDispatches) {
+      const argsText = ptc.rawArguments || ptc.argsPreview || "";
+      const outText = ptc.fullOutput || ptc.outputPreview || "";
+      const isDirect = DIRECT_MUTATION_TOOL_RE.test(ptc.name);
+      const isMutatingShell =
+        SHELL_OR_EXEC_TOOL_RE.test(ptc.name) && MUTATING_SHELL_CMD_RE.test(`${argsText}\n${outText}`);
+      if (!isDirect && !isMutatingShell) continue;
+      const details = extractDetails(`${argsText}\n${outText}`);
+      if (details.paths.length === 0 && details.symbols.length === 0) continue;
+      events.push({
+        seq: ptc.seq,
+        toolName: ptc.name,
+        paths: details.paths,
+        symbols: details.symbols,
+        summary: `${ptc.name}(${ptc.argsPreview.replace(/\s+/g, " ").slice(0, 80)})`,
+      });
+    }
+  }
+
+  events.sort((a, b) => a.seq - b.seq);
+  return events;
 }
 
 function applyPinTokenBudget(

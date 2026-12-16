@@ -14,6 +14,7 @@ import { estimateTextTokens } from "../../src/projection/tokens.js";
 import type {
   InstinctRecord,
   WorkingFactCandidatePair,
+  WorkingFactCluster,
   WorkingFactRecord,
   WorkingFactRevisionAction,
 } from "../../src/types.js";
@@ -455,5 +456,155 @@ describe("evaluateWorkingFactBeliefRevision", () => {
     expect(serialized).not.toContain("BYSTANDER_CLAIM_ZZZ");
     expect(estimateTextTokens(serialized)).toBeLessThanOrEqual(JEV_SAFE_STATE_TOKEN_BUDGET);
     expect(estimateTextTokens(serialized)).toBeLessThanOrEqual(JEV_MAX_STATE_TOKENS);
+  });
+});
+
+describe("evaluateWorkingFactClusterRevision (design/25 listwise cluster probe)", () => {
+  it("dispatches one listwise JEV call per cluster sorted chronologically by seq with epistemicStatus and editStale flags", async () => {
+    const cluster: WorkingFactCluster = {
+      clusterId: "CL-F1",
+      members: [
+        // Intentionally unsorted input order to prove probe sorts chronologically by seq
+        {
+          fact: fact({
+            id: "F3",
+            subject: "scene:sphere",
+            claim: "sphere_center=(0,-0.25,-5)",
+            epistemicStatus: "derived",
+            sourceSeq: 90,
+          }),
+          editStale: false,
+        },
+        {
+          fact: fact({
+            id: "F1",
+            subject: "orig:sphere",
+            claim: "sphere_center=(0,-1,-5)",
+            epistemicStatus: "measured",
+            sourceSeq: 20,
+            location: "/app/scene.c:10",
+          }),
+          editStale: true,
+          staleWitnessSeq: 50,
+          staleWitnessSummary: "edit(/app/scene.c)",
+        },
+        {
+          fact: fact({
+            id: "F2",
+            subject: "scene:sphere_v2",
+            claim: "sphere_center=(0,-0.5,-5)",
+            epistemicStatus: "verified",
+            sourceSeq: 40,
+          }),
+          editStale: true,
+          staleWitnessSeq: 50,
+        },
+      ],
+      pairs: [
+        { olderId: "F1", newerId: "F2" },
+        { olderId: "F2", newerId: "F3" },
+      ],
+    };
+
+    const { backend, requests } = recordingBackend(true, (question) => ({
+      id: question.id,
+      kind: "choose",
+      value: "single_winner__F3__post_edit_update",
+      confidence: 0.91,
+      basis: "calibrated",
+    }));
+
+    const result = await new JevScanner({ judgeBackend: backend }).evaluateWorkingFactClusterRevision(
+      cluster,
+    );
+    expect(requests).toHaveLength(1);
+    expect(result.calls).toBe(1);
+    expect(result.questions).toBe(1);
+    expect(result.clustersConsidered).toBe(1);
+    expect(result.decisions).toEqual([
+      {
+        clusterId: "CL-F1",
+        outcome: "single_winner",
+        winnerId: "F3",
+        defeatReason: "post-edit update",
+        confidence: 0.91,
+      },
+    ]);
+
+    const state = asRecord(requests[0]!.state);
+    const witnessed = state["facts"] as Array<Record<string, unknown>>;
+    expect(witnessed.map((w) => w["id"])).toEqual(["F1", "F2", "F3"]);
+    expect(witnessed[0]).toMatchObject({
+      id: "F1",
+      epistemicStatus: "measured",
+      sourceSeq: 20,
+      editStale: true,
+      staleWitnessSeq: 50,
+    });
+    expect(witnessed[2]).toMatchObject({
+      id: "F3",
+      epistemicStatus: "derived",
+      sourceSeq: 90,
+      editStale: false,
+    });
+    const q = requests[0]!.questions[0]!;
+    expect(q.kind).toBe("choose");
+    expect(q.options?.some((o) => o.id === "unresolved_conflict")).toBe(true);
+    expect(q.options?.some((o) => o.id === "orthogonal_siblings")).toBe(true);
+  });
+
+  it("supports unresolved_conflict, orthogonal_siblings, confidence < 0.70 fallback, and uncalibrated zero-call guard", async () => {
+    const cluster: WorkingFactCluster = {
+      clusterId: "CL-PAIR",
+      members: [
+        { fact: fact({ id: "A", claim: "timeout=5s", epistemicStatus: "measured", sourceSeq: 10 }), editStale: false },
+        { fact: fact({ id: "B", claim: "timeout=10s", epistemicStatus: "measured", sourceSeq: 20 }), editStale: false },
+      ],
+      pairs: [{ olderId: "A", newerId: "B" }],
+    };
+
+    const conflictMock = recordingBackend(true, (q) => ({
+      id: q.id,
+      kind: "choose",
+      value: "unresolved_conflict",
+      confidence: 0.85,
+      basis: "calibrated",
+    }));
+    const conflictRes = await new JevScanner({
+      judgeBackend: conflictMock.backend,
+    }).evaluateWorkingFactClusterRevision(cluster);
+    expect(conflictRes.decisions[0]).toEqual({
+      clusterId: "CL-PAIR",
+      outcome: "unresolved_conflict",
+      confidence: 0.85,
+    });
+
+    const lowConfMock = recordingBackend(true, (q) => ({
+      id: q.id,
+      kind: "choose",
+      value: "single_winner__B__newer_verification",
+      confidence: 0.69,
+      basis: "calibrated",
+    }));
+    const lowConfRes = await new JevScanner({
+      judgeBackend: lowConfMock.backend,
+    }).evaluateWorkingFactClusterRevision(cluster);
+    expect(lowConfRes.decisions[0]!.outcome).toBe("orthogonal_siblings");
+
+    let uncalCalls = 0;
+    const uncalibrated: JudgeBackend = {
+      id: "uncal-cluster",
+      capabilities: capabilities(false),
+      async complete() {
+        uncalCalls++;
+        throw new Error("must not call uncalibrated");
+      },
+    };
+    const uncalRes = await new JevScanner({
+      judgeBackend: uncalibrated,
+    }).evaluateWorkingFactClusterRevision(cluster);
+    expect(uncalCalls).toBe(0);
+    expect(uncalRes.calls).toBe(0);
+    expect(uncalRes.decisions[0]!.outcome).toBe("orthogonal_siblings");
   });
 });

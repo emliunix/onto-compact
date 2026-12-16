@@ -15,6 +15,9 @@ import { describe, expect, it } from "vitest";
 import {
   applySteeredWorkingFactRetirements,
   applyWorkingFactBeliefRevision,
+  applyWorkingFactClusterRevision,
+  buildWorkingFactClusters,
+  collapseClusterDuplicates,
   extractLiveSurfaceProvenanceEvidence,
   findWorkingFactCandidatePairs,
   instinctSeverityScore,
@@ -2233,5 +2236,282 @@ describe("Normalized provenance lint & bounded PluginReceipt drop telemetry", ()
       "FACT-LIVE-MISMATCH",
       "FACT-PROSE-PRIOR",
     ]);
+  });
+});
+
+describe("design/25 cluster-first belief revision and three-class forgetting", () => {
+  it("builds order-independent connected components under candidate-pair permutation and collapses subset duplicates deterministically", () => {
+    const f1 = makeFact({
+      id: "FACT-01",
+      subject: "/app/orig:.rodata",
+      kind: "pointer",
+      claim: "fov=45.00",
+      location: "/app/scene.h",
+      epistemicStatus: "derived",
+      sourceSeq: 10,
+      producedByEpisode: "ep-1",
+      activeForEpisodes: ["ep-1"],
+    });
+    const f2 = makeFact({
+      id: "FACT-02",
+      subject: "scene:camera_full",
+      kind: "value",
+      claim: "camera_pos=(0,0,0) fov=45.00 in /app/orig",
+      location: "/app/scene.h:1-24",
+      epistemicStatus: "verified",
+      sourceSeq: 20,
+      lastConfirmedSeq: 35,
+      producedByEpisode: "ep-2",
+      activeForEpisodes: ["ep-2"],
+    });
+    const f3 = makeFact({
+      id: "FACT-03",
+      subject: "scene:camera_override",
+      kind: "value",
+      claim: "camera_pos=(0,1,-2) fov=60.00 in /app/orig",
+      location: "/app/scene.h:1-24",
+      epistemicStatus: "verified",
+      sourceSeq: 50,
+      producedByEpisode: "ep-3",
+      activeForEpisodes: ["ep-3"],
+    });
+    const pairsForward = [
+      { olderId: "FACT-01", newerId: "FACT-02", overlapScore: 0.9 },
+      { olderId: "FACT-02", newerId: "FACT-03", overlapScore: 0.85 },
+    ];
+    const pairsReversed = [
+      { olderId: "FACT-02", newerId: "FACT-03", overlapScore: 0.85 },
+      { olderId: "FACT-01", newerId: "FACT-02", overlapScore: 0.9 },
+    ];
+
+    const cFwd = buildWorkingFactClusters([f1, f2, f3], pairsForward);
+    const cRev = buildWorkingFactClusters([f3, f1, f2], pairsReversed);
+    expect(cFwd).toHaveLength(1);
+    expect(cRev).toHaveLength(1);
+    expect(cFwd[0]!.clusterId).toBe(cRev[0]!.clusterId);
+    expect(cFwd[0]!.members.map((m) => m.fact.id)).toEqual(["FACT-01", "FACT-02", "FACT-03"]);
+    expect(cRev[0]!.members.map((m) => m.fact.id)).toEqual(["FACT-01", "FACT-02", "FACT-03"]);
+
+    // Subset duplicate collapse fuses FACT-01 into FACT-02 with zero contrastive suffix
+    const colFwd = collapseClusterDuplicates(cFwd[0]!, 1, 60);
+    const colRev = collapseClusterDuplicates(cRev[0]!, 1, 60);
+    expect(colFwd.collapsedCount).toBe(1);
+    expect(colFwd.cluster.members.map((m) => m.fact.id)).toEqual(["FACT-02", "FACT-03"]);
+    expect(colRev.cluster.members.map((m) => m.fact.id)).toEqual(["FACT-02", "FACT-03"]);
+    const fusedF2 = colFwd.cluster.members[0]!.fact;
+    expect(fusedF2.kind).toBe("value");
+    expect(fusedF2.location).toBe("/app/scene.h:1-24");
+    expect(fusedF2.epistemicStatus).toBe("verified");
+    expect(fusedF2.lastConfirmedSeq).toBe(35);
+    expect(fusedF2.activeForEpisodes).toEqual(["ep-2", "ep-1"]);
+    expect(fusedF2.defeated).toBeUndefined();
+
+    // Resolving cluster gives identical survivor, activeForEpisodes union, and tombstone set
+    const resFwd = applyWorkingFactClusterRevision(
+      [fusedF2, f3],
+      [],
+      colFwd.tombstones,
+      colFwd.cluster,
+      { clusterId: colFwd.cluster.clusterId, outcome: "single_winner", winnerId: "FACT-03", defeatReason: "newer verification", confidence: 0.9 },
+      1,
+      60,
+    );
+    const resRev = applyWorkingFactClusterRevision(
+      [colRev.cluster.members[0]!.fact, f3],
+      [],
+      colRev.tombstones,
+      colRev.cluster,
+      { clusterId: colRev.cluster.clusterId, outcome: "single_winner", winnerId: "FACT-03", defeatReason: "newer verification", confidence: 0.9 },
+      1,
+      60,
+    );
+    expect(resFwd.active.map((f) => f.id)).toEqual(["FACT-03"]);
+    expect(resRev.active.map((f) => f.id)).toEqual(["FACT-03"]);
+    expect(resFwd.active[0]!.activeForEpisodes).toEqual(["ep-3", "ep-2", "ep-1"]);
+    expect(resRev.active[0]!.activeForEpisodes).toEqual(["ep-3", "ep-2", "ep-1"]);
+    expect(resFwd.epistemicTombstones.map((t) => t.id).sort()).toEqual(["FACT-01", "FACT-02"]);
+    expect(resRev.epistemicTombstones.map((t) => t.id).sort()).toEqual(["FACT-01", "FACT-02"]);
+  });
+
+  it("blocks unverified hypothesis from overwriting unedited verified claim while allowing post-edit derived to supersede stale measured claim", () => {
+    const verifiedFact = makeFact({
+      id: "FACT-01",
+      subject: "/app/orig:.rodata",
+      claim: "sphere_center=(0,-1,-5)",
+      location: "/app/orig",
+      epistemicStatus: "verified",
+      sourceSeq: 20,
+      activeForEpisodes: ["ep-1"],
+    });
+    const hypothesisFact = makeFact({
+      id: "FACT-02",
+      subject: "scene:guess",
+      claim: "sphere_center=(0,0,-5)",
+      epistemicStatus: "hypothesis",
+      sourceSeq: 80,
+      activeForEpisodes: ["ep-2"],
+    });
+    const uneditedCluster = buildWorkingFactClusters(
+      [verifiedFact, hypothesisFact],
+      [{ olderId: "FACT-01", newerId: "FACT-02" }],
+      [],
+    )[0]!;
+    const guarded = applyWorkingFactClusterRevision(
+      [verifiedFact, hypothesisFact],
+      [],
+      [],
+      uneditedCluster,
+      // Even if a classifier proposed the newer hypothesis as winner, entrenchment blocks it!
+      { clusterId: uneditedCluster.clusterId, outcome: "single_winner", winnerId: "FACT-02", defeatReason: "newer guess", confidence: 0.9 },
+      1,
+      90,
+    );
+    expect(guarded.active.map((f) => f.id)).toEqual(["FACT-01"]);
+    expect(guarded.epistemicTombstones.some((t) => t.id === "FACT-02" && t.supersededBy === "FACT-01")).toBe(true);
+
+    // Post-edit derived supersedes editStale measured claim
+    const measuredFact = makeFact({
+      id: "FACT-10",
+      subject: "/app/render.c:step",
+      claim: "ray_step=0.05",
+      location: "/app/render.c:12",
+      epistemicStatus: "measured",
+      sourceSeq: 30,
+      activeForEpisodes: ["ep-1"],
+    });
+    const postEditDerived = makeFact({
+      id: "FACT-11",
+      subject: "/app/render.c:step_new",
+      claim: "ray_step=0.01",
+      location: "/app/render.c:12",
+      epistemicStatus: "derived",
+      sourceSeq: 60,
+      activeForEpisodes: ["ep-1"],
+    });
+    const editCluster = buildWorkingFactClusters(
+      [measuredFact, postEditDerived],
+      [{ olderId: "FACT-10", newerId: "FACT-11" }],
+      [{ seq: 45, toolName: "edit", paths: ["/app/render.c"], symbols: ["ray_step"], summary: "edit /app/render.c" }],
+    )[0]!;
+    expect(editCluster.members[0]!.editStale).toBe(true);
+    expect(editCluster.members[0]!.staleWitnessSeq).toBe(45);
+    const superseded = applyWorkingFactClusterRevision(
+      [measuredFact, postEditDerived],
+      [],
+      [],
+      editCluster,
+      { clusterId: editCluster.clusterId, outcome: "single_winner", winnerId: "FACT-11", defeatReason: "post-edit update", confidence: 0.9 },
+      1,
+      65,
+    );
+    expect(superseded.active.map((f) => f.id)).toEqual(["FACT-11"]);
+    expect(superseded.active[0]!.defeated).toMatchObject({
+      defeatedClaim: "ray_step=0.05",
+      reason: "stale after edit at seq 45",
+    });
+  });
+
+  it("isolates Class A epistemic tombstones from Class B reopen-grace cache and blocks zombie resurrection", () => {
+    const epOpen = makeEpisode({ id: "ep-1", status: "open" });
+    const epClosed = makeEpisode({ id: "ep-1", status: "closed" });
+
+    // Seed 1 dormant retired fact from closed ep-1
+    const dormantInit = mergeWorkingFacts(
+      [
+        makeFact({
+          id: "FACT-DORMANT",
+          subject: "/app/dormant.c:const",
+          claim: "dormant_val=42",
+          location: "/app/dormant.c:1",
+          producedByEpisode: "ep-1",
+          activeForEpisodes: ["ep-1"],
+          sourceSeq: 10,
+        }),
+      ],
+      [],
+      [],
+      [epClosed],
+      1,
+      { currentSeq: 20, reopenGraceCompactions: 3 },
+    );
+    expect(dormantInit.dormant).toHaveLength(1);
+    expect(dormantInit.dormant[0]!.reopenGraceRemaining).toBe(3);
+    expect(dormantInit.dormant[0]!.archivedAtSeq).toBe(20);
+
+    // Churn 70 supersessions (> MAX_EPISTEMIC_TOMBSTONES=64 & > MAX_ARCHIVED_WORKING_FACTS=40)
+    // alongside the dormant retired fact -> dormant fact MUST NOT be evicted!
+    const epOther = makeEpisode({ id: "ep-churn", status: "open" });
+    let active: WorkingFactRecord[] = [
+      makeFact({
+        id: "FACT-CHURN",
+        subject: "churn:counter",
+        claim: "iter=0",
+        producedByEpisode: "ep-churn",
+        activeForEpisodes: ["ep-churn"],
+        sourceSeq: 25,
+      }),
+    ];
+    let tombstones = dormantInit.epistemicTombstones;
+    let dormant = dormantInit.dormant;
+    for (let i = 1; i <= 70; i++) {
+      const m = mergeWorkingFacts(
+        active,
+        dormant,
+        [
+          makeFact({
+            id: "FACT-00",
+            subject: "churn:counter",
+            claim: `iter=${i}`,
+            producedByEpisode: "ep-churn",
+            activeForEpisodes: ["ep-churn"],
+            sourceSeq: 25 + i,
+          }),
+        ],
+        [epClosed, epOther],
+        1 + i,
+        { priorEpistemicTombstones: tombstones, currentSeq: 25 + i, reopenGraceCompactions: 3 },
+      );
+      active = m.active;
+      tombstones = m.epistemicTombstones;
+      // Keep dormant refreshed at grace 3 for the isolation test by checking on step 2 (within grace 3)
+      if (i === 2) {
+        expect(m.dormant.some((d) => d.id === "FACT-DORMANT")).toBe(true);
+      }
+      dormant = m.dormant;
+    }
+
+    // Reopen within grace window from a 70-tombstone Class A state still rematerializes dormant fact!
+    const reopened = mergeWorkingFacts(
+      active,
+      dormantInit.dormant,
+      [
+        // Attempted zombie resurrection of tombstoned iter=1 at older seq -> MUST be blocked
+        makeFact({
+          id: "FACT-ZOMBIE",
+          subject: "churn:counter",
+          claim: "iter=1",
+          producedByEpisode: "ep-churn",
+          activeForEpisodes: ["ep-churn"],
+          sourceSeq: 26,
+        }),
+      ],
+      [epOpen, epOther],
+      80,
+      { priorEpistemicTombstones: tombstones, currentSeq: 120, reopenGraceCompactions: 3 },
+    );
+    expect(reopened.stats.rematerialized).toBe(1);
+    expect(reopened.active.some((f) => f.id === "FACT-DORMANT" && f.kind === "pointer")).toBe(true);
+    expect(reopened.stats.resurrectionBlocked).toBeGreaterThanOrEqual(1);
+    expect(reopened.active.some((f) => f.claim === "iter=1")).toBe(false);
+
+    // Bounded reopen-grace expiry: staying closed for 3 compactions drops dormant fact
+    let graceDormant = dormantInit.dormant;
+    for (let g = 0; g < 3; g++) {
+      graceDormant = mergeWorkingFacts([], graceDormant, [], [epClosed], 10 + g, {
+        currentSeq: 200 + g,
+        reopenGraceCompactions: 3,
+      }).dormant;
+    }
+    expect(graceDormant).toHaveLength(0);
   });
 });

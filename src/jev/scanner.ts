@@ -16,6 +16,8 @@ import type {
   UserSpecConflictResult,
   WorkingFactBeliefRevisionResult,
   WorkingFactCandidatePair,
+  WorkingFactCluster,
+  WorkingFactClusterRevisionResult,
   WorkingFactRecord,
 } from "../types.js";
 import {
@@ -34,6 +36,7 @@ import {
   runInstinctSupersessionProbe,
   runUserSpecConflictsProbe,
   runWorkingFactBeliefRevisionProbe,
+  runWorkingFactClusterRevisionProbe,
 } from "./probes.js";
 
 export { isPassiveNotificationBanner };
@@ -202,5 +205,12 @@ export class JevScanner {
     signal?: AbortSignal,
   ): Promise<WorkingFactBeliefRevisionResult> {
     return runWorkingFactBeliefRevisionProbe(this.config, facts, pairs, signal);
+  }
+
+  async evaluateWorkingFactClusterRevision(
+    cluster: WorkingFactCluster,
+    signal?: AbortSignal,
+  ): Promise<WorkingFactClusterRevisionResult> {
+    return runWorkingFactClusterRevisionProbe(this.config, cluster, signal);
   }
 }
