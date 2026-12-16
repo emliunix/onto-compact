@@ -25,6 +25,7 @@ import {
   deduplicateBullets,
   extractDistinctiveLiterals,
   extractLiveSurfaceProvenanceEvidence,
+  extractObservedStateNow,
   filterStaleCrossEpisodeDependencies,
   findWorkingFactCandidatePairs,
   lintWorkingFactsProvenance,
@@ -34,6 +35,7 @@ import {
   mergeWorkingFacts,
   orderAnchorsByDistinctiveness,
   parseCheckpoint,
+  pruneCompletedNextSteps,
   rankPinsBySalience,
   remapSteeredFactIds,
   resolveEffectiveMaxInstincts,
@@ -180,9 +182,9 @@ export const DEFAULT_POLICY: CacheLifecyclePolicy = {
   steering: "auto",
   maxInstincts: 25,
   maxEpisodes: DEFAULT_MAX_EPISODES,
-  maxCheckpointTokens: 6_000,
-  maxPinTokens: 130,
-  maxTotalPinTokens: 550,
+  maxCheckpointTokens: 10_000,
+  maxPinTokens: 300,
+  maxTotalPinTokens: 1_000,
   maxPass3OutputTokens: 800,
 };
 
@@ -2337,8 +2339,43 @@ export class OntoCompactOrchestrator {
       if (wfTombstones.length > 0) mergedEpistemicTombstones = wfTombstones;
     }
 
+    // design/26: strictly observed end-of-span state (`### State Now`) + end-of-span Next-Steps pruning.
+    const stateNow = extractObservedStateNow(span.cards, mergedWorkingFacts);
+    if (activeNextSteps.length > 0) {
+      const prunedNext = pruneCompletedNextSteps(activeNextSteps, {
+        stateNow,
+        workingFacts: mergedWorkingFacts,
+        cards: span.cards,
+      });
+      activeNextSteps = prunedNext.kept;
+      nextStepsDroppedClosed += prunedNext.pruned.length;
+    }
+
+    const sessionIntent: string[] = [];
+    if (categoryOntology?.intent?.current?.statement) {
+      sessionIntent.push(categoryOntology.intent.current.statement);
+      const latestLineage = categoryOntology.intent.lineage[categoryOntology.intent.lineage.length - 1];
+      if (latestLineage?.delta) {
+        sessionIntent.push(`Pivot: ${latestLineage.delta}`);
+      }
+    } else {
+      const openEps = mergedEpisodes.filter((e) => e.status === "open");
+      if (openEps.length > 0) {
+        sessionIntent.push(`Active goal: ${openEps.slice(0, 2).map((e) => e.title).join("; ")}`);
+      } else if (mergedEpisodes.length > 0) {
+        sessionIntent.push(`Latest task: ${mergedEpisodes[mergedEpisodes.length - 1]!.title}`);
+      } else if (priorManifest.sessionIntent && priorManifest.sessionIntent.length > 0) {
+        sessionIntent.push(...priorManifest.sessionIntent.slice(0, 2));
+      }
+      if (appliedKnobs.nextMilestone) {
+        sessionIntent.push(`Current milestone: ${appliedKnobs.nextMilestone}`);
+      }
+    }
+
     const finalManifest: CheckpointManifest = {
       schemaVersion: 2,
+      ...(sessionIntent.length > 0 ? { sessionIntent: sessionIntent.slice(0, 3) } : {}),
+      ...(stateNow.length > 0 ? { stateNow } : {}),
       episodes: mergedEpisodes,
       instincts: mergedInstincts,
       pinnedConstraints: scopedPins,

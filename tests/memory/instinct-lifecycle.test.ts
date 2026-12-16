@@ -796,7 +796,8 @@ describe("M2 pin scoping: episode-scoped vs global/user-scoped", () => {
       nowMs: Date.parse("2026-12-01T12:00:00Z"),
     });
     const s = serializeCheckpoint({ schemaVersion: 2, episodes, instincts: [], pinnedConstraints: scoped.pins });
-    expect(s.renderedText).toContain("### Pinned Hard Constraints (Verbatim)");
+    expect(s.renderedText).toContain("### Pinned Constraints");
+    expect(s.renderedText).toContain("[PIN-CRED @ seq 1897, p=0.86; Verbatim]:");
     expect(s.renderedText).toContain("never touch ~/.dsh/.credentials.yaml");
     expect(s.renderedText).toContain("### Episode-scoped Constraints (active only while the episode is open)");
     expect(s.renderedText).toMatch(/\[PIN-LIVE @ seq 2098, p=0\.92; ep=ep-open\]/);

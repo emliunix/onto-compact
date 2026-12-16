@@ -2,6 +2,11 @@
  * Track 3 Working Facts & Experience Pointers: salience ranking, formatting,
  * graceful value->pointer demotion, lifecycle merge, and deterministic provenance lint.
  */
+import {
+  CONTENT_CAP_TOKENS,
+  categoryCeiling,
+  resolveCategoryBudget,
+} from "../categories/budget.js";
 import { estimateTextTokens, trimAtBoundary } from "../projection/tokens.js";
 import type {
   ArchivedWorkingFact,
@@ -33,8 +38,8 @@ export const MAX_EPISTEMIC_TOMBSTONES = 64;
 export const MAX_CAPACITY_EVICTED_WORKING_FACTS = 40;
 /** Bounded Class B closed-episode reopen-grace window in compactions (design/25). */
 export const DEFAULT_REOPEN_GRACE_COMPACTIONS = 3;
-/** Default Track 3 Working Facts budget share of `maxCheckpointTokens` (design/17). */
-export const DEFAULT_MAX_WORKING_FACTS_RATIO = 0.30;
+/** Default Track 3 Working Facts budget share of `maxCheckpointTokens` (design/26 v3: 2,400 / 10,000). */
+export const DEFAULT_MAX_WORKING_FACTS_RATIO = 0.24;
 
 
 function normalizeFactSubjectKey(subject: string): string {
@@ -183,23 +188,24 @@ export function rankWorkingFactsBySalience(
   return scored.map((entry) => entry.fact);
 }
 
-/** Clamped budget ratios for `CompactionKnobs.budgetProfile` (design/19). */
+/** Clamped budget ratios for `CompactionKnobs.budgetProfile` (design/19 + design/26). */
 export const WORKING_FACTS_BUDGET_PROFILE_RATIOS: Readonly<
   Record<CompactionKnobBudgetProfile, number>
 > = {
   "fact-heavy": 0.4,
-  balanced: 0.3,
+  balanced: 0.24,
   "rule-heavy": 0.22,
 };
 
-/** Hard upper ceiling for steered Working-Fact budgets (design/19). */
-export const MAX_STEERED_WORKING_FACTS_TOKENS = 2_400;
+/** Hard upper ceiling for steered Working-Fact budgets (design/26: 3,000 at 10k). */
+export const MAX_STEERED_WORKING_FACTS_TOKENS = 3_000;
 
 /**
- * Default Track 3 Working Facts budget: `min(1800, floor(maxCheckpointTokens * 0.30))`.
+ * Default Track 3 Working Facts budget: yields to the resolved `working-facts` category
+ * ceiling (`2,400` at `10,000` tokens, scaling proportionally without the legacy `1,800` clamp).
  * Explicit positive `configured` (`policy.maxWorkingFactsTokens`) always takes precedence.
  * When `configured` is omitted and `budgetProfile` is supplied by clamped `T2-Steer` knobs
- * (design/19), maps strictly within `[0.22, 0.40]` of `maxCheckpointTokens`, hard-capped at `2400`.
+ * (design/19 + design/26), maps within `[0.22, 0.40]` of `maxCheckpointTokens`, capped at `3,000`.
  */
 export function resolveMaxWorkingFactsTokens(
   maxCheckpointTokens: number,
@@ -209,12 +215,97 @@ export function resolveMaxWorkingFactsTokens(
   if (typeof configured === "number" && Number.isFinite(configured) && configured > 0) {
     return Math.floor(configured);
   }
-  const cap = Number.isFinite(maxCheckpointTokens) ? maxCheckpointTokens : 6_000;
+  const cap =
+    Number.isFinite(maxCheckpointTokens) && maxCheckpointTokens > 0
+      ? maxCheckpointTokens
+      : CONTENT_CAP_TOKENS;
   if (budgetProfile !== undefined && budgetProfile in WORKING_FACTS_BUDGET_PROFILE_RATIOS) {
     const ratio = WORKING_FACTS_BUDGET_PROFILE_RATIOS[budgetProfile];
     return Math.min(MAX_STEERED_WORKING_FACTS_TOKENS, Math.round(cap * ratio));
   }
-  return Math.min(1_800, Math.floor(cap * DEFAULT_MAX_WORKING_FACTS_RATIO));
+  return categoryCeiling(resolveCategoryBudget({}, cap), "working-facts");
+}
+
+/**
+ * Order Working Facts by causal dependency (prerequisites before dependents) and recency
+ * (`lastConfirmedSeq ?? sourceSeq` descending within an independent tier). Preserves paired
+ * `conflictWith` siblings adjacent when breaking ties.
+ */
+export function orderWorkingFactsForRender(
+  facts: readonly WorkingFactRecord[],
+): WorkingFactRecord[] {
+  if (facts.length <= 1) return [...facts];
+  const indexById = new Map<string, number>();
+  facts.forEach((f, idx) => indexById.set(f.id, idx));
+
+  const adj = new Map<number, number[]>();
+  const indeg = new Array<number>(facts.length).fill(0);
+  const addEdge = (fromIdx: number, toIdx: number): void => {
+    if (fromIdx === toIdx) return;
+    const list = adj.get(fromIdx) ?? [];
+    if (!list.includes(toIdx)) {
+      list.push(toIdx);
+      adj.set(fromIdx, list);
+      indeg[toIdx] = (indeg[toIdx] ?? 0) + 1;
+    }
+  };
+
+  for (let i = 0; i < facts.length; i++) {
+    const a = facts[i]!;
+    const aSeq = Math.max(a.sourceSeq, a.lastConfirmedSeq ?? 0);
+    const aSub = a.subject.trim().toLowerCase();
+    for (let j = 0; j < facts.length; j++) {
+      if (i === j) continue;
+      const b = facts[j]!;
+      if (b.supersedesId === a.id || b.defeated?.defeatedId === a.id) {
+        addEdge(i, j);
+        continue;
+      }
+      const bSeq = Math.max(b.sourceSeq, b.lastConfirmedSeq ?? 0);
+      if (aSeq <= bSeq) {
+        const bText = `${b.claim} ${b.verifyHandle ?? ""} ${b.location ?? ""}`.toLowerCase();
+        if (bText.includes(a.id.toLowerCase()) || (aSub.length >= 5 && bText.includes(aSub))) {
+          addEdge(i, j);
+        }
+      }
+    }
+  }
+
+  const recencyCmp = (ia: number, ib: number): number => {
+    const a = facts[ia]!;
+    const b = facts[ib]!;
+    const aSeq = Math.max(a.sourceSeq, a.lastConfirmedSeq ?? 0);
+    const bSeq = Math.max(b.sourceSeq, b.lastConfirmedSeq ?? 0);
+    return bSeq - aSeq || b.lastConfirmedTurn - a.lastConfirmedTurn || ia - ib;
+  };
+
+  const ready: number[] = [];
+  for (let i = 0; i < facts.length; i++) {
+    if (indeg[i] === 0) ready.push(i);
+  }
+  const result: WorkingFactRecord[] = [];
+  const emitted = new Set<number>();
+
+  while (ready.length > 0) {
+    ready.sort(recencyCmp);
+    const cur = ready.shift()!;
+    if (emitted.has(cur)) continue;
+    emitted.add(cur);
+    result.push(facts[cur]!);
+    for (const nxt of adj.get(cur) ?? []) {
+      indeg[nxt] = Math.max(0, (indeg[nxt] ?? 1) - 1);
+      if (indeg[nxt] === 0 && !emitted.has(nxt)) ready.push(nxt);
+    }
+  }
+
+  if (result.length < facts.length) {
+    const remaining = facts
+      .map((_, i) => i)
+      .filter((i) => !emitted.has(i))
+      .sort(recencyCmp);
+    for (const i of remaining) result.push(facts[i]!);
+  }
+  return result;
 }
 
 /**

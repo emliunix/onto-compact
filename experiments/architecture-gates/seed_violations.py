@@ -106,9 +106,9 @@ def g2_setup(root: Path) -> None:
   coldSummarizer: { provider: "magpie", model: "GLM-5.3-Flash" },
   coldWakeTimeoutMs: 45_000,
   maxInstincts: 25,
-  maxCheckpointTokens: 6_000,
+  maxCheckpointTokens: 10_000,
   maxPinTokens: 300,
-  maxTotalPinTokens: 2_000,
+  maxTotalPinTokens: 1_000,
   maxPass3OutputTokens: 800,
 };
 """)
@@ -133,7 +133,7 @@ export const WINDOW_OVERLAP_CARDS = 2;
   constructor(options: any = {}) {
     this.config = {
       maxPinTokens: options.maxPinTokens ?? 300,
-      maxTotalPinTokens: options.maxTotalPinTokens ?? 2_000,
+      maxTotalPinTokens: options.maxTotalPinTokens ?? 1_000,
       pinProbabilityThreshold: options.pinProbabilityThreshold ?? 0.85,
     };
   }
@@ -149,8 +149,8 @@ export const WINDOW_OVERLAP_CARDS = 2;
 def g2_mutate(root: Path) -> None:
     path = root / "src/pipeline/orchestrator.ts"
     text = path.read_text(encoding="utf-8")
-    assert "maxCheckpointTokens: 6_000" in text
-    path.write_text(text.replace("maxCheckpointTokens: 6_000", "maxCheckpointTokens: 7_000"), encoding="utf-8")
+    assert "maxCheckpointTokens: 10_000" in text
+    path.write_text(text.replace("maxCheckpointTokens: 10_000", "maxCheckpointTokens: 13_000"), encoding="utf-8")
 
 
 # --------------------------------------------------------------------- G3

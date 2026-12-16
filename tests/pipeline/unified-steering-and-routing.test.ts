@@ -3158,4 +3158,159 @@ ${JSON.stringify({
     expect(pass0Prompt).not.toContain("SECRET_CLOSED_NARRATIVE");
     expect(pass0Prompt).not.toContain("/app/closed-only.sh");
   });
+
+  it("unifies DEFAULT_POLICY to 10k/300/1000, surfaces observed-only State Now, and prunes completed Next Steps end-to-end (design/26)", async () => {
+    expect(DEFAULT_POLICY.maxCheckpointTokens).toBe(10_000);
+    expect(DEFAULT_POLICY.maxPinTokens).toBe(300);
+    expect(DEFAULT_POLICY.maxTotalPinTokens).toBe(1_000);
+
+    const span = buildFixtureSpan({
+      cards: [
+        {
+          cardId: "T01-S01",
+          turn: 1,
+          step: 1,
+          time: 1_700_000_001_000,
+          seqRange: { start: 1, end: 10 },
+          seqs: [1, 2, 3],
+          userExcerpts: [{ seq: 1, sourceKind: "user", preview: "Build and install tarball", fullText: "Build and install tarball" }],
+          assistantText: "Starting build and install.",
+          toolCalls: [],
+          ptcDispatches: [],
+          toolOutputs: [],
+          hasError: false,
+          rawTokenCount: 200,
+          cardTokenEstimate: 80,
+        },
+        {
+          cardId: "T02-S01",
+          turn: 2,
+          step: 1,
+          time: 1_700_000_005_000,
+          seqRange: { start: 11, end: 20 },
+          seqs: [11, 12, 13],
+          userExcerpts: [],
+          assistantText: "Tarball built and installed.",
+          toolCalls: [
+            {
+              seq: 11,
+              callId: "call_pack",
+              name: "bash",
+              argsPreview: "npm pack && npm install",
+              rawArguments: '{"command":"npm run build && npm pack && npm install ./onto-compact-0.1.0.tgz"}',
+            },
+          ],
+          ptcDispatches: [],
+          toolOutputs: [
+            {
+              seq: 12,
+              callId: "call_pack",
+              toolName: "bash",
+              isError: false,
+              preview: "onto-compact-0.1.0.tgz installed",
+              fullText: "packed onto-compact-0.1.0.tgz and installed cleanly",
+              tokenCount: 15,
+            },
+          ],
+          hasError: false,
+          rawTokenCount: 250,
+          cardTokenEstimate: 90,
+        },
+      ],
+      turnOutline: [
+        {
+          turn: 1,
+          startTime: 1_700_000_001_000,
+          endTime: 1_700_000_002_000,
+          seqRange: { start: 1, end: 10 },
+          stepCount: 1,
+          userExcerpt: "Build and install tarball",
+          toolNames: [],
+          ptcToolNames: [],
+          errorCount: 0,
+          assistantClosing: "Starting build and install.",
+        },
+        {
+          turn: 2,
+          startTime: 1_700_000_005_000,
+          endTime: 1_700_000_006_000,
+          seqRange: { start: 11, end: 20 },
+          stepCount: 1,
+          userExcerpt: "",
+          toolNames: ["bash"],
+          ptcToolNames: [],
+          errorCount: 0,
+          assistantClosing: "Tarball built and installed.",
+        },
+      ],
+    });
+
+    const llm: LlmClient = {
+      async generate(req): Promise<LlmGenerateResponse> {
+        if (req.purpose === "pass0-cold") {
+          return {
+            text: JSON.stringify({
+              episodes: [{ id: "ep-tarball", title: "Release tarball", inclusionCriteria: "build tarball", status: "open" }],
+              priorEpisodeUpdates: [],
+              instinctGuidance: "",
+            }),
+          };
+        }
+        if (req.purpose === "pass2-episode") {
+          return {
+            text: JSON.stringify({
+              title: "Release tarball",
+              status: "open",
+              summary: "Built and installed tarball.",
+              anchors: ["/app/onto-compact-0.1.0.tgz"],
+              activeNextSteps: [
+                "rebuild and reinstall tarball",
+                "Wait for independent review on PR",
+              ],
+              workingFacts: [
+                {
+                  subject: "tarball",
+                  kind: "value",
+                  claim: "built and installed onto-compact-0.1.0.tgz",
+                  epistemicStatus: "verified",
+                  sourceSeq: 12,
+                  producedByEpisode: "ep-tarball",
+                  activeForEpisodes: ["ep-tarball"],
+                },
+              ],
+            }),
+          };
+        }
+        return { text: JSON.stringify({ instincts: [] }) };
+      },
+    };
+
+    const orch = new OntoCompactOrchestrator({
+      policy: { workingFacts: true },
+      primaryLlm: llm,
+      coldLlm: llm,
+    });
+    const res = await orch.compact(span, { cacheState: "cold" });
+    const text = res.checkpoint.renderedText;
+
+    // 4-section macro-frame in exact order
+    const i1 = text.indexOf("## Session Intent");
+    const i2 = text.indexOf("## Standing Constraints");
+    const i3 = text.indexOf("## Current State");
+    const i4 = text.indexOf("## Next Steps");
+    expect(i1).toBeGreaterThan(-1);
+    expect(i1).toBeLessThan(i2);
+    expect(i2).toBeLessThan(i3);
+    expect(i3).toBeLessThan(i4);
+
+    // State Now surfaces verified build/install and omits unattested Repo/Process fields
+    expect(text).toContain("### State Now");
+    expect(text).toContain("Build/Install:");
+    expect(text).not.toContain("Repo:");
+    expect(text).not.toContain("Process:");
+
+    // Completed step pruned from Next Steps while pending review step survives
+    expect(text).not.toContain("rebuild and reinstall tarball");
+    expect(text).toContain("Wait for independent review on PR");
+  });
 });

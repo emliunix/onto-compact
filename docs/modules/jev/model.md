@@ -7,7 +7,7 @@
 `runJevCardScan` packs projected `StepCard`s into overlapping windows (`WINDOW_OVERLAP_CARDS = 2`) bounded by both `JEV_HARD_MAX_QUESTIONS` (`128`) and `JEV_HARD_STATE_TOKEN_BUDGET` (`32,000`), pricing serialization inflation so batches stay under the provider cap.
 
 - **Stage 1A:** classifies each card's keep value (`noise | low | medium | high | critical`) plus instinct/constraint override (`p >= 0.42`) and optional `technicalAnchor` payload override (`hasSubstantiveTechnicalPayload`) so rule-bearing or technical-fact cards never drop as noise.
-- **Stage 1B:** routes kept cards over the sanitized episode menu (`noise` omitted from `choose` choices), evaluates instinct predicates (`p >= 0.48`), extracts verbatim hard-constraint pins (`p >= 0.85`, excluding passive harness banners), computes choose margin and normalized entropy, and appends enabled category predicates only while their lane flags are active.
+- **Stage 1B:** routes kept cards over the sanitized episode menu (`noise` omitted from `choose` choices), evaluates instinct predicates (`p >= 0.48`), admits hard-constraint pins strictly at `p >= pinProbabilityThreshold` (`0.85`, with sub-threshold cards excluded and `maxPinTokens = 300`, `maxTotalPinTokens = 1_000` unified between `JevScanner` and engine policy), renders verbatim pins with zero `...` or `...[truncated]...` substrings (using explicit `[paraphrased; full text at seq N]` when compressed under budget), computes choose margin and normalized entropy, and appends enabled category predicates only while their lane flags are active.
 
 ## Failure isolation and usage accounting
 

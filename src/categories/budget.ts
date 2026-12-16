@@ -31,16 +31,8 @@ import type {
   ResolvedCategoryBudget,
 } from "../types.js";
 
-/**
- * design/26 v3 category IDs, extending `types.ts` `CategoryId` while `src/types.ts` belongs
- * to Wave 1 (`ws2-kg-revision`). Wave 2 (`ws3-macro-frame`) widens `CategoryId` in `src/types.ts`.
- */
-export type V3CategoryId =
-  | CategoryId
-  | "extra-notes"
-  | "current-state-episodes"
-  | "working-facts"
-  | "next-steps";
+/** @deprecated Use `CategoryId` directly (widened in `src/types.ts` per design/26). */
+export type V3CategoryId = CategoryId;
 
 export type {
   CategoryBudgetOverrides,
@@ -66,7 +58,7 @@ export const CONTENT_CAP_TOKENS = 10_000;
  */
 export const CATEGORY_BUDGET_TABLE: readonly CategoryBudgetRow[] = [
   {
-    id: "extra-notes" as CategoryId,
+    id: "extra-notes",
     tokens: 500,
     evidenceGrade: "provisional",
     resident: true,
@@ -101,7 +93,7 @@ export const CATEGORY_BUDGET_TABLE: readonly CategoryBudgetRow[] = [
     yieldRank: 14,
   },
   {
-    id: "current-state-episodes" as CategoryId,
+    id: "current-state-episodes",
     tokens: 1_400,
     evidenceGrade: "provisional",
     resident: true,
@@ -122,14 +114,14 @@ export const CATEGORY_BUDGET_TABLE: readonly CategoryBudgetRow[] = [
     yieldRank: 70,
   },
   {
-    id: "working-facts" as CategoryId,
+    id: "working-facts",
     tokens: 2_400,
     evidenceGrade: "provisional",
     resident: true,
     yieldRank: 75,
   },
   {
-    id: "next-steps" as CategoryId,
+    id: "next-steps",
     tokens: 550,
     evidenceGrade: "provisional",
     resident: true,
@@ -164,7 +156,7 @@ export const CATEGORY_BUDGET_TABLE: readonly CategoryBudgetRow[] = [
  * an allocation nobody chose.
  */
 export function resolveCategoryBudget(
-  overrides: Partial<Record<V3CategoryId, number>> = {},
+  overrides: CategoryBudgetOverrides = {},
   cap: number = CONTENT_CAP_TOKENS,
 ): ResolvedCategoryBudget {
   if (!Number.isFinite(cap) || cap <= 0) {
@@ -174,7 +166,7 @@ export function resolveCategoryBudget(
   // proportionally. An override is absolute — the caller named a ceiling, not a share.
   const scale = cap / CONTENT_CAP_TOKENS;
   const rows = CATEGORY_BUDGET_TABLE.map((row) => {
-    const override = overrides[row.id as V3CategoryId];
+    const override = overrides[row.id];
     if (override === undefined) {
       return scale === 1 ? row : { ...row, tokens: Math.round(row.tokens * scale) };
     }
@@ -197,8 +189,8 @@ export function resolveCategoryBudget(
   return { cap, rows, byId, allocated, unallocated: cap - allocated };
 }
 
-export function categoryCeiling(budget: ResolvedCategoryBudget, id: V3CategoryId): number {
-  return budget.byId[id as CategoryId].tokens;
+export function categoryCeiling(budget: ResolvedCategoryBudget, id: CategoryId): number {
+  return budget.byId[id].tokens;
 }
 
 /** Category ids in design/03 yield order: first-to-yield first. */

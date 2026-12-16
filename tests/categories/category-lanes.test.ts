@@ -1060,13 +1060,17 @@ describe("WS-C1 rendering and round-trip behind each flag", () => {
       { categorySections: ALL_FLAGS },
     );
     const text = out.renderedText;
-    expect(text.indexOf("## Session Intent Frame")).toBeGreaterThan(text.indexOf("<compacted-summary>"));
+    expect(text.indexOf("## Session Intent")).toBeGreaterThan(text.indexOf("<compacted-summary>"));
+    expect(text.indexOf("## Session Intent Frame")).toBeGreaterThan(text.indexOf("## Session Intent"));
     expect(text.indexOf("## Session Intent Frame")).toBeLessThan(
-      text.indexOf("## Active Instincts & Constraints"),
+      text.indexOf("## Standing Constraints"),
     );
-    // The other lanes keep the after-episode position.
+    // The other lanes keep the after-episode position, before ## Next Steps.
     expect(text.indexOf("## Interaction Open Loops")).toBeGreaterThan(
-      text.indexOf("## Episodes & Active State"),
+      text.indexOf("### Episodes"),
+    );
+    expect(text.indexOf("## Interaction Open Loops")).toBeLessThan(
+      text.indexOf("## Next Steps"),
     );
   });
 

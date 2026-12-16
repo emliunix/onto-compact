@@ -849,4 +849,57 @@ describe("jev-scanner", () => {
     expect(extracted!.text).not.toContain("...");
     expect(extracted!.text).not.toContain("…");
   });
+
+  it("unifies JevScanner default maxTotalPinTokens to 1,000 alongside maxPinTokens = 300", async () => {
+    // 4 cards each carrying a ~270-token verbatim directive (~1,080 tokens total) -> 3 fit inside 1,000.
+    const longClause = "Never deploy or mutate production data without explicit owner signoff; verify backups first. ".repeat(11).trim();
+    const cards = Array.from({ length: 4 }, (_, idx) =>
+      makeSyntheticCard(idx + 1, {
+        userExcerpts: [
+          {
+            seq: 100 + idx * 10,
+            sourceKind: "user",
+            preview: `Directive ${idx + 1}`,
+            fullText: `Rule-${idx + 1}: ${longClause}`,
+          },
+        ],
+        assistantText: "",
+      }),
+    );
+    const scanner = new JevScanner({
+      judgeBackend: {
+        id: "pin-cap-jev",
+        capabilities: {
+          calibrated: true,
+          probability: true,
+          confidence: true,
+          independentQuestions: true,
+          batch: true,
+          structuredCriteria: true,
+          maxQuestions: 128,
+          maxOptions: 255,
+          maxLevels: 10,
+          stateTokenBudget: 32_000,
+        },
+        async complete(req) {
+          return {
+            answers: req.questions.map((q) => {
+              if (q.kind === "choose") {
+                return { id: q.id, kind: "choose" as const, value: "ep-1", confidence: 0.9, basis: "calibrated" as const, distribution: [0.9, 0.1] };
+              }
+              return { id: q.id, kind: "verify" as const, value: "yes", probability: 0.92, basis: "calibrated" as const };
+            }),
+          };
+        },
+      },
+    });
+    const res = await scanner.scanCards(cards, SAMPLE_ONTOLOGY);
+    const totalTokens = res.pinnedConstraints.reduce((sum, p) => sum + p.tokenCount, 0);
+    expect(totalTokens).toBeLessThanOrEqual(1_000);
+    expect(res.pinnedConstraints.length).toBeLessThan(4);
+    for (const pin of res.pinnedConstraints) {
+      expect(pin.text).not.toContain("...");
+      expect(pin.text).not.toContain("…");
+    }
+  });
 });

@@ -14,6 +14,7 @@ import {
   type UuidEvidenceIndex,
 } from "../projection/scope-lint.js";
 import {
+  categoryCeiling,
   enabledCategorySections,
   resolveCategoryBudget,
   type CategoryBudgetOverrides,
@@ -54,6 +55,7 @@ import {
   MAX_ARCHIVED_WORKING_FACTS,
   MAX_CAPACITY_EVICTED_WORKING_FACTS,
   MAX_EPISTEMIC_TOMBSTONES,
+  orderWorkingFactsForRender,
   pickLowestUtilityWorkingFactId,
   rankWorkingFactsBySalience,
   resolveMaxWorkingFactsTokens,
@@ -75,6 +77,7 @@ import type {
   ManifestJournalRecord,
   PinnedConstraint,
   PinnedConstraintScope,
+  StepCard,
   SupersededInstinctAudit,
   SeqRange,
   SlimCheckpointManifest,
@@ -240,6 +243,9 @@ interface ParsedWorkingFactBody {
 }
 
 interface ParsedMarkdownSections {
+  sessionIntent: string[];
+  stateNow: string[];
+  referenceAnchors: string[];
   instinctsById: Map<string, Partial<InstinctRecord>>;
   pinsById: Map<string, string>;
   episodesById: Map<string, { title: string; status: EpisodeStatus; summary: string; anchors: string[]; seqRanges: SeqRange[] }>;
@@ -310,6 +316,10 @@ function parseMarkdownBody(
   markdownWithoutManifest: string,
   categoryFlags?: CategorySectionFlags | undefined,
 ): ParsedMarkdownSections {
+  const sessionIntent: string[] = [];
+  const stateNow: string[] = [];
+  const referenceAnchors: string[] = [];
+  const refMap = new Map<string, string>();
   const instinctsById = new Map<string, Partial<InstinctRecord>>();
   const pinsById = new Map<string, string>();
   const episodesById = new Map<
@@ -333,7 +343,20 @@ function parseMarkdownBody(
     .replace(/<\/?compacted-summary>/g, "")
     .trim();
 
-  type Section = "none" | "instincts" | "pins" | "episodes" | "deps" | "next" | "notes" | "working-facts";
+  type Section =
+    | "none"
+    | "intent"
+    | "standing"
+    | "instincts"
+    | "pins"
+    | "current-state"
+    | "state-now"
+    | "ref-anchors"
+    | "episodes"
+    | "deps"
+    | "next"
+    | "notes"
+    | "working-facts";
   let section: Section = "none";
 
   let currentPinId: string | undefined;
@@ -383,7 +406,21 @@ function parseMarkdownBody(
       continue;
     }
 
-    if (trimmed === "## Active Instincts & Constraints") {
+    if (trimmed === "## Session Intent") {
+      flushPin();
+      flushEpisode();
+      laneKey = undefined;
+      section = "intent";
+      continue;
+    }
+    if (trimmed === "## Standing Constraints") {
+      flushPin();
+      flushEpisode();
+      laneKey = undefined;
+      section = "standing";
+      continue;
+    }
+    if (trimmed === "## Active Instincts & Constraints" || trimmed === "### Active Instincts") {
       flushPin();
       flushEpisode();
       laneKey = undefined;
@@ -391,6 +428,7 @@ function parseMarkdownBody(
       continue;
     }
     if (
+      trimmed === "### Pinned Constraints" ||
       trimmed === "### Pinned Hard Constraints (Verbatim)" ||
       trimmed.startsWith("### Episode-scoped Constraints")
     ) {
@@ -400,7 +438,28 @@ function parseMarkdownBody(
       section = "pins";
       continue;
     }
-    if (trimmed === "## Episodes & Active State") {
+    if (trimmed === "## Current State") {
+      flushPin();
+      flushEpisode();
+      laneKey = undefined;
+      section = "current-state";
+      continue;
+    }
+    if (trimmed === "### State Now") {
+      flushPin();
+      flushEpisode();
+      laneKey = undefined;
+      section = "state-now";
+      continue;
+    }
+    if (trimmed === "### Reference Anchors") {
+      flushPin();
+      flushEpisode();
+      laneKey = undefined;
+      section = "ref-anchors";
+      continue;
+    }
+    if (trimmed === "## Episodes & Active State" || trimmed === "### Episodes") {
       flushPin();
       flushEpisode();
       laneKey = undefined;
@@ -414,21 +473,21 @@ function parseMarkdownBody(
       section = "deps";
       continue;
     }
-    if (trimmed === "### Active Next Steps") {
+    if (trimmed === "## Next Steps" || trimmed === "### Active Next Steps") {
       flushPin();
       flushEpisode();
       laneKey = undefined;
       section = "next";
       continue;
     }
-    if (trimmed === "## Extra Notes") {
+    if (trimmed === "## Extra Notes" || trimmed === "### Extra Notes") {
       flushPin();
       flushEpisode();
       laneKey = undefined;
       section = "notes";
       continue;
     }
-    if (trimmed === "## Working Facts") {
+    if (trimmed === "## Working Facts" || trimmed === "### Working Facts") {
       flushPin();
       flushEpisode();
       laneKey = undefined;
@@ -444,7 +503,37 @@ function parseMarkdownBody(
       continue;
     }
 
+    if (section === "intent") {
+      if (trimmed.startsWith("- ") && !PLACEHOLDER_LINES.has(trimmed)) {
+        const val = trimmed.slice(2).trim();
+        if (val) sessionIntent.push(val);
+      }
+      continue;
+    }
+
+    if (section === "state-now") {
+      if (trimmed.startsWith("- ") && !PLACEHOLDER_LINES.has(trimmed)) {
+        const val = trimmed.slice(2).trim();
+        if (val) stateNow.push(val);
+      }
+      continue;
+    }
+
+    if (section === "ref-anchors") {
+      if (trimmed.startsWith("- ") && !PLACEHOLDER_LINES.has(trimmed)) {
+        const val = trimmed.slice(2).trim();
+        const refMatch = /^(REF-\d+):\s*(.+?)(?:\s+\((?:from\s+)?[^)]+\))?$/.exec(val);
+        if (refMatch) {
+          refMap.set(refMatch[1]!, refMatch[2]!.trim());
+        } else if (val) {
+          referenceAnchors.push(val);
+        }
+      }
+      continue;
+    }
+
     if (section === "instincts") {
+      if (PLACEHOLDER_LINES.has(trimmed)) continue;
       // Matches: - INST-01 [repo/env; seq 2542]: When <trigger> -> <reflex> (Why: <why>) (Applies while: …) (Re-check when: …) (refs: …)
       // P0-4: reject corrupt instincts with empty trigger or reflex so stale-manifest skew never survives.
       const m = /^-\s+(?:\*\*)?([^\s*\[]+)(?:\*\*)?\s+\[[^\]]+\]:\s*(.+)$/.exec(trimmed);
@@ -461,7 +550,7 @@ function parseMarkdownBody(
     }
 
     if (section === "pins") {
-      // Matches: - [PIN-01 @ seq 1508, p=0.92] / - [PIN-05 @ seq 1136, p=0.88; ep=ep-x; expires 2026-12-05 20:23 UTC]
+      // Matches: - [PIN-01 @ seq 1508, p=0.92] / - [PIN-01 @ seq 1508, p=0.92; Verbatim] / - [PIN-05 @ seq 1136, p=0.88; ep=ep-x; expires 2026-12-05 20:23 UTC]
       const pinStart =
         /^-\s+\[([^\s@\]]+)\s+@\s+seq\s+\d+,\s*p=[0-9.]+(?:;[^\]]*)?\]:\s?(.*)$/.exec(line);
       if (pinStart) {
@@ -481,6 +570,7 @@ function parseMarkdownBody(
     }
 
     if (section === "episodes") {
+      if (PLACEHOLDER_LINES.has(trimmed)) continue;
       const epHeader = /^###\s+([^\s]+)\s+—\s+(.+?)\s+\((open|closed);\s*seq\s+([^)]+)\)$/.exec(
         trimmed,
       );
@@ -507,7 +597,7 @@ function parseMarkdownBody(
     }
 
     if (section === "deps") {
-      if (trimmed.startsWith("- ")) {
+      if (trimmed.startsWith("- ") && !PLACEHOLDER_LINES.has(trimmed)) {
         const val = trimmed.slice(2).trim();
         if (val) crossEpisodeDependencies.push(val);
       }
@@ -515,7 +605,7 @@ function parseMarkdownBody(
     }
 
     if (section === "next") {
-      if (trimmed.startsWith("- ")) {
+      if (trimmed.startsWith("- ") && !PLACEHOLDER_LINES.has(trimmed)) {
         const val = trimmed.slice(2).trim();
         if (val) activeNextSteps.push(val);
       }
@@ -547,7 +637,30 @@ function parseMarkdownBody(
   flushPin();
   flushEpisode();
 
+  if (refMap.size > 0) {
+    const expandRefs = (text: string): string =>
+      text.replace(/\[(REF-\d+)\]/g, (full, refId: string) => refMap.get(refId) ?? full);
+    for (let i = 0; i < activeNextSteps.length; i++) {
+      activeNextSteps[i] = expandRefs(activeNextSteps[i]!).replace(/\s{2,}/g, " ").trim();
+    }
+    for (const [id, fact] of workingFactsById.entries()) {
+      workingFactsById.set(id, {
+        ...fact,
+        claim: expandRefs(fact.claim).replace(/\s{2,}/g, " ").trim(),
+        ...(fact.location !== undefined
+          ? { location: expandRefs(fact.location).replace(/\s{2,}/g, " ").trim() }
+          : {}),
+        ...(fact.verifyHandle !== undefined
+          ? { verifyHandle: expandRefs(fact.verifyHandle).replace(/\s{2,}/g, " ").trim() }
+          : {}),
+      });
+    }
+  }
+
   return {
+    sessionIntent,
+    stateNow,
+    referenceAnchors,
     instinctsById,
     pinsById,
     episodesById,
@@ -886,6 +999,9 @@ function rebuildFromSlim(
 
   return {
     schemaVersion: 2,
+    ...(sections.sessionIntent.length > 0 ? { sessionIntent: sections.sessionIntent } : {}),
+    ...(sections.stateNow.length > 0 ? { stateNow: sections.stateNow } : {}),
+    ...(sections.referenceAnchors.length > 0 ? { referenceAnchors: sections.referenceAnchors } : {}),
     episodes,
     instincts,
     pinnedConstraints,
@@ -1153,9 +1269,421 @@ export function buildSlimManifest(manifest: CheckpointManifest): SlimCheckpointM
 }
 
 /**
- * Render a `CheckpointManifest` into `<compacted-summary>` with single-sourced structured
- * Markdown (`## Active Instincts & Constraints`, `## Episodes & Active State`) and NO
- * machine-readable manifest block: the round-trip metadata leaves the checkpoint as the
+ * Bound a pin cleanly as a plain paraphrase carrying `[paraphrased; full text at seq N]`
+ * without any `...`, `…`, or `...[truncated]...` markers.
+ */
+function paraphrasePinNoEllipsis(
+  text: string,
+  maxTokens: number,
+  seq: number,
+): { text: string; truncated: boolean; tokenCount: number } {
+  const suffix = ` [paraphrased; full text at seq ${seq}]`;
+  const cleanBody = text
+    .replace(/\s*\[paraphrased;\s*full text at seq\s+\d+\]\s*$/gi, "")
+    .replace(/\.\.\.\[truncated[^\]]*\]\.\.\./g, " ")
+    .replace(/\.\.\./g, " ")
+    .replace(/…/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const maxChars = Math.max(24, maxTokens * 4);
+  const bodyBudget = Math.max(8, maxChars - suffix.length);
+  const boundedBody =
+    cleanBody.length <= bodyBudget ? cleanBody : trimAtBoundary(cleanBody, bodyBudget, "");
+  const out = `${boundedBody}${suffix}`;
+  return { text: out, truncated: true, tokenCount: estimateTextTokens(out) };
+}
+
+function hasPinTruncationMarkers(text: string): boolean {
+  return /\.\.\.|…|\.\.\.\[truncated/i.test(text);
+}
+
+const MUTATING_TOOL_RE = /\b(write|edit|patch|replace_file_content|multi_replace_file_content|apply_patch)\b/i;
+const BUILD_INSTALL_CMD_RE =
+  /\b(npm\s+(?:run\s+build|pack|install)|pnpm\s+(?:build|pack|install)|yarn\s+(?:build|pack|install)|tsc\b|cargo\s+build|pip\s+install|uv\s+pip\s+install|make\b|docker\s+build|tar\b|dsh\s+plugin\s+install)\b/i;
+const VERIFY_CMD_RE =
+  /\b(npm\s+test|npm\s+run\s+(?:test|typecheck|lint)|vitest\b|pytest\b|tsc\b[^;\n]*--noEmit|cargo\s+test|go\s+test|jest\b|ruff\b|eslint\b|gates\.py|seed_violations\.py|doc-verify)\b/i;
+const GIT_STATE_CMD_RE = /\bgit\s+(status|commit|rev-parse|log\b[^\n]*-1|diff\b[^\n]*--stat)\b/i;
+const PROCESS_STALE_CMD_RE = /\b(ps\b|pgrep\b|lsof\b|ss\b|systemctl\s+status|launchctl\b|pid\b|daemon\b)/i;
+const OUTPUT_FAILURE_RE = /\b(ERR!|FAIL(?:ED)?|error TS\d+|AssertionError|Traceback|SyntaxError|command not found|exit code [1-9]\d*)\b/i;
+
+function cardMaxSeq(card: StepCard): number {
+  return Math.max(card.seqRange.end, ...card.seqs, 0);
+}
+
+function extractCommandTextFromTool(
+  name: string,
+  rawArgs: string,
+  argsPreview: string,
+): string {
+  const raw = rawArgs || argsPreview || "";
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const cmd =
+      typeof parsed["command"] === "string"
+        ? parsed["command"]
+        : typeof parsed["CommandLine"] === "string"
+          ? parsed["CommandLine"]
+          : typeof parsed["cmd"] === "string"
+            ? parsed["cmd"]
+            : undefined;
+    if (cmd) return collapseOneLine(cmd);
+  } catch {
+    // Non-JSON raw arguments; fall through.
+  }
+  return collapseOneLine(`${name} ${raw}`);
+}
+
+interface ObservedSpanRecords {
+  buildInstall?: { seq: number; line: string };
+  verification?: { seq: number; passed: boolean; line: string };
+  repo?: { seq: number; line: string };
+  process?: { seq: number; line: string };
+  lastMutatedSeq: number;
+}
+
+function collectObservedSpanRecords(
+  cards: readonly StepCard[],
+  workingFacts?: readonly WorkingFactRecord[],
+): ObservedSpanRecords {
+  const sortedCards = [...cards].sort((a, b) => a.seqRange.start - b.seqRange.start);
+  const out: ObservedSpanRecords = { lastMutatedSeq: 0 };
+
+  for (const card of sortedCards) {
+    const outputByCallId = new Map<string, StepCard["toolOutputs"][number]>();
+    for (const o of card.toolOutputs) outputByCallId.set(o.callId, o);
+
+    for (const call of card.toolCalls) {
+      if (MUTATING_TOOL_RE.test(call.name)) {
+        out.lastMutatedSeq = Math.max(out.lastMutatedSeq, call.seq);
+      }
+      const pairedOut = outputByCallId.get(call.callId);
+      const cmd = extractCommandTextFromTool(call.name, call.rawArguments, call.argsPreview);
+      const outText = collapseOneLine(pairedOut?.fullText || pairedOut?.preview || "");
+      const hasErr = Boolean(pairedOut?.isError) || OUTPUT_FAILURE_RE.test(outText);
+      const seq = Math.max(call.seq, pairedOut?.seq ?? 0);
+
+      if (BUILD_INSTALL_CMD_RE.test(cmd) && !hasErr && pairedOut) {
+        const artifactMatch = outText.match(/[^\s"'`]+\.(?:tgz|tar\.gz|whl|deb|jar)\b/i);
+        const detail = artifactMatch
+          ? `${trimAtBoundary(cmd, 90)} (${artifactMatch[0]})`
+          : trimAtBoundary(cmd, 100);
+        out.buildInstall = { seq, line: `Build/Install: ${detail} succeeded [seq ${seq}]` };
+      }
+      if (VERIFY_CMD_RE.test(cmd) && pairedOut) {
+        const passed = !hasErr;
+        const passSummary = outText.match(/\b(\d+\s+passed(?:\s*\(\d+\))?)/i)?.[1];
+        const statusWord = passed ? "PASS" : "FAIL";
+        const suffix = passSummary ? ` (${passSummary})` : "";
+        out.verification = {
+          seq,
+          passed,
+          line: `Verification: ${statusWord} on \`${trimAtBoundary(cmd, 90)}\`${suffix} [seq ${seq}]`,
+        };
+      }
+      if (GIT_STATE_CMD_RE.test(cmd) && pairedOut && !pairedOut.isError) {
+        if (/nothing to commit,\s*working tree clean/i.test(outText)) {
+          out.repo = { seq, line: `Repo: clean working tree [seq ${seq}]` };
+        } else if (outText.length > 0) {
+          out.repo = { seq, line: `Repo: ${trimAtBoundary(outText, 120)} [seq ${seq}]` };
+        }
+      }
+      if (PROCESS_STALE_CMD_RE.test(cmd) && pairedOut && !pairedOut.isError && outText.length > 0) {
+        out.process = { seq, line: `Process: ${trimAtBoundary(outText, 120)} [seq ${seq}]` };
+      }
+    }
+
+    for (const ptc of card.ptcDispatches) {
+      if (MUTATING_TOOL_RE.test(ptc.name)) {
+        out.lastMutatedSeq = Math.max(out.lastMutatedSeq, ptc.seq);
+      }
+      const cmd = extractCommandTextFromTool(ptc.name, ptc.rawArguments ?? "", ptc.argsPreview);
+      const outText = collapseOneLine(ptc.fullOutput || ptc.outputPreview || "");
+      const hasErr = ptc.isError || OUTPUT_FAILURE_RE.test(outText);
+      const seq = ptc.seq;
+      if (BUILD_INSTALL_CMD_RE.test(cmd) && !hasErr) {
+        out.buildInstall = { seq, line: `Build/Install: ${trimAtBoundary(cmd, 100)} succeeded [seq ${seq}]` };
+      }
+      if (VERIFY_CMD_RE.test(cmd)) {
+        const passed = !hasErr;
+        out.verification = {
+          seq,
+          passed,
+          line: `Verification: ${passed ? "PASS" : "FAIL"} on \`${trimAtBoundary(cmd, 90)}\` [seq ${seq}]`,
+        };
+      }
+      if (GIT_STATE_CMD_RE.test(cmd) && !ptc.isError && outText.length > 0) {
+        out.repo = { seq, line: `Repo: ${trimAtBoundary(outText, 120)} [seq ${seq}]` };
+      }
+      if (PROCESS_STALE_CMD_RE.test(cmd) && !ptc.isError && outText.length > 0) {
+        out.process = { seq, line: `Process: ${trimAtBoundary(outText, 120)} [seq ${seq}]` };
+      }
+    }
+  }
+
+  for (const fact of workingFacts ?? []) {
+    if (fact.supersededBy) continue;
+    if (fact.epistemicStatus !== "verified" && fact.epistemicStatus !== "measured") continue;
+    const seq = Math.max(fact.sourceSeq, fact.lastConfirmedSeq ?? 0);
+    const blob = `${fact.subject}: ${fact.claim}`;
+    if (
+      /\b(built|rebuilt|packed|installed|reinstalled)\b/i.test(blob) &&
+      (!out.buildInstall || seq >= out.buildInstall.seq)
+    ) {
+      out.buildInstall = { seq, line: `Build/Install: ${collapseOneLine(blob)} [seq ${seq}]` };
+    } else if (
+      /\b(passed|passing|tests?\s+green|typecheck\s+clean|build\s+clean|exit\s+0)\b/i.test(blob) &&
+      (!out.verification || seq >= out.verification.seq)
+    ) {
+      out.verification = { seq, passed: true, line: `Verification: PASS — ${collapseOneLine(blob)} [seq ${seq}]` };
+    } else if (
+      /\b(working tree clean|dirty|committed\s+[0-9a-f]{7,}|commit\s+[0-9a-f]{7,})\b/i.test(blob) &&
+      (!out.repo || seq >= out.repo.seq)
+    ) {
+      out.repo = { seq, line: `Repo: ${collapseOneLine(blob)} [seq ${seq}]` };
+    } else if (
+      /\b(daemon|process|pid)\b.*\b(stale|running|older|restarted)\b/i.test(blob) &&
+      (!out.process || seq >= out.process.seq)
+    ) {
+      out.process = { seq, line: `Process: ${collapseOneLine(blob)} [seq ${seq}]` };
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Extract strictly observed end-of-span state (`### State Now`) from tool records and
+ * `verified`/`measured` Working Facts. Unverified fields are omitted rather than fabricated.
+ */
+export function extractObservedStateNow(
+  cards: readonly StepCard[],
+  workingFacts?: readonly WorkingFactRecord[],
+): string[] {
+  const obs = collectObservedSpanRecords(cards, workingFacts);
+  const lines: string[] = [];
+  if (obs.buildInstall) {
+    const staleSuffix =
+      obs.lastMutatedSeq > obs.buildInstall.seq
+        ? ` (later edit at seq ${obs.lastMutatedSeq})`
+        : "";
+    lines.push(`${obs.buildInstall.line}${staleSuffix}`);
+  }
+  if (obs.verification) {
+    const staleSuffix =
+      obs.lastMutatedSeq > obs.verification.seq
+        ? ` (later edit at seq ${obs.lastMutatedSeq})`
+        : "";
+    lines.push(`${obs.verification.line}${staleSuffix}`);
+  }
+  if (obs.repo) {
+    const staleSuffix =
+      obs.lastMutatedSeq > obs.repo.seq ? ` (later edit at seq ${obs.lastMutatedSeq})` : "";
+    lines.push(`${obs.repo.line}${staleSuffix}`);
+  }
+  if (obs.process) {
+    lines.push(obs.process.line);
+  }
+  return lines;
+}
+
+const NEXT_STEP_WAITING_RE =
+  /\b(wait(?:ing)?|await(?:ing)?|after review|pending approval|ask owner|once approved|independent review)\b/i;
+
+const ACTION_STEM_GROUPS: ReadonlyArray<readonly [string, RegExp]> = [
+  ["build", /\b(?:re)?build(?:ing|s|t)?|\bpack(?:ed|ing)?\b|\bcompil(?:e|ed|ing)\b/i],
+  ["install", /\b(?:re)?install(?:ed|ing|s)?\b/i],
+  ["test", /\b(?:re)?test(?:ed|ing|s)?\b|\bvitest\b|\bpytest\b|\bverify(?:ing)?\b|\bverified\b|\bpass(?:ed|ing)?\b/i],
+  ["typecheck", /\btypecheck\b|\btsc\b/i],
+  ["commit", /\bcommit(?:ted|ting|s)?\b/i],
+];
+
+const NEXT_STEP_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "into", "onto", "that", "this", "then",
+  "after", "before", "still", "need", "needs", "next", "step", "run", "make",
+  "check", "ensure", "clean", "local", "updated", "new",
+]);
+
+function extractActionRequirements(step: string): { actions: Set<string>; targets: string[] } {
+  const actions = new Set<string>();
+  for (const [stem, re] of ACTION_STEM_GROUPS) {
+    if (re.test(step)) actions.add(stem);
+  }
+  const actionTokenWords = new Set<string>([
+    "build", "rebuild", "built", "rebuilt", "pack", "packed", "compile", "compiled",
+    "install", "reinstall", "installed", "reinstalled",
+    "test", "retest", "tests", "tested", "verify", "verified", "pass", "passed",
+    "typecheck", "commit", "committed",
+  ]);
+  const tokens = step
+    .toLowerCase()
+    .replace(/[^a-z0-9_./-]+/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !NEXT_STEP_STOPWORDS.has(w) && !actionTokenWords.has(w));
+  return { actions, targets: Array.from(new Set(tokens)) };
+}
+
+/**
+ * Prune `## Next Steps` entries already completed by verified end-of-span `### State Now`,
+ * final `verified`/`measured` Working Facts, or successful tail tool records.
+ */
+export function pruneCompletedNextSteps(
+  steps: readonly string[],
+  evidence: {
+    stateNow?: readonly string[] | undefined;
+    workingFacts?: readonly WorkingFactRecord[] | undefined;
+    cards?: readonly StepCard[] | undefined;
+  },
+): { kept: string[]; pruned: string[] } {
+  if (steps.length === 0) return { kept: [], pruned: [] };
+
+  const completionSnippets: string[] = [];
+  for (const line of evidence.stateNow ?? []) {
+    if (/\bVerification:\s*FAIL\b/i.test(line)) continue;
+    if (/\(later edit at seq \d+\)/i.test(line)) continue;
+    completionSnippets.push(line);
+  }
+  for (const fact of evidence.workingFacts ?? []) {
+    if (fact.supersededBy) continue;
+    if (fact.epistemicStatus !== "verified" && fact.epistemicStatus !== "measured") continue;
+    completionSnippets.push(`${fact.subject} ${fact.claim}`);
+  }
+  if (evidence.cards && evidence.cards.length > 0) {
+    const obs = collectObservedSpanRecords(evidence.cards, undefined);
+    if (obs.buildInstall && obs.lastMutatedSeq <= obs.buildInstall.seq) {
+      completionSnippets.push(obs.buildInstall.line);
+    }
+    if (obs.verification && obs.verification.passed && obs.lastMutatedSeq <= obs.verification.seq) {
+      completionSnippets.push(obs.verification.line);
+    }
+    if (obs.repo && obs.lastMutatedSeq <= obs.repo.seq) {
+      completionSnippets.push(obs.repo.line);
+    }
+    const sortedCards = [...evidence.cards].sort((a, b) => a.seqRange.start - b.seqRange.start);
+    for (const card of sortedCards) {
+      const outputByCallId = new Map(card.toolOutputs.map((o) => [o.callId, o] as const));
+      for (const call of card.toolCalls) {
+        const pairedOut = outputByCallId.get(call.callId);
+        if (!pairedOut || pairedOut.isError) continue;
+        const outText = collapseOneLine(pairedOut.fullText || pairedOut.preview || "");
+        if (OUTPUT_FAILURE_RE.test(outText)) continue;
+        const cmd = extractCommandTextFromTool(call.name, call.rawArguments, call.argsPreview);
+        if (cardMaxSeq(card) >= obs.lastMutatedSeq) {
+          completionSnippets.push(`${cmd} ${outText}`);
+        }
+      }
+    }
+  }
+
+  if (completionSnippets.length === 0) {
+    return { kept: [...steps], pruned: [] };
+  }
+
+  const evidenceBlob = completionSnippets.join("\n").toLowerCase();
+  const evidenceActions = new Set<string>();
+  for (const [stem, re] of ACTION_STEM_GROUPS) {
+    if (re.test(evidenceBlob)) evidenceActions.add(stem);
+  }
+
+  const kept: string[] = [];
+  const pruned: string[] = [];
+  for (const step of steps) {
+    if (NEXT_STEP_WAITING_RE.test(step)) {
+      kept.push(step);
+      continue;
+    }
+    const { actions, targets } = extractActionRequirements(step);
+    const allActionsAttested =
+      actions.size > 0 && [...actions].every((act) => evidenceActions.has(act));
+    const allTargetsAttested =
+      targets.length > 0 &&
+      targets.every((tok) => {
+        if (evidenceBlob.includes(tok)) return true;
+        if (tok === "tarball" && /\.(?:tgz|tar\.gz)\b/i.test(evidenceBlob)) return true;
+        if ((tok === "tgz" || tok === "tar.gz") && evidenceBlob.includes("tarball")) return true;
+        return false;
+      });
+    if (allActionsAttested && allTargetsAttested) {
+      pruned.push(step);
+    } else {
+      kept.push(step);
+    }
+  }
+
+  return { kept, pruned };
+}
+
+function budgetWholeNextSteps(steps: readonly string[], maxTokens: number): string[] {
+  if (steps.length === 0) return [];
+  const cap = Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : 550;
+  const out: string[] = [];
+  let usedTokens = 0;
+  for (const step of steps) {
+    const clean = collapseOneLine(step);
+    if (!clean) continue;
+    const lineTok = estimateTextTokens(`- ${clean}`);
+    if (out.length === 0 && lineTok > cap) {
+      // Single item exceeds entire section ceiling; keep up to cap without mid-word slice.
+      out.push(clean);
+      break;
+    }
+    if (usedTokens + lineTok > cap) break;
+    out.push(clean);
+    usedTokens += lineTok;
+  }
+  return out;
+}
+
+function orderEpisodesForRender(
+  episodes: readonly EpisodeRecord[],
+  crossEpisodeDependencies?: readonly string[],
+): EpisodeRecord[] {
+  if (episodes.length <= 1) return [...episodes];
+  const minSeqOf = (ep: EpisodeRecord): number =>
+    ep.seqRanges.length > 0
+      ? ep.seqRanges.reduce((min, r) => Math.min(min, r.start), Number.POSITIVE_INFINITY)
+      : Number.POSITIVE_INFINITY;
+  const indexed = episodes.map((ep, idx) => ({ ep, idx, minSeq: minSeqOf(ep) }));
+  indexed.sort((a, b) => a.minSeq - b.minSeq || a.idx - b.idx);
+  // Keep explicit dependency references intact when already chronological; unused parameter guard:
+  void crossEpisodeDependencies;
+  return indexed.map((entry) => entry.ep);
+}
+
+const OFFLOAD_UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const OFFLOAD_COMMIT_RE =
+  /(?:(?<=\bcommit\s+)|(?<=\bsha[=:\s]+)|(?<=\brev[=:\s]+)|(?<![0-9a-fx-]))[0-9a-f]{12,64}(?![0-9a-f-])/gi;
+const OFFLOAD_SEQ_TUPLE_RE =
+  /\((?:seqs?:\s*\d+(?:\.\.\d+|\s*,\s*\d+)*)\)|\[seqs?:\s*\d+(?:\.\.\d+|\s*,\s*\d+)*\]/gi;
+
+function offloadInlineReferences(
+  text: string,
+  sourceLabel: string,
+  refList: Array<{ id: string; value: string; source: string }>,
+  refIdByValue: Map<string, string>,
+): string {
+  const register = (raw: string): string => {
+    const existing = refIdByValue.get(raw);
+    if (existing) return `[${existing}]`;
+    const id = `REF-${String(refList.length + 1).padStart(2, "0")}`;
+    refIdByValue.set(raw, id);
+    refList.push({ id, value: raw, source: sourceLabel });
+    return `[${id}]`;
+  };
+  let out = text.replace(OFFLOAD_UUID_RE, (m) => register(m));
+  out = out.replace(OFFLOAD_SEQ_TUPLE_RE, (m) => register(m));
+  out = out.replace(OFFLOAD_COMMIT_RE, (m) => {
+    // Only offload commit-like mixed hex hashes (contains both a-f and 0-9) and skip 32-char keys prefixed by key=.
+    if (!(/[a-f]/i.test(m) && /\d/.test(m))) return m;
+    if (m.length === 32) return m;
+    return register(m);
+  });
+  return out;
+}
+
+/**
+ * Render a `CheckpointManifest` into `<compacted-summary>` using the always-on four-section
+ * macro-frame (`## Session Intent`, `## Standing Constraints`, `## Current State`, `## Next Steps`)
+ * and NO machine-readable manifest block: round-trip metadata leaves the checkpoint as the
  * `manifestArtifact` (a `plugin:onto-compact/manifest` journal record in a live session, the
  * sibling `<checkpoint>.manifest.json` in the bench). The whole `maxCheckpointTokens` cap is
  * therefore reader-facing content, guaranteeing `tokenCount <= maxCheckpointTokens`.
@@ -1246,7 +1774,7 @@ export interface SerializeCheckpointOptions {
 
 export function serializeCheckpoint(
   manifest: CheckpointManifest,
-  maxCheckpointTokens = 6_000,
+  maxCheckpointTokens = 10_000,
   options?: SerializeCheckpointOptions,
 ): CompactedCheckpoint {
   // Iteration-2 canonical path form: `~/x/y` expands to the session-evidenced absolute
@@ -1262,9 +1790,10 @@ export function serializeCheckpoint(
     const t = canonicalizeTildePaths(text, options?.homePrefix);
     return options?.uuidIndex ? expandUuidPrefixes(t, options.uuidIndex) : t;
   };
-  // WS-C0: the budget table arrives as data. With no overrides and the 6,000-token cap this is
-  // the v2 distribution verbatim; nothing below reads a category ceiling from a literal.
+  // WS-C0: the budget table arrives as data (design/26 v3 table at 10,000-token cap).
   const budget = resolveCategoryBudget(options?.categoryBudget ?? {}, maxCheckpointTokens);
+  const nextStepsBudget = categoryCeiling(budget, "next-steps");
+  const intentBudget = categoryCeiling(budget, "intent");
   const sectionFlags = options?.categorySections;
   const enabledLanes = enabledCategorySections(sectionFlags);
   const enforceCeilings = options?.enforceCategoryCeilings === true;
@@ -1280,6 +1809,17 @@ export function serializeCheckpoint(
   } => {
     const statusOf = (episodeId: string): EpisodeStatus | undefined =>
       m.episodes.find((e) => e.id === episodeId)?.status;
+
+    const intentLines: string[] = [];
+    if (m.sessionIntent && m.sessionIntent.length > 0) {
+      for (const item of m.sessionIntent) {
+        const clean = collapseOneLine(item);
+        if (clean) intentLines.push(`- ${clean}`);
+      }
+    }
+    if (intentLines.length === 0) {
+      intentLines.push("- (none)");
+    }
 
     const instinctLines: string[] = [];
     if (m.instincts.length === 0) {
@@ -1328,21 +1868,48 @@ export function serializeCheckpoint(
     const renderPin = (pin: PinnedConstraint): string[] => {
       const lines: string[] = [];
       const meta: string[] = [];
-      if ((pin.scope ?? "global") === "episode" && pin.episodeId) meta.push(`ep=${pin.episodeId}`);
+      const isGlobal = (pin.scope ?? "global") === "global";
+      if (!isGlobal && pin.episodeId) meta.push(`ep=${pin.episodeId}`);
       if (pin.expiresAt) meta.push(`expires ${pin.expiresAt}`);
+
+      let renderedText = pin.text;
+      let isTruncated = pin.truncated || hasPinTruncationMarkers(renderedText);
+      if (isTruncated) {
+        if (
+          hasPinTruncationMarkers(renderedText) ||
+          !/\[paraphrased;\s*full text at seq\s+\d+\]\s*$/i.test(renderedText)
+        ) {
+          renderedText = paraphrasePinNoEllipsis(
+            renderedText,
+            Math.max(40, pin.tokenCount || 300),
+            pin.seq,
+          ).text;
+        }
+      } else if (isGlobal) {
+        meta.push("Verbatim");
+      }
+
       const metaStr = meta.length > 0 ? `; ${meta.join("; ")}` : "";
-      const pinBodyLines = pin.text.split(/\r?\n/);
+      const pinBodyLines = renderedText.split(/\r?\n/);
       lines.push(`- [${pin.id} @ seq ${pin.seq}, p=${pin.probability.toFixed(2)}${metaStr}]: ${pinBodyLines[0] ?? ""}`);
       for (const extra of pinBodyLines.slice(1)) lines.push(`  ${extra}`);
       return lines;
     };
     if (globalPins.length > 0) {
-      pinLines.push("### Pinned Hard Constraints (Verbatim)");
+      pinLines.push("### Pinned Constraints");
       for (const pin of globalPins) pinLines.push(...renderPin(pin));
     }
     if (episodePins.length > 0) {
       pinLines.push("### Episode-scoped Constraints (active only while the episode is open)");
       for (const pin of episodePins) pinLines.push(...renderPin(pin));
+    }
+
+    const stateNowLines: string[] = [];
+    if (m.stateNow && m.stateNow.length > 0) {
+      for (const item of m.stateNow) {
+        const clean = collapseOneLine(item);
+        if (clean) stateNowLines.push(`- ${clean}`);
+      }
     }
 
     const openEpisodeLines: string[] = [];
@@ -1373,18 +1940,76 @@ export function serializeCheckpoint(
       }
     }
 
-    const extraLines: string[] = [];
+    const depLines: string[] = [];
     if (m.crossEpisodeDependencies && m.crossEpisodeDependencies.length > 0) {
-      extraLines.push("", "### Cross-Episode Dependencies");
+      depLines.push("### Cross-Episode Dependencies");
       for (const dep of m.crossEpisodeDependencies) {
-        extraLines.push(`- ${collapseOneLine(dep)}`);
+        depLines.push(`- ${collapseOneLine(dep)}`);
       }
     }
-    if (m.activeNextSteps && m.activeNextSteps.length > 0) {
-      extraLines.push("", "### Active Next Steps");
-      for (const step of m.activeNextSteps) {
-        extraLines.push(`- ${collapseOneLine(step)}`);
+
+    const offloadedRefs: Array<{ id: string; value: string; source: string }> = [];
+    const refIdByValue = new Map<string, string>();
+
+    const workingFactLines: string[] = [];
+    if (options?.workingFacts === true && m.workingFacts && m.workingFacts.length > 0) {
+      for (const fact of m.workingFacts) {
+        const offloadedFact: WorkingFactRecord = {
+          ...fact,
+          claim: offloadInlineReferences(fact.claim, fact.id, offloadedRefs, refIdByValue),
+          ...(fact.location !== undefined
+            ? { location: offloadInlineReferences(fact.location, fact.id, offloadedRefs, refIdByValue) }
+            : {}),
+          ...(fact.verifyHandle !== undefined
+            ? {
+                verifyHandle: offloadInlineReferences(
+                  fact.verifyHandle,
+                  fact.id,
+                  offloadedRefs,
+                  refIdByValue,
+                ),
+              }
+            : {}),
+        };
+        workingFactLines.push(formatWorkingFactLine(offloadedFact));
       }
+    }
+
+    const extraNoteLines: string[] = [];
+    if (options?.extraNotes === true && m.extraNotes && m.extraNotes.length > 0) {
+      for (const note of m.extraNotes) {
+        const seq = note.anchorSeq !== undefined ? ` [seq ${note.anchorSeq}]` : "";
+        const topic = sanitizeNoteTopic(note.topic);
+        const content = sanitizeInline(note.content);
+        extraNoteLines.push(`- ${note.id}${seq} ${topic}: ${content}`);
+      }
+    }
+
+    const nextStepLines: string[] = [];
+    if (m.activeNextSteps && m.activeNextSteps.length > 0) {
+      for (const step of m.activeNextSteps) {
+        const clean = collapseOneLine(step);
+        if (!clean) continue;
+        const offloadedStep = offloadInlineReferences(
+          clean,
+          "Next Steps",
+          offloadedRefs,
+          refIdByValue,
+        );
+        nextStepLines.push(`- ${offloadedStep}`);
+      }
+    }
+    if (nextStepLines.length === 0) {
+      nextStepLines.push("- (none)");
+    }
+
+    const referenceAnchorLines: string[] = [];
+    for (const ref of offloadedRefs) {
+      referenceAnchorLines.push(`- ${ref.id}: ${ref.value} (from ${ref.source})`);
+    }
+    for (const manual of m.referenceAnchors ?? []) {
+      const clean = collapseOneLine(manual);
+      if (clean) referenceAnchorLines.push(`- ${clean}`);
     }
 
     const slim = buildSlimManifest(m);
@@ -1399,48 +2024,52 @@ export function serializeCheckpoint(
       if (content.length > 0) laneLines.set(spec.key, content);
     }
 
-    // WS-C1 render position: the intent frame is the one lane design/06 places ATOP the
-    // checkpoint — it is what lets a reader pick the right thread when two episodes compete,
-    // which only works if it is read before the per-topic noise. Every other lane keeps the
-    // WS-C0 position after the episode track; their design files state a TRIM position, which
-    // the yield table already satisfies, not a render position.
     const topLanes = enabledLanes.filter((spec) => spec.id === "intent");
     const tailLanes = enabledLanes.filter((spec) => spec.id !== "intent");
 
+    // Always-on four-section macro-frame in `<compacted-summary>` order:
+    // 1. ## Session Intent
+    // 2. ## Standing Constraints (### Pinned Constraints, ### Active Instincts)
+    // 3. ## Current State (### State Now, ### Working Facts, ### Episodes, ### Extra Notes, ### Reference Anchors)
+    // 4. ## Next Steps
     const lines: string[] = ["<compacted-summary>"];
+    lines.push("## Session Intent", ...intentLines);
     for (const spec of topLanes) {
       const content = laneLines.get(spec.key);
       if (!content) continue;
-      lines.push(spec.heading, ...content.map((line) => `- ${line}`), "");
+      lines.push("", spec.heading, ...content.map((line) => `- ${line}`));
     }
-    lines.push("## Active Instincts & Constraints", ...instinctLines);
+
+    lines.push("", "## Standing Constraints");
     if (pinLines.length > 0) {
-      lines.push("", ...pinLines);
+      lines.push(...pinLines, "");
     }
-    lines.push("", "## Episodes & Active State", ...allEpisodeLines);
-    if (extraLines.length > 0) {
-      lines.push(...extraLines);
+    lines.push("### Active Instincts", ...instinctLines);
+
+    lines.push("", "## Current State");
+    if (stateNowLines.length > 0) {
+      lines.push("### State Now", ...stateNowLines, "");
     }
-    if (options?.workingFacts === true && m.workingFacts && m.workingFacts.length > 0) {
-      lines.push("", "## Working Facts");
-      for (const fact of m.workingFacts) {
-        lines.push(formatWorkingFactLine(fact));
-      }
+    if (workingFactLines.length > 0) {
+      lines.push("### Working Facts", ...workingFactLines, "");
     }
-    if (options?.extraNotes === true && m.extraNotes && m.extraNotes.length > 0) {
-      lines.push("", "## Extra Notes");
-      for (const note of m.extraNotes) {
-        const seq = note.anchorSeq !== undefined ? ` [seq ${note.anchorSeq}]` : "";
-        const topic = sanitizeNoteTopic(note.topic);
-        const content = sanitizeInline(note.content);
-        lines.push(`- ${note.id}${seq} ${topic}: ${content}`);
-      }
+    lines.push("### Episodes", ...allEpisodeLines);
+    if (depLines.length > 0) {
+      lines.push("", ...depLines);
+    }
+    if (extraNoteLines.length > 0) {
+      lines.push("", "### Extra Notes", ...extraNoteLines);
+    }
+    if (referenceAnchorLines.length > 0) {
+      lines.push("", "### Reference Anchors", ...referenceAnchorLines);
     }
     for (const spec of tailLanes) {
       const content = laneLines.get(spec.key);
       if (!content) continue;
       lines.push("", spec.heading, ...content.map((line) => `- ${line}`));
     }
+
+    lines.push("", "## Next Steps", ...nextStepLines);
     lines.push("", "</compacted-summary>");
 
     const rendered = lines.join("\n");
@@ -1466,6 +2095,10 @@ export function serializeCheckpoint(
         "open-loops": 0,
         "env-facts": 0,
         lexicon: 0,
+        "extra-notes": 0,
+        "current-state-episodes": 0,
+        "working-facts": 0,
+        "next-steps": 0,
       };
       for (const line of instinctLines) {
         if (PLACEHOLDER_LINES.has(line.trim())) continue;
@@ -1477,17 +2110,30 @@ export function serializeCheckpoint(
       byCategory.pins += estimateTextTokens(
         pinLines.filter((l) => !PLACEHOLDER_LINES.has(l.trim())).join("\n"),
       );
-      byCategory.episodes += estimateTextTokens(
+      const narrativeTokens = estimateTextTokens(
         narrativeLines.filter((l) => !PLACEHOLDER_LINES.has(l.trim())).join("\n"),
       );
+      const stateNowTokens = estimateTextTokens(stateNowLines.join("\n"));
+      byCategory.episodes += narrativeTokens;
+      byCategory["current-state-episodes"] += narrativeTokens + stateNowTokens;
       byCategory.handles += estimateTextTokens(
-        addressingLines.filter((l) => !PLACEHOLDER_LINES.has(l.trim())).join("\n"),
+        [...addressingLines, ...referenceAnchorLines]
+          .filter((l) => !PLACEHOLDER_LINES.has(l.trim()))
+          .join("\n"),
+      );
+      byCategory.intent += estimateTextTokens(
+        intentLines.filter((l) => !PLACEHOLDER_LINES.has(l.trim())).join("\n"),
+      );
+      byCategory["working-facts"] += estimateTextTokens(workingFactLines.join("\n"));
+      byCategory["extra-notes"] += estimateTextTokens(extraNoteLines.join("\n"));
+      byCategory["next-steps"] += estimateTextTokens(
+        nextStepLines.filter((l) => !PLACEHOLDER_LINES.has(l.trim())).join("\n"),
       );
       for (const spec of enabledLanes) {
         const content = laneLines.get(spec.key);
         if (content) byCategory[spec.id] += estimateTextTokens(content.map((l) => `- ${l}`).join("\n"));
       }
-      const categorized = Object.values(byCategory).reduce((sum, v) => sum + v, 0);
+      const categorized = budget.rows.reduce((sum, row) => sum + byCategory[row.id], 0);
       spend = {
         total,
         byCategory,
@@ -1516,9 +2162,8 @@ export function serializeCheckpoint(
     };
   };
 
-  let working: CheckpointManifest = {
-    schemaVersion: 2,
-    episodes: manifest.episodes.map((e) => ({
+  const normalizedEpisodes = orderEpisodesForRender(
+    manifest.episodes.map((e) => ({
       ...e,
       title: shortenDigestTokens(collapseOneLine(e.title)),
       summary: canon(shortenDigestTokens(e.summary)),
@@ -1526,87 +2171,13 @@ export function serializeCheckpoint(
         e.anchors.map((a) => canon(shortenDigestTokens(collapseOneLine(a).replace(/\s*\|\s*/g, " / ")))),
       ),
     })),
-    instincts: manifest.instincts.map((i) => {
-      const bounded: InstinctRecord = {
-        ...i,
-        trigger: canon(shortenDigestTokens(collapseOneLine(i.trigger).replace(/^when\s+/i, ""))),
-        reflex: canon(shortenDigestTokens(collapseOneLine(i.reflex).replace(/^do\s+(?!not\b)/i, ""))),
-        why: canon(shortenDigestTokens(collapseOneLine(i.why).replace(/^because\s+/i, ""))),
-      };
-      const premise = boundCondition(
-        i.appliesWhile !== undefined ? canon(shortenDigestTokens(i.appliesWhile)) : undefined,
-        MAX_APPLIES_WHILE_CHARS,
-      );
-      if (premise) bounded.appliesWhile = premise;
-      else delete bounded.appliesWhile;
-      const release = boundCondition(
-        i.recheckWhen !== undefined ? canon(shortenDigestTokens(i.recheckWhen)) : undefined,
-        MAX_RECHECK_WHEN_CHARS,
-      );
-      if (release) bounded.recheckWhen = release;
-      else delete bounded.recheckWhen;
-      if (i.exactRefs) {
-        bounded.exactRefs = i.exactRefs
-          .map((r) => canon(shortenDigestTokens(sanitizeRef(r))))
-          .slice(0, MAX_EXACT_REFS_PER_INSTINCT);
-      }
-      return bounded;
-    }),
-    pinnedConstraints: manifest.pinnedConstraints.map((p) => ({ ...p, text: shortenDigestTokens(p.text) })),
-    ...(manifest.crossEpisodeDependencies
-      ? {
-          crossEpisodeDependencies: deduplicateBullets(manifest.crossEpisodeDependencies, 6).map((d) =>
-            trimAtBoundary(canon(shortenDigestTokens(d)), 220),
-          ),
-        }
-      : {}),
-    ...(manifest.activeNextSteps
-      ? {
-          activeNextSteps: deduplicateBullets(manifest.activeNextSteps, 5).map((s) =>
-            trimAtBoundary(canon(shortenDigestTokens(s)), 180),
-          ),
-        }
-      : {}),
-    ...(manifest.supersededInstincts
-      ? { supersededInstincts: manifest.supersededInstincts.slice(0, MAX_SUPERSEDED_AUDIT_ENTRIES) }
-      : {}),
-    // WS-C0: a lane whose flag is off is inert — it is neither rendered nor carried into the
-    // serialized manifest, so the returned manifest always matches the text.
-    ...(enabledLanes.length > 0
-      ? {
-          categorySections: Object.fromEntries(
-            enabledLanes
-              .map((spec) => [
-                spec.key,
-                (manifest.categorySections?.[spec.key] ?? []).map((line) => shortenDigestTokens(line)),
-              ] as const)
-              .filter(([, content]) => content.length > 0),
-          ) as CheckpointCategorySections,
-        }
-      : {}),
-    // WS-C1: the ontology is out-of-band bookkeeping and rides the returned manifest so the
-    // artifact and the returned manifest agree. It never renders, so it is not gated on a lane
-    // flag here — only on actually being present.
-    ...(manifest.categoryOntology && !isEmptyCategoryOntology(manifest.categoryOntology)
-      ? { categoryOntology: manifest.categoryOntology }
-      : {}),
-    ...(options?.extraNotes === true && manifest.extraNotes && manifest.extraNotes.length > 0
-      ? {
-          extraNotes: mergeExtraNotes(
-            manifest.extraNotes.map((note) => ({
-              ...note,
-              topic: sanitizeNoteTopic(shortenDigestTokens(collapseOneLine(note.topic))),
-              content: shortenDigestTokens(collapseOneLine(note.content)),
-            })),
-            [],
-            options.maxExtraNotesTokens ?? resolveMaxExtraNotesTokens(maxCheckpointTokens),
-            0,
-          ),
-        }
-      : {}),
-    ...(options?.workingFacts === true && manifest.workingFacts && manifest.workingFacts.length > 0
-      ? {
-          workingFacts: manifest.workingFacts
+    manifest.crossEpisodeDependencies,
+  );
+
+  const normalizedWorkingFacts =
+    options?.workingFacts === true && manifest.workingFacts && manifest.workingFacts.length > 0
+      ? orderWorkingFactsForRender(
+          manifest.workingFacts
             .map((fact): WorkingFactRecord => {
               const subject = sanitizeFactSubject(canon(shortenDigestTokens(fact.subject)));
               const claim = canon(shortenDigestTokens(collapseOneLine(fact.claim)));
@@ -1654,7 +2225,141 @@ export function serializeCheckpoint(
               return normalized;
             })
             .filter((fact) => fact.subject.length > 0 && fact.claim.length > 0),
+        )
+      : undefined;
+
+  const normalizedStateNow = (manifest.stateNow ?? [])
+    .map((s) => canon(shortenDigestTokens(collapseOneLine(s))))
+    .filter((s) => s.length > 0);
+
+  const rawSessionIntent = (manifest.sessionIntent ?? [])
+    .map((s) => canon(shortenDigestTokens(collapseOneLine(s))))
+    .filter((s) => s.length > 0)
+    .slice(0, 3);
+  const derivedIntent =
+    rawSessionIntent.length > 0
+      ? rawSessionIntent
+      : normalizedEpisodes.length > 0
+        ? (() => {
+            const openTitles = normalizedEpisodes
+              .filter((e) => e.status === "open")
+              .map((e) => e.title)
+              .slice(0, 2);
+            if (openTitles.length > 0) {
+              return [`Active goal: ${openTitles.join("; ")}`];
+            }
+            const latest = normalizedEpisodes[normalizedEpisodes.length - 1]!;
+            return [`Latest task: ${latest.title}`];
+          })()
+        : [];
+  const boundedIntent: string[] = [];
+  let intentTokensUsed = 0;
+  for (const item of derivedIntent) {
+    const t = estimateTextTokens(`- ${item}`);
+    if (boundedIntent.length > 0 && intentTokensUsed + t > intentBudget) break;
+    boundedIntent.push(item);
+    intentTokensUsed += t;
+  }
+
+  const prunedNext = manifest.activeNextSteps
+    ? pruneCompletedNextSteps(
+        deduplicateBullets(manifest.activeNextSteps, 8).map((s) =>
+          canon(shortenDigestTokens(collapseOneLine(s))),
+        ),
+        {
+          stateNow: normalizedStateNow,
+          workingFacts: normalizedWorkingFacts,
+        },
+      ).kept
+    : [];
+  const budgetedNext = budgetWholeNextSteps(prunedNext, nextStepsBudget);
+
+  let working: CheckpointManifest = {
+    schemaVersion: 2,
+    ...(boundedIntent.length > 0 ? { sessionIntent: boundedIntent } : {}),
+    ...(normalizedStateNow.length > 0 ? { stateNow: normalizedStateNow } : {}),
+    ...(manifest.referenceAnchors && manifest.referenceAnchors.length > 0
+      ? {
+          referenceAnchors: manifest.referenceAnchors
+            .map((r) => canon(shortenDigestTokens(collapseOneLine(r))))
+            .filter((r) => r.length > 0),
         }
+      : {}),
+    episodes: normalizedEpisodes,
+    instincts: manifest.instincts.map((i) => {
+      const bounded: InstinctRecord = {
+        ...i,
+        trigger: canon(shortenDigestTokens(collapseOneLine(i.trigger).replace(/^when\s+/i, ""))),
+        reflex: canon(shortenDigestTokens(collapseOneLine(i.reflex).replace(/^do\s+(?!not\b)/i, ""))),
+        why: canon(shortenDigestTokens(collapseOneLine(i.why).replace(/^because\s+/i, ""))),
+      };
+      const premise = boundCondition(
+        i.appliesWhile !== undefined ? canon(shortenDigestTokens(i.appliesWhile)) : undefined,
+        MAX_APPLIES_WHILE_CHARS,
+      );
+      if (premise) bounded.appliesWhile = premise;
+      else delete bounded.appliesWhile;
+      const release = boundCondition(
+        i.recheckWhen !== undefined ? canon(shortenDigestTokens(i.recheckWhen)) : undefined,
+        MAX_RECHECK_WHEN_CHARS,
+      );
+      if (release) bounded.recheckWhen = release;
+      else delete bounded.recheckWhen;
+      if (i.exactRefs) {
+        bounded.exactRefs = i.exactRefs
+          .map((r) => canon(shortenDigestTokens(sanitizeRef(r))))
+          .slice(0, MAX_EXACT_REFS_PER_INSTINCT);
+      }
+      return bounded;
+    }),
+    pinnedConstraints: manifest.pinnedConstraints.map((p) => ({ ...p, text: shortenDigestTokens(p.text) })),
+    ...(manifest.crossEpisodeDependencies
+      ? {
+          crossEpisodeDependencies: deduplicateBullets(manifest.crossEpisodeDependencies, 6).map((d) =>
+            trimAtBoundary(canon(shortenDigestTokens(d)), 220),
+          ),
+        }
+      : {}),
+    ...(budgetedNext.length > 0 ? { activeNextSteps: budgetedNext } : {}),
+    ...(manifest.supersededInstincts
+      ? { supersededInstincts: manifest.supersededInstincts.slice(0, MAX_SUPERSEDED_AUDIT_ENTRIES) }
+      : {}),
+    // WS-C0: a lane whose flag is off is inert — it is neither rendered nor carried into the
+    // serialized manifest, so the returned manifest always matches the text.
+    ...(enabledLanes.length > 0
+      ? {
+          categorySections: Object.fromEntries(
+            enabledLanes
+              .map((spec) => [
+                spec.key,
+                (manifest.categorySections?.[spec.key] ?? []).map((line) => shortenDigestTokens(line)),
+              ] as const)
+              .filter(([, content]) => content.length > 0),
+          ) as CheckpointCategorySections,
+        }
+      : {}),
+    // WS-C1: the ontology is out-of-band bookkeeping and rides the returned manifest so the
+    // artifact and the returned manifest agree. It never renders, so it is not gated on a lane
+    // flag here — only on actually being present.
+    ...(manifest.categoryOntology && !isEmptyCategoryOntology(manifest.categoryOntology)
+      ? { categoryOntology: manifest.categoryOntology }
+      : {}),
+    ...(options?.extraNotes === true && manifest.extraNotes && manifest.extraNotes.length > 0
+      ? {
+          extraNotes: mergeExtraNotes(
+            manifest.extraNotes.map((note) => ({
+              ...note,
+              topic: sanitizeNoteTopic(shortenDigestTokens(collapseOneLine(note.topic))),
+              content: shortenDigestTokens(collapseOneLine(note.content)),
+            })),
+            [],
+            options.maxExtraNotesTokens ?? resolveMaxExtraNotesTokens(maxCheckpointTokens),
+            0,
+          ),
+        }
+      : {}),
+    ...(normalizedWorkingFacts && normalizedWorkingFacts.length > 0
+      ? { workingFacts: normalizedWorkingFacts }
       : {}),
     ...(options?.workingFacts === true &&
     manifest.epistemicTombstones &&
@@ -1893,24 +2598,20 @@ export function serializeCheckpoint(
         ),
       };
     },
-    // Step 5: Cap verbose pinned constraints cleanly (directive + seq pointer width; a long
-    // digest is collapsed to lookup width at ingress, so this cap never slices a SHA in half).
+    // Step 5: Cap verbose pinned constraints cleanly with zero ellipses (`[paraphrased; full text at seq N]`).
     () => {
       working = {
         ...working,
         pinnedConstraints: working.pinnedConstraints.slice(0, 5).map((p) => {
-          const b = boundHeadTail(p.text, 100, p.seq);
-          return { ...p, text: b.text, tokenCount: b.tokenCount, truncated: p.truncated || b.truncated };
+          const b = paraphrasePinNoEllipsis(p.text, 100, p.seq);
+          return { ...p, text: b.text, tokenCount: b.tokenCount, truncated: true };
         }),
       };
     },
     // Step 6: Lifecycle boilerplate yields IN FULL before any instinct core is touched —
     // release conditions drop first, premises tighten to 48 chars, causal `why` shortens
-    // to one clause. WS8's scan measured the inversion this fixes: cores arrived
-    // hard-truncated with their boilerplate intact because core trims used to fire here,
-    // ahead of the hard clamp's boilerplate-dropping branches (which then never ran once
-    // the budget fit). Open-episode/dependency tightening still rides this step; the cores
-    // do not.
+    // to one clause. Open-episode/dependency tightening rides this step; Next Steps keep
+    // whole items (never mid-sentence `...` clipped at 120 chars).
     () => {
       working = {
         ...working,
@@ -1923,7 +2624,10 @@ export function serializeCheckpoint(
           anchors: selectDistinctiveAnchors(ep.anchors, ep.status === "closed" ? 4 : 24),
         })),
         crossEpisodeDependencies: (working.crossEpisodeDependencies ?? []).map((d) => trimAtBoundary(d, 140)),
-        activeNextSteps: (working.activeNextSteps ?? []).map((s) => trimAtBoundary(s, 120)),
+        activeNextSteps: budgetWholeNextSteps(
+          working.activeNextSteps ?? [],
+          Math.max(120, Math.floor(nextStepsBudget * 0.75)),
+        ),
         instincts: working.instincts.map((inst) => {
           const tightened: InstinctRecord = {
             ...inst,

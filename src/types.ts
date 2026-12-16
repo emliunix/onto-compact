@@ -4,7 +4,7 @@ import type { JudgeBackend } from "deepclause-sdk";
 // Category Budget & Ontology Data Types (pure leaf shapes; behavior lives in src/categories/)
 // ---------------------------------------------------------------------------
 
-/** The design/05 v2 content categories. */
+/** The design/05 + design/26 content categories. */
 export type CategoryId =
   | "verdicts"
   | "verdicts-boilerplate"
@@ -15,7 +15,11 @@ export type CategoryId =
   | "dead-end"
   | "open-loops"
   | "env-facts"
-  | "lexicon";
+  | "lexicon"
+  | "extra-notes"
+  | "current-state-episodes"
+  | "working-facts"
+  | "next-steps";
 
 /**
  * How much weight a row may carry: `ablation-backed` (measured deletion cost),
@@ -1007,6 +1011,12 @@ export interface JevProbeFlags {
 
 export interface CheckpointManifest {
   schemaVersion: 1 | 2;
+  /** design/26: 1-3 concise lines naming active session intent and any pivot/supersession edge. */
+  sessionIntent?: string[];
+  /** design/26: strictly observed end-of-span artifact/test/repo/process snapshot (`### State Now`). */
+  stateNow?: string[];
+  /** design/26: trailing reference anchors index (`### Reference Anchors`). */
+  referenceAnchors?: string[];
   episodes: EpisodeRecord[];
   instincts: InstinctRecord[];
   pinnedConstraints: PinnedConstraint[];
@@ -1389,7 +1399,7 @@ export interface CacheLifecyclePolicy {
    */
   extraNotes?: boolean;
   /**
-   * Token cap for `extraNotes`. Default `min(1080, floor(maxCheckpointTokens * 0.18))` when unset.
+   * Token cap for `extraNotes`. Default yields to the `extra-notes` category ceiling (`500` at `10_000`) when unset.
    */
   maxExtraNotesTokens?: number;
   /** Opt-in JEV probes. Every sub-flag defaults off. */
@@ -1400,7 +1410,7 @@ export interface CacheLifecyclePolicy {
    */
   workingFacts?: boolean;
   /**
-   * Token ceiling for Track 3 `## Working Facts`. Default `min(1800, floor(maxCheckpointTokens * 0.30))`.
+   * Token ceiling for Track 3 `## Working Facts`. Default `2,400` at `10_000` (`3,000` steered `fact-heavy`).
    */
   maxWorkingFactsTokens?: number;
 }

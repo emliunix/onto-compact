@@ -44,6 +44,7 @@ import {
   CORRUPT_MANIFEST_TEXT,
   JEV_ONTOLOGY,
   LEGACY_BASIC_TEXT,
+  V3_BUDGET_EXPECTED,
   denseManifest,
   makeJevCards,
   recordingBackend,
@@ -83,7 +84,7 @@ describe("WS-C0 behavior neutrality (flags at default)", () => {
 
   it("parses every fixture path byte-identically to the pre-scaffolding golden", () => {
     const embedded = (() => {
-      const out = serializeCheckpoint(simpleManifest(), 6_000);
+      const out = serializeCheckpoint(simpleManifest(), 10_000);
       return [
         out.renderedText.replace("</compacted-summary>", ""),
         "```json onto-compact-manifest",
@@ -130,47 +131,36 @@ describe("WS-C0 behavior neutrality (flags at default)", () => {
 });
 
 describe("WS-C0 budget table as parameters", () => {
-  it("carries the v2 distribution as data, with evidence grades and the content-only cap", () => {
-    const expected: Record<string, number> = {
-      verdicts: 1_812,
-      "verdicts-boilerplate": 990,
-      episodes: 1_065,
-      handles: 600,
-      pins: 273,
-      intent: 360,
-      "dead-end": 300,
-      "open-loops": 300,
-      "env-facts": 240,
-      lexicon: 60,
-    };
-    expect(CATEGORY_BUDGET_TABLE).toHaveLength(10);
-    for (const [id, tokens] of Object.entries(expected)) {
+  it("carries the v3 distribution as data, with evidence grades and the 10k content-only cap", () => {
+    expect(CONTENT_CAP_TOKENS).toBe(V3_BUDGET_EXPECTED.cap);
+    expect(CATEGORY_BUDGET_TABLE).toHaveLength(Object.keys(V3_BUDGET_EXPECTED.rows).length);
+    for (const [id, expected] of Object.entries(V3_BUDGET_EXPECTED.rows)) {
       const row = CATEGORY_BUDGET_TABLE.find((r) => r.id === id);
       expect(row, `missing budget row ${id}`).toBeDefined();
-      expect(row!.tokens).toBe(tokens);
+      expect(row!).toMatchObject(expected);
     }
-    const budget = resolveCategoryBudget();
+    const budget = resolveCategoryBudget({}, 10_000);
     expect(budget.cap).toBe(CONTENT_CAP_TOKENS);
     expect(budget.allocated).toBe(CONTENT_CAP_TOKENS);
     expect(budget.unallocated).toBe(0);
-    // Grades travel with the rows: provisional lanes are never silently ablation-backed.
     expect(budget.byId.verdicts.evidenceGrade).toBe("ablation-backed");
     expect(budget.byId.intent.evidenceGrade).toBe("density-inferred");
     expect(budget.byId["dead-end"].evidenceGrade).toBe("provisional");
     expect(budget.byId["open-loops"].resident).toBe(false);
-    expect(budget.byId.episodes.resident).toBe(true);
+    expect(budget.byId["current-state-episodes"].resident).toBe(true);
   });
 
   it("takes overrides as parameters and rescales the table with the cap", () => {
-    const overridden = resolveCategoryBudget({ lexicon: 0, verdicts: 2_000 });
+    const overridden = resolveCategoryBudget({ lexicon: 0, verdicts: 2_500 });
     expect(categoryCeiling(overridden, "lexicon")).toBe(0);
-    expect(categoryCeiling(overridden, "verdicts")).toBe(2_000);
-    expect(categoryCeiling(overridden, "pins")).toBe(273);
+    expect(categoryCeiling(overridden, "verdicts")).toBe(2_500);
+    expect(categoryCeiling(overridden, "pins")).toBe(1_000);
 
-    const half = resolveCategoryBudget({}, 3_000);
-    expect(half.cap).toBe(3_000);
-    expect(categoryCeiling(half, "verdicts")).toBe(906);
-    expect(categoryCeiling(half, "lexicon")).toBe(30);
+    const half = resolveCategoryBudget({}, 5_000);
+    expect(half.cap).toBe(5_000);
+    expect(categoryCeiling(half, "verdicts")).toBe(1_000);
+    expect(categoryCeiling(half, "working-facts")).toBe(1_200);
+    expect(categoryCeiling(half, "lexicon")).toBe(0);
   });
 
   it("refuses an allocation nobody chose", () => {
@@ -182,31 +172,31 @@ describe("WS-C0 budget table as parameters", () => {
     ).toThrow(RangeError);
   });
 
-  it("orders categories by the design/03 yield rules", () => {
+  it("orders categories by the design/26 yield rules", () => {
     const order = categoryYieldOrder(resolveCategoryBudget());
-    expect(order[0]).toBe("episodes");
-    expect(order[order.length - 1]).toBe("verdicts");
+    expect(order[0]).toBe("extra-notes");
+    expect(order[order.length - 1]).toBe("intent");
     expect(order.indexOf("pins")).toBeGreaterThan(order.indexOf("handles"));
-    // No provisional lane outranks an ablation-backed row.
-    const provisional = order.filter((id) => resolveCategoryBudget().byId[id].evidenceGrade !== "ablation-backed");
-    const firstBacked = order.find(
-      (id) => resolveCategoryBudget().byId[id].evidenceGrade === "ablation-backed" && id !== "episodes",
-    )!;
+    expect(order.indexOf("verdicts")).toBeGreaterThan(order.indexOf("verdicts-boilerplate"));
+    // No provisional lane outranks core verdicts.
+    const provisional = order.filter(
+      (id) => resolveCategoryBudget().byId[id].evidenceGrade === "provisional",
+    );
     for (const id of provisional) {
-      expect(order.indexOf(id)).toBeLessThan(order.indexOf(firstBacked));
+      expect(order.indexOf(id)).toBeLessThan(order.indexOf("verdicts"));
     }
   });
 });
 
 describe("WS-C0 generalized trim hierarchy", () => {
-  it("resolves to exactly the pre-scaffolding ladder with every flag off", () => {
+  it("resolves to the design/26 resident ladder with every flag off", () => {
     expect(resolveTrimHierarchy().map((r) => r.id)).toEqual([
       "closed-narrative-decay",
       "closed-narrative-tighten",
       "boilerplate-compress",
       "open-narrative-tighten",
-      "pin-width-cap",
       "boilerplate-eliminate",
+      "pin-width-cap",
       "hard-clamp",
     ]);
   });
@@ -332,11 +322,13 @@ describe("WS-C0 measurement and ceiling enforcement", () => {
     expect(spend.byCategory.verdicts).toBeGreaterThan(0);
     expect(spend.byCategory["verdicts-boilerplate"]).toBeGreaterThan(0);
     expect(spend.byCategory.episodes).toBeGreaterThan(0);
+    expect(spend.byCategory["current-state-episodes"]).toBeGreaterThan(0);
     expect(spend.byCategory.handles).toBeGreaterThan(0);
     expect(spend.byCategory.pins).toBeGreaterThan(0);
-    // The experiment lanes spend nothing while they are off.
-    expect(spend.byCategory.intent).toBe(0);
+    expect(spend.byCategory.intent).toBeGreaterThan(0);
+    // Experimental lanes spend nothing while their flags are off.
     expect(spend.byCategory.lexicon).toBe(0);
+    expect(spend.byCategory["dead-end"]).toBe(0);
     expect(spend.structural).toBeGreaterThanOrEqual(0);
     // Measurement never changes the output.
     expect(measured.renderedText).toBe(without.renderedText);
