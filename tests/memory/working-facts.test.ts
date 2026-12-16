@@ -124,8 +124,8 @@ describe("Track 3 trim hierarchy slots & flags-off neutrality", () => {
       "closed-narrative-tighten",
       "boilerplate-compress",
       "open-narrative-tighten",
-      "pin-width-cap",
       "boilerplate-eliminate",
+      "pin-width-cap",
       "hard-clamp",
     ]);
 
@@ -416,11 +416,12 @@ describe("Unified tiered salience rankers (design/16 §2)", () => {
 });
 
 describe("Track 3 Working Facts serialization, round-trip & invariant isolation", () => {
-  it("computes Track 3 budget ceiling with DEFAULT_MAX_WORKING_FACTS_RATIO = 0.30", () => {
-    expect(DEFAULT_MAX_WORKING_FACTS_RATIO).toBe(0.30);
-    expect(resolveMaxWorkingFactsTokens(6_000)).toBe(1_800);
-    expect(resolveMaxWorkingFactsTokens(4_000)).toBe(1_200);
-    expect(resolveMaxWorkingFactsTokens(10_000)).toBe(1_800);
+  it("computes Track 3 budget ceiling with DEFAULT_MAX_WORKING_FACTS_RATIO = 0.24 and 2400/3000 10k limits", () => {
+    expect(DEFAULT_MAX_WORKING_FACTS_RATIO).toBe(0.24);
+    expect(resolveMaxWorkingFactsTokens(6_000)).toBe(1_440);
+    expect(resolveMaxWorkingFactsTokens(4_000)).toBe(960);
+    expect(resolveMaxWorkingFactsTokens(10_000)).toBe(2_400);
+    expect(resolveMaxWorkingFactsTokens(10_000, undefined, "fact-heavy")).toBe(3_000);
     expect(resolveMaxWorkingFactsTokens(6_000, 900)).toBe(900);
   });
 
@@ -487,16 +488,18 @@ describe("Track 3 Working Facts serialization, round-trip & invariant isolation"
       archivedWorkingFacts: archived,
     };
 
-    const out = serializeCheckpoint(manifest, 6_000, { workingFacts: true });
-    expect(out.renderedText).toContain("## Working Facts");
-    expect(out.renderedText.indexOf("## Episodes & Active State")).toBeLessThan(
-      out.renderedText.indexOf("## Working Facts"),
+    const out = serializeCheckpoint(manifest, 10_000, { workingFacts: true });
+    expect(out.renderedText).toContain("### Working Facts");
+    expect(out.renderedText.indexOf("### Working Facts")).toBeLessThan(
+      out.renderedText.indexOf("### Episodes"),
     );
     expect(out.renderedText).toContain(
       "- FACT-01 [verified; seq 42] /app/orig:.rodata — ptr -> next: sphere_center=(0,-0.5,-5)",
     );
     expect(out.renderedText).toContain(key128);
     expect(out.renderedText).not.toContain(sha40);
+    expect(out.renderedText).toContain("### Reference Anchors");
+    expect(out.renderedText).toContain("a1b2c3d4e5f6");
     expect(out.renderedText).toContain(
       "- FACT-02 [pointer/measured; seq 48] env:runtime — map A -> B: decoded LUT saved -> /app/scene.h:1-42 (verify: sha256sum /app/scene.h)",
     );
@@ -507,21 +510,8 @@ describe("Track 3 Working Facts serialization, round-trip & invariant isolation"
     expect(out.renderedText).not.toContain("/app/legacy:.data");
 
     const parsed = parseCheckpoint(out.renderedText, { manifest: out.manifestArtifact });
+    // Ordered by recency (seq 48 ahead of seq 42) and round-tripped losslessly with Reference Anchors expansion.
     expect(parsed.manifest.workingFacts).toEqual([
-      {
-        id: "FACT-01",
-        subject: "/app/orig:.rodata",
-        kind: "value",
-        claim: `ptr -> next: sphere_center=(0,-0.5,-5) key=${key128} sha=a1b2c3d4e5f6`,
-        location: "/app/scene.h:1-20",
-        epistemicStatus: "verified",
-        verifyHandle: "python3 -c 'import scene; assert scene.OK'",
-        sourceSeq: 42,
-        producedByEpisode: "ep-0",
-        activeForEpisodes: ["ep-1"],
-        reDerivationTier: "high",
-        lastConfirmedTurn: 5,
-      },
       {
         id: "FACT-02",
         subject: "env:runtime",
@@ -536,6 +526,20 @@ describe("Track 3 Working Facts serialization, round-trip & invariant isolation"
         reDerivationTier: "medium",
         lastConfirmedTurn: 6,
       },
+      {
+        id: "FACT-01",
+        subject: "/app/orig:.rodata",
+        kind: "value",
+        claim: `ptr -> next: sphere_center=(0,-0.5,-5) key=${key128} sha=a1b2c3d4e5f6`,
+        location: "/app/scene.h:1-20",
+        epistemicStatus: "verified",
+        verifyHandle: "python3 -c 'import scene; assert scene.OK'",
+        sourceSeq: 42,
+        producedByEpisode: "ep-0",
+        activeForEpisodes: ["ep-1"],
+        reDerivationTier: "high",
+        lastConfirmedTurn: 5,
+      },
     ]);
     expect(parsed.manifest.archivedWorkingFacts).toEqual(archived);
 
@@ -543,7 +547,7 @@ describe("Track 3 Working Facts serialization, round-trip & invariant isolation"
     const jsUnits = parseOnto(out.renderedText)
       .filter(([, line]) => line.includes("FACT-01") || line.includes("FACT-02"))
       .map(([u]) => u);
-    expect(jsUnits).toEqual(["working-facts", "working-facts"]);
+    expect(jsUnits).toEqual(["working-facts", "working-facts", "reference-anchors"]);
     const jsScan = scanCheckpointInvariants(out.renderedText);
     expect(jsScan.counts["INV-01"]).toBe(0);
     expect(jsScan.counts["INV-02"]).toBe(0);
@@ -566,7 +570,7 @@ describe("Track 3 Working Facts serialization, round-trip & invariant isolation"
       ],
       { input: out.renderedText, encoding: "utf8" },
     ).trim();
-    expect(pyUnits).toBe("working-facts,working-facts");
+    expect(pyUnits).toBe("working-facts,working-facts,reference-anchors");
   });
 });
 

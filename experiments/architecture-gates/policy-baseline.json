@@ -22,7 +22,7 @@
       "field": "maxCheckpointTokens",
       "binding": "exact",
       "design": { "value": 10000, "quote": "exceeds a `<= 10k`-token checkpoint budget", "ref": "design/01 §Verification; design/26 §Model" },
-      "impl": { "engineDefault": 6000 },
+      "impl": { "engineDefault": 10000 },
       "owningMilestoneIfDrifted": "M2 engine"
     },
     {
@@ -36,16 +36,16 @@
       "field": "maxPinTokens",
       "binding": "exact",
       "design": { "value": 300, "relation": "<=", "quote": "pinned verbatim subject to a **per-pin cap (`<= 300` tokens)**", "ref": "design/01 §Model/Pass 1 routing; design/02 §L0 'allows verbatim pins past `300` tokens per pin'" },
-      "impl": { "engineDefault": 130, "scannerDefault": 300, "extractPinTextDefault": 240 },
-      "note": "Three different numbers govern the same concept on three code paths. The only test (tests/jev-scanner.test.ts) asserts the scanner default (300), while production compaction through OntoCompactOrchestrator passes DEFAULT_POLICY.maxPinTokens (130) into the scanner, and extractPinText's own parameter default is 240. Each number satisfies the design upper bound, but the paths disagree, so the gate is REQUIRED rather than an intentionalOverrides entry. This is an undocumented tightening of the mechanism that carries IMMUTABLE owner directives, not a bench-layer override.",
+      "impl": { "engineDefault": 300, "scannerDefault": 300, "extractPinTextDefault": 300 },
+      "note": "Unified across DEFAULT_POLICY, JevScanner, and extractPinText at 300 tokens per pin per design/26.",
       "owningMilestoneIfDrifted": "M2 engine"
     },
     {
       "field": "maxTotalPinTokens",
       "binding": "exact",
       "design": { "value": 1000, "relation": "<=", "quote": "**total-pin cap (`<= 1,000` tokens", "ref": "design/01 §Model/Pass 1 routing; design/26 §Model" },
-      "impl": { "engineDefault": 550, "scannerDefault": 2000 },
-      "note": "Same cross-path pattern as maxPinTokens: DEFAULT_POLICY uses 550 and the scanner default remains 2000. Amended from 2000 to 1000 in design/26 §Decision (WS-1 ratified 2026-12-17) so both engine and scanner unify on 1000 in WS-3.",
+      "impl": { "engineDefault": 1000, "scannerDefault": 1000 },
+      "note": "Unified across DEFAULT_POLICY and JevScanner at 1,000 total pin tokens per design/26.",
       "owningMilestoneIfDrifted": "M2 engine"
     },
     {

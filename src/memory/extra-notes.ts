@@ -5,7 +5,6 @@ import {
   CONTENT_CAP_TOKENS,
   categoryCeiling,
   resolveCategoryBudget,
-  type V3CategoryId,
 } from "../categories/budget.js";
 import { estimateTextTokens, trimAtBoundary } from "../projection/tokens.js";
 import type { ExtraNoteRecord } from "../types.js";
@@ -24,7 +23,7 @@ export function resolveMaxExtraNotesTokens(
     Number.isFinite(maxCheckpointTokens) && maxCheckpointTokens > 0
       ? maxCheckpointTokens
       : CONTENT_CAP_TOKENS;
-  return categoryCeiling(resolveCategoryBudget({}, cap), "extra-notes" as V3CategoryId);
+  return categoryCeiling(resolveCategoryBudget({}, cap), "extra-notes");
 }
 
 

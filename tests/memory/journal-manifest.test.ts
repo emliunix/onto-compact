@@ -124,7 +124,8 @@ describe("journal manifest: the manifest leaves the checkpoint", () => {
 
     expect(parsed.isLegacyFallback).toBe(false);
     expect(parsed.manifestSource).toBe("journal");
-    expect(parsed.manifest.episodes).toEqual(manifest.episodes);
+    expect(parsed.manifest.episodes).toEqual(serialized.manifest.episodes);
+    expect(parsed.manifest.episodes.map((e) => e.id)).toEqual(["ep-15", "ep-17"]);
     expect(parsed.manifest.instincts).toEqual(manifest.instincts);
     expect(parsed.manifest.pinnedConstraints).toEqual(manifest.pinnedConstraints);
     expect(parsed.manifest.crossEpisodeDependencies).toEqual(manifest.crossEpisodeDependencies);

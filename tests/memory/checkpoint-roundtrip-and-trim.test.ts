@@ -10,6 +10,7 @@ import {
   decayClosedSummary,
   deduplicateBullets,
   extractDistinctiveLiterals,
+  extractObservedStateNow,
   extractScopeKeys,
   filterStaleCrossEpisodeDependencies,
   mergeAndEnforceInstinctCap,
@@ -17,6 +18,7 @@ import {
   mergeInstinctPair,
   orderAnchorsByDistinctiveness,
   parseCheckpoint,
+  pruneCompletedNextSteps,
   scopeKeyRelation,
   selectDistinctiveAnchors,
   serializeCheckpoint,
@@ -79,10 +81,24 @@ describe("checkpoint", () => {
       activeNextSteps: ["Wait for GLM-Ali review on #17"],
     };
 
-    const serialized = serializeCheckpoint(manifest, 6_000);
+    const serialized = serializeCheckpoint(manifest);
     expect(serialized.renderedText).toContain("<compacted-summary>");
-    expect(serialized.renderedText).toContain("## Active Instincts & Constraints");
-    expect(serialized.renderedText).toContain("## Episodes & Active State");
+    expect(serialized.renderedText).toContain("## Session Intent");
+    expect(serialized.renderedText).toContain("## Standing Constraints");
+    expect(serialized.renderedText).toContain("### Pinned Constraints");
+    expect(serialized.renderedText).toContain("### Active Instincts");
+    expect(serialized.renderedText).toContain("## Current State");
+    expect(serialized.renderedText).toContain("### Episodes");
+    expect(serialized.renderedText).toContain("## Next Steps");
+    // Macro-frame ordering: Session Intent -> Standing Constraints -> Current State -> Next Steps
+    const iIntent = serialized.renderedText.indexOf("## Session Intent");
+    const iStanding = serialized.renderedText.indexOf("## Standing Constraints");
+    const iCurrent = serialized.renderedText.indexOf("## Current State");
+    const iNext = serialized.renderedText.indexOf("## Next Steps");
+    expect(iIntent).toBeGreaterThan(-1);
+    expect(iIntent).toBeLessThan(iStanding);
+    expect(iStanding).toBeLessThan(iCurrent);
+    expect(iCurrent).toBeLessThan(iNext);
     // The manifest left the checkpoint: no machine-readable block in the reader-facing text.
     expect(serialized.renderedText).not.toContain("onto-compact-manifest");
     expect(serialized.renderedText).not.toContain("schemaVersion");
@@ -1435,10 +1451,12 @@ describe("checkpoint", () => {
     expect(full.renderedText).toContain("(CONFLICT: seq 70 vs FACT-02 seq 30)");
 
     const roundTrip = parseCheckpoint(full.renderedText, { manifest: full.manifestArtifact });
-    expect(roundTrip.manifest.workingFacts?.[0]?.defeated).toMatchObject({
+    const rtWinner = roundTrip.manifest.workingFacts?.find((f) => f.id === "FACT-01");
+    const rtConflictA = roundTrip.manifest.workingFacts?.find((f) => f.id === "FACT-02");
+    expect(rtWinner?.defeated).toMatchObject({
       defeatedClaim: "ray_step=0.05 in older build",
     });
-    expect(roundTrip.manifest.workingFacts?.[1]?.conflictWith).toEqual([{ id: "FACT-03", sourceSeq: 70 }]);
+    expect(rtConflictA?.conflictWith).toEqual([{ id: "FACT-03", sourceSeq: 70 }]);
     expect(roundTrip.manifest.epistemicTombstones).toHaveLength(1);
 
     // Tight Working-Fact cap: contrastive defeat tail yields BEFORE any core fact claim is evicted!
@@ -1468,5 +1486,164 @@ describe("checkpoint", () => {
     });
     const parsedEvicted = parseCheckpoint(tightEvict.renderedText, { manifest: tightEvict.manifestArtifact });
     expect(parsedEvicted.manifest.capacityEvictedWorkingFacts).toEqual(tightEvict.manifest.capacityEvictedWorkingFacts);
+  });
+
+  it("enforces design/26 dual-heading parsing, zero-ellipsis Verbatim pins, whole-item Next Steps, State Now, and Reference Anchors", () => {
+    // 1. Dual-heading parsing: legacy headings parse losslessly into CheckpointManifest
+    const legacyCheckpoint = [
+      "<compacted-summary>",
+      "## Active Instincts & Constraints",
+      "- INST-LEG [repo/env; seq 11]: When editing /app/src -> run vitest directly (Why: avoids stale dist)",
+      "### Pinned Hard Constraints (Verbatim)",
+      "- [PIN-LEG @ seq 9, p=0.92]: Never push without owner approval.",
+      "## Episodes & Active State",
+      "### ep-leg — Legacy task (open; seq 1..20)",
+      "Investigating /app/src.",
+      "- Anchors: /app/src",
+      "### Active Next Steps",
+      "- Re-run npm test in /app/src",
+      "</compacted-summary>",
+    ].join("\n");
+    const legacyParsed = parseCheckpoint(legacyCheckpoint, {
+      manifest: {
+        schemaVersion: 2,
+        episodes: [{ id: "ep-leg", status: "open", lastUpdatedTurn: 1 }],
+        instincts: [{ id: "INST-LEG", scope: "repo/env", anchorSeq: 11, lastConfirmedTurn: 1 }],
+        pinnedConstraints: [{ id: "PIN-LEG", cardId: "T01-S01", seq: 9, probability: 0.92, tokenCount: 8, truncated: false }],
+      },
+    });
+    expect(legacyParsed.manifest.instincts).toHaveLength(1);
+    expect(legacyParsed.manifest.pinnedConstraints[0]?.text).toBe("Never push without owner approval.");
+    expect(legacyParsed.manifest.activeNextSteps).toEqual(["Re-run npm test in /app/src"]);
+
+    // 2. Zero-ellipsis Verbatim pin honesty + [paraphrased; full text at seq N] under pin-width-cap
+    const longPin = "Never deploy or publish packages without explicit owner signoff on the release branch; ".repeat(14).trim();
+    const longStep =
+      "Run `npm run typecheck && npm run build && npx vitest run tests/memory/checkpoint-roundtrip-and-trim.test.ts` inside /app/workspace/onto-compact and verify the exit status before preparing the PR handoff summary.";
+    expect(longStep.length).toBeGreaterThan(180);
+
+    const uuid = "550e8400-e29b-41d4-a716-446655440000";
+    const commitSha = "abcdef123456";
+    const manifest: CheckpointManifest = {
+      schemaVersion: 2,
+      sessionIntent: ["Ship macro-frame and 10k budget safely."],
+      stateNow: ["Build/Install: npm pack succeeded [seq 50]"],
+      episodes: [
+        {
+          id: "ep-1",
+          title: "Macro-frame rollout",
+          status: "open",
+          summary: "Working on checkpoint formatting.",
+          anchors: ["/app/workspace/onto-compact"],
+          seqRanges: [{ start: 1, end: 60 }],
+          lastUpdatedTurn: 2,
+        },
+      ],
+      instincts: [],
+      pinnedConstraints: [
+        {
+          id: "PIN-01",
+          cardId: "T01-S01",
+          seq: 12,
+          probability: 0.95,
+          text: longPin,
+          tokenCount: Math.ceil(longPin.length / 4),
+          truncated: false,
+        },
+      ],
+      workingFacts: [
+        {
+          id: "FACT-01",
+          subject: "tarball",
+          kind: "value",
+          claim: `Built and installed onto-compact-0.1.0.tgz for thread ${uuid} at commit ${commitSha} (seqs: 40, 45, 50)`,
+          epistemicStatus: "verified",
+          sourceSeq: 50,
+          lastConfirmedTurn: 2,
+        },
+      ],
+      activeNextSteps: [
+        "Rebuild and reinstall tarball",
+        longStep,
+        `Verify commit ${commitSha} for ${uuid} in /app/workspace/onto-compact`,
+      ],
+    };
+
+    const roomy = serializeCheckpoint(manifest, 10_000, { workingFacts: true });
+    // Completed "Rebuild and reinstall tarball" pruned; long >180-char step kept intact without `...`
+    expect(roomy.renderedText).not.toContain("Rebuild and reinstall tarball");
+    expect(roomy.renderedText).toContain(longStep);
+    expect(roomy.renderedText).not.toContain("...");
+    // Reference Anchors offloads UUID, commit hash, and raw seq tuple while keeping paths/commands inline
+    expect(roomy.renderedText).toContain("### Reference Anchors");
+    expect(roomy.renderedText).toContain(uuid);
+    expect(roomy.renderedText).toContain(commitSha);
+    expect(roomy.renderedText).toContain("### State Now");
+    expect(roomy.renderedText).toContain("Build/Install: npm pack succeeded [seq 50]");
+
+    const reparsedRoomy = parseCheckpoint(roomy.renderedText, { manifest: roomy.manifestArtifact });
+    expect(reparsedRoomy.manifest.stateNow).toEqual(["Build/Install: npm pack succeeded [seq 50]"]);
+    expect(reparsedRoomy.manifest.sessionIntent).toEqual(["Ship macro-frame and 10k budget safely."]);
+    expect(reparsedRoomy.manifest.workingFacts?.[0]?.claim).toContain(uuid);
+    expect(reparsedRoomy.manifest.activeNextSteps).toContain(longStep);
+
+    // Forced pin-width-cap trim compresses pin with `[paraphrased; full text at seq 12]` and ZERO `...` or `Verbatim`
+    const tightPin = serializeCheckpoint(
+      {
+        ...manifest,
+        episodes: Array.from({ length: 4 }, (_, i) => ({
+          id: `ep-${i + 1}`,
+          title: `Episode ${i + 1}`,
+          status: "open" as const,
+          summary: "Open episode narrative line. ".repeat(35),
+          anchors: [`/app/src/mod-${i}.ts`],
+          seqRanges: [{ start: i * 10 + 1, end: i * 10 + 10 }],
+          lastUpdatedTurn: 2,
+        })),
+      },
+      260,
+    );
+    const pinBlock = tightPin.renderedText.slice(
+      tightPin.renderedText.indexOf("### Pinned Constraints"),
+      tightPin.renderedText.indexOf("### Active Instincts"),
+    );
+    expect(pinBlock).toContain("[paraphrased; full text at seq 12]");
+    expect(pinBlock).not.toContain("...[truncated");
+    expect(pinBlock).not.toContain("...");
+    expect(pinBlock).not.toContain("Verbatim");
+
+    // Observed-only State Now omits unverified fields and Next-Steps pruning respects observed completion
+    const obs = extractObservedStateNow([
+      {
+        cardId: "T02-S01",
+        turn: 2,
+        step: 1,
+        time: 1_700_000_000_000,
+        seqRange: { start: 20, end: 22 },
+        seqs: [20, 21, 22],
+        userExcerpts: [],
+        assistantText: "",
+        toolCalls: [
+          { seq: 20, callId: "c1", name: "bash", argsPreview: "npm pack", rawArguments: '{"command":"npm run build && npm pack && npm install ./onto-compact-0.1.0.tgz"}' },
+        ],
+        ptcDispatches: [],
+        toolOutputs: [
+          { seq: 21, callId: "c1", toolName: "bash", isError: false, preview: "onto-compact-0.1.0.tgz", fullText: "built onto-compact-0.1.0.tgz and installed", tokenCount: 10 },
+        ],
+        hasError: false,
+        rawTokenCount: 100,
+        cardTokenEstimate: 40,
+      },
+    ]);
+    expect(obs).toHaveLength(1);
+    expect(obs[0]).toContain("Build/Install:");
+    expect(obs.join("\n")).not.toContain("Repo:");
+    expect(obs.join("\n")).not.toContain("Process:");
+    const prunedRes = pruneCompletedNextSteps(
+      ["rebuild and reinstall tarball", "Wait for independent review"],
+      { stateNow: obs },
+    );
+    expect(prunedRes.pruned).toEqual(["rebuild and reinstall tarball"]);
+    expect(prunedRes.kept).toEqual(["Wait for independent review"]);
   });
 });

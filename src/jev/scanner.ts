@@ -63,7 +63,7 @@ export class JevScanner {
         capQ,
       ),
       maxPinTokens: options.maxPinTokens ?? 300,
-      maxTotalPinTokens: options.maxTotalPinTokens ?? 2_000,
+      maxTotalPinTokens: options.maxTotalPinTokens ?? 1_000,
       instinctOverrideThreshold: options.instinctOverrideThreshold ?? 0.42,
       instinctSelectionThreshold: options.instinctSelectionThreshold ?? 0.48,
       pinProbabilityThreshold: options.pinProbabilityThreshold ?? 0.85,

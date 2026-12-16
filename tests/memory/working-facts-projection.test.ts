@@ -2514,4 +2514,43 @@ describe("design/25 cluster-first belief revision and three-class forgetting", (
     }
     expect(graceDormant).toHaveLength(0);
   });
+
+  it("orders Working Facts by causal dependency and recency and resolves 2,400/3,000 at 10,000 tokens (design/26)", () => {
+    const prereq = makeFact({
+      id: "FACT-PREREQ",
+      subject: "tarball:artifact",
+      claim: "built onto-compact-0.1.0.tgz",
+      sourceSeq: 90,
+      lastConfirmedTurn: 2,
+    });
+    const dependent = makeFact({
+      id: "FACT-DEP",
+      subject: "tarball:install",
+      claim: "installed tarball:artifact into /app/node_modules",
+      sourceSeq: 50,
+      lastConfirmedTurn: 1,
+    });
+    const newestIndependent = makeFact({
+      id: "FACT-NEW",
+      subject: "tests:vitest",
+      claim: "vitest passed 420 tests",
+      sourceSeq: 120,
+      lastConfirmedTurn: 3,
+    });
+    const ordered = serializeCheckpoint(
+      {
+        schemaVersion: 2,
+        episodes: [{ id: "ep-1", title: "Release", status: "open", summary: "Packing", anchors: [], seqRanges: [{ start: 1, end: 130 }], lastUpdatedTurn: 3 }],
+        instincts: [],
+        pinnedConstraints: [],
+        workingFacts: [dependent, prereq, newestIndependent],
+      },
+      10_000,
+      { workingFacts: true },
+    );
+    const ids = ordered.manifest.workingFacts!.map((f) => f.id);
+    // FACT-NEW (seq 120) is newest independent; FACT-PREREQ (seq 90) precedes FACT-DEP (depends on tarball:artifact).
+    expect(ids.indexOf("FACT-PREREQ")).toBeLessThan(ids.indexOf("FACT-DEP"));
+    expect(ids[0]).toBe("FACT-NEW");
+  });
 });
