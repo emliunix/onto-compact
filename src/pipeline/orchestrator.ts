@@ -810,7 +810,7 @@ export class OntoCompactOrchestrator {
         "steering-t2",
         STEERING_T2_MAX_OUTPUT_TOKENS,
         signal,
-        "low",
+        undefined,
       );
       hotPrefixRefRequest = steerReq;
       primaryLlmRequests.push(steerReq);
@@ -1791,8 +1791,7 @@ export class OntoCompactOrchestrator {
     };
     const rankUncovered = (card: StepCard): number => {
       const reason = highValueReason(card);
-      const cls = scan.stage1B.get(card.cardId);
-      return (reason === "pinned" ? 30 : reason === "critical" ? 20 : 10) + (cls?.maxInstinctProb ?? 0);
+      return reason === "pinned" ? 30 : reason === "critical" ? 20 : 10;
     };
     // Recovery runs on the unified pipeline for uncovered high-value flagged cards (1 bounded call).
     const uncoveredHighValue = flaggedCards

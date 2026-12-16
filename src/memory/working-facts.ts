@@ -1200,6 +1200,16 @@ export function applyWorkingFactBeliefRevision(
     ...a,
     ...(a.activeForEpisodes ? { activeForEpisodes: [...a.activeForEpisodes] } : {}),
   }));
+  const redirect = new Map<string, string>();
+  const resolveId = (id: string): string => {
+    let curr = id;
+    const visited = new Set<string>();
+    while (redirect.has(curr) && !visited.has(curr)) {
+      visited.add(curr);
+      curr = redirect.get(curr)!;
+    }
+    return curr;
+  };
   let archivedCount = 0;
 
   for (const decision of decisions) {
@@ -1210,13 +1220,16 @@ export function applyWorkingFactBeliefRevision(
     ) {
       continue;
     }
-    if (decision.olderId === decision.newerId) continue;
-    const older = activeMap.get(decision.olderId);
-    const newer = activeMap.get(decision.newerId);
+    const resolvedOlderId = resolveId(decision.olderId);
+    const resolvedNewerId = resolveId(decision.newerId);
+    if (resolvedOlderId === resolvedNewerId) continue;
+    const older = activeMap.get(resolvedOlderId);
+    const newer = activeMap.get(resolvedNewerId);
     if (!older || !newer) continue;
 
     let survivor: WorkingFactRecord;
     let loser: WorkingFactRecord;
+    let extraFields: Partial<WorkingFactRecord> | undefined;
 
     if (decision.action === "supersedes") {
       survivor = newer;
@@ -1238,11 +1251,10 @@ export function applyWorkingFactBeliefRevision(
         survivor.lastConfirmedSeq ?? survivor.sourceSeq,
         loser.lastConfirmedSeq ?? loser.sourceSeq,
       );
-      activeMap.set(survivor.id, {
-        ...survivor,
+      extraFields = {
         lastConfirmedTurn: Math.max(survivor.lastConfirmedTurn, currentTurn),
         lastConfirmedSeq: mergedSeq,
-      });
+      };
     } else {
       // `contradicts`: higher epistemic priority wins; newer `sourceSeq` breaks ties.
       const olderEp = EPISTEMIC_STATUS_SCORE[older.epistemicStatus] ?? 1;
@@ -1264,7 +1276,25 @@ export function applyWorkingFactBeliefRevision(
       }
     }
 
+    const mergedEpisodes = [
+      ...new Set([
+        ...(survivor.activeForEpisodes ?? []),
+        ...(loser.activeForEpisodes ?? []),
+        ...(loser.producedByEpisode && loser.producedByEpisode.trim().length > 0
+          ? [loser.producedByEpisode]
+          : []),
+      ]),
+    ];
+    activeMap.set(survivor.id, {
+      ...survivor,
+      ...extraFields,
+      ...(mergedEpisodes.length > 0 || survivor.activeForEpisodes !== undefined
+        ? { activeForEpisodes: mergedEpisodes }
+        : {}),
+    });
+
     activeMap.delete(loser.id);
+    redirect.set(loser.id, survivor.id);
     nextArchived.unshift(toArchivedWorkingFact(loser, "superseded", currentTurn, survivor.id));
     archivedCount++;
   }

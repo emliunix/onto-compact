@@ -70,6 +70,23 @@ export interface MergeExtraNotesOptions {
   confirmedIds?: ReadonlySet<string> | undefined;
 }
 
+function shouldEvictNoteBefore(a: ExtraNoteRecord, b: ExtraNoteRecord): boolean {
+  if (a.lastConfirmedTurn !== b.lastConfirmedTurn) {
+    return a.lastConfirmedTurn < b.lastConfirmedTurn;
+  }
+  const aSeq = a.anchorSeq ?? -1;
+  const bSeq = b.anchorSeq ?? -1;
+  if (aSeq !== bSeq) {
+    return aSeq < bSeq;
+  }
+  const aSal = noteSalienceScore(a);
+  const bSal = noteSalienceScore(b);
+  if (aSal !== bSal) {
+    return aSal < bSal;
+  }
+  return noteLineTokens(a) < noteLineTokens(b);
+}
+
 /**
  * Carry surviving notes forward, fold in newer notes that restate the same topic (preserving
  * distinct key literals instead of destructively overwriting), refresh confirmation turns,
@@ -148,17 +165,7 @@ export function mergeExtraNotes(
     // P1-2: evict oldest / lowest-salience first — NEVER largest-first.
     let drop = 0;
     for (let i = 1; i < notes.length; i++) {
-      const a = notes[i]!;
-      const b = notes[drop]!;
-      const aSal = noteSalienceScore(a);
-      const bSal = noteSalienceScore(b);
-      if (
-        a.lastConfirmedTurn < b.lastConfirmedTurn ||
-        (a.lastConfirmedTurn === b.lastConfirmedTurn && aSal < bSal) ||
-        (a.lastConfirmedTurn === b.lastConfirmedTurn &&
-          aSal === bSal &&
-          noteLineTokens(a) < noteLineTokens(b))
-      ) {
+      if (shouldEvictNoteBefore(notes[i]!, notes[drop]!)) {
         drop = i;
       }
     }

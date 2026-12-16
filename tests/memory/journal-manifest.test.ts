@@ -190,6 +190,80 @@ describe("journal manifest: the manifest leaves the checkpoint", () => {
     );
     expect(withoutRecord.priorCheckpointManifest).toBeUndefined();
   });
+
+  it("clears priorCheckpointManifest on a torn catalog when checkpoint N lacks its matching manifest record", () => {
+    const serializedPrev = serializeCheckpoint(manifestFixture(), 6_000);
+    const staleArtifact = {
+      ...serializedPrev.manifestArtifact,
+      compactionId: "cmp-n-minus-1",
+      manifest: {
+        ...serializedPrev.manifestArtifact.manifest,
+        compactionId: "cmp-n-minus-1",
+      },
+    };
+    const events: DshEvent[] = [
+      { type: "turn/start", seq: 1, time: 1, data: { turn: 1 } },
+      {
+        type: "compaction/summary",
+        seq: 2,
+        time: 2,
+        data: {
+          compactionId: "cmp-n-minus-1",
+          summary: [{ type: "text", text: "<compacted-summary>\nCHECKPOINT N-1\n</compacted-summary>" }],
+        },
+      },
+      {
+        type: MANIFEST_JOURNAL_RECORD_TYPE,
+        seq: 3,
+        time: 3,
+        data: staleArtifact as unknown as Record<string, unknown>,
+      },
+      { type: "turn/start", seq: 4, time: 4, data: { turn: 2 } },
+      // Checkpoint N committed, but process crashed before writing manifest N.
+      {
+        type: "compaction/summary",
+        seq: 10,
+        time: 10,
+        data: {
+          compactionId: "cmp-n",
+          summary: [{ type: "text", text: "<compacted-summary>\nCHECKPOINT N\n</compacted-summary>" }],
+        },
+      },
+      {
+        type: "user/message",
+        seq: 11,
+        time: 11,
+        surfaceOp: "append",
+        data: { content: [{ type: "text", text: "Continue after crash" }], source: { kind: "user" } },
+      },
+      {
+        type: "assistant/message",
+        seq: 12,
+        time: 12,
+        surfaceOp: "append",
+        data: { turn: 3, step: 1, message: { role: "assistant", content: [{ type: "text", text: "Resuming." }] } },
+      },
+    ];
+    const session: ParsedDshSession = {
+      header: { type: "session", version: 4, id: "s-torn-catalog", createdAt: 0, cwd: "/tmp" },
+      events,
+    };
+
+    const span = projectSessionSpan(session, { startSeq: 11, endSeq: 12, liveUpToSeq: 12 });
+    expect(span.priorCheckpointCompactionId).toBe("cmp-n");
+    expect(span.priorCheckpointText).toContain("CHECKPOINT N");
+    expect(span.priorCheckpointManifest).toBeUndefined();
+
+    const shadowedSpan = projectSessionSpan(session, {
+      shadowedSeqs: [11, 12],
+      startSeq: 11,
+      endSeq: 12,
+      liveUpToSeq: 12,
+    });
+    expect(shadowedSpan.priorCheckpointCompactionId).toBe("cmp-n");
+    expect(shadowedSpan.priorCheckpointText).toContain("CHECKPOINT N");
+    expect(shadowedSpan.priorCheckpointManifest).toBeUndefined();
+  });
 });
 
 describe("journal manifest: content-only budget", () => {

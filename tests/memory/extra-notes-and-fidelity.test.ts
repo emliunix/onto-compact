@@ -156,6 +156,37 @@ describe("extra notes", () => {
     expect(resolveMaxExtraNotesTokens(6_000, 200)).toBe(200);
   });
 
+  it("evicts older anchorSeq first on single-turn (turn === 1) tie-breaks regardless of salience", () => {
+    const merged = mergeExtraNotes(
+      [
+        note({
+          id: "NOTE-01",
+          topic: "older anchored",
+          content: "addr 0x12345678 constant 3.14159",
+          lastConfirmedTurn: 1,
+          anchorSeq: 10,
+        }),
+        note({
+          id: "NOTE-02",
+          topic: "unanchored",
+          content: "plain note without anchor",
+          lastConfirmedTurn: 1,
+        }),
+        note({
+          id: "NOTE-03",
+          topic: "newer anchored",
+          content: "plain newer note",
+          lastConfirmedTurn: 1,
+          anchorSeq: 50,
+        }),
+      ],
+      [],
+      15,
+      1,
+    );
+    expect(merged.map((n) => n.id)).toEqual(["NOTE-03"]);
+  });
+
   it("round-trips notes, omits them by default, and yields them before open episodes", () => {
     const sha40 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
     const manifest: CheckpointManifest = {

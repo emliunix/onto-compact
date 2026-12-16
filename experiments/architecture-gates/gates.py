@@ -556,11 +556,13 @@ def parse_ts_object_literal(text: str, start_pattern: str) -> tuple[dict[str, An
 
 
 def parse_scanner_defaults(text: str) -> dict[str, Any]:
-    """`this.X = options.Y ?? <literal>;` and `fn(a, X = <literal>)` defaults."""
+    """`this.X = options.Y ?? <literal>;`, `X: options.Y ?? <literal>`, and `fn(a, X = <literal>)` defaults."""
     text = strip_ts_comments(text)
     out: dict[str, Any] = {}
     for m in re.finditer(r"this\.([A-Za-z_]\w*)\s*=\s*options\.[A-Za-z_]\w*\s*\?\?\s*([^;]+);", text):
         out[m.group(1)] = _eval_literal(m.group(2))
+    for m in re.finditer(r"\b([A-Za-z_]\w*)\s*:\s*options\.[A-Za-z_]\w*\s*\?\?\s*([^,\n}]+)", text):
+        out.setdefault(m.group(1), _eval_literal(m.group(2)))
     # Numeric defaults in function parameter lists, including multiline signatures.
     # A same-line '(' heuristic misses extractPinText(card, maxPinTokens = 240).
     for fm in re.finditer(r"\bfunction\s+[A-Za-z_]\w*\s*\(", text):
@@ -616,9 +618,18 @@ def check_design_policy_drift(ctx: Context, baseline_path: str | None = None) ->
         res.notes.append(f"policy baseline missing/unreadable at {baseline_file}")
         return res
 
-    orch = ctx.read_text("src/orchestrator.ts") or ""
-    scan = ctx.read_text("src/jev-scanner.ts") or ""
-    replay = ctx.read_text("src/replay.ts") or ""
+    orch_path = "src/pipeline/orchestrator.ts"
+    jev_scan_path = "src/jev/scan.ts"
+    jev_scanner_path = "src/jev/scanner.ts"
+    jev_heuristic_path = "src/jev/heuristic.ts"
+    replay_path = "src/pipeline/replay.ts"
+
+    orch = ctx.read_text(orch_path) or ""
+    jev_scan = ctx.read_text(jev_scan_path) or ""
+    jev_scanner = ctx.read_text(jev_scanner_path) or ""
+    jev_heuristic = ctx.read_text(jev_heuristic_path) or ""
+    scan = "\n".join(part for part in (jev_scan, jev_scanner, jev_heuristic) if part)
+    replay = ctx.read_text(replay_path) or ""
     policy, policy_line = parse_ts_object_literal(orch, r"export const DEFAULT_POLICY[^=]*=") or ({}, None)
     scanner_defaults = parse_scanner_defaults(scan)
     overrides, _ = parse_ts_object_literal(replay, r"const policyOverrides[^=]*=") or ({}, None)
@@ -626,6 +637,25 @@ def check_design_policy_drift(ctx: Context, baseline_path: str | None = None) ->
     res.metrics["engineDefaultPolicyLine"] = policy_line
     res.metrics["scannerDefaults"] = scanner_defaults
     res.metrics["replayConfiguredOverrides"] = overrides
+
+    jev_files = (
+        (jev_scan_path, jev_scan),
+        (jev_scanner_path, jev_scanner),
+        (jev_heuristic_path, jev_heuristic),
+    )
+
+    def locate_jev(symbol: str, default_path: str, prefer_export_const: bool = False) -> tuple[str, int | None]:
+        if prefer_export_const:
+            decl = f"export const {symbol}"
+            for path, body in jev_files:
+                ln = _line_of(body, decl)
+                if ln is not None:
+                    return path, ln
+        for path, body in jev_files:
+            ln = _line_of(body, symbol)
+            if ln is not None:
+                return path, ln
+        return default_path, None
 
     # flatten override keys (dotted for nested)
     def flat(d: dict[str, Any], prefix: str = "") -> set[str]:
@@ -643,12 +673,13 @@ def check_design_policy_drift(ctx: Context, baseline_path: str | None = None) ->
         if "engineDefault" in imp:
             # A missing implementation value is a violation, not permission to
             # substitute the value recorded in this baseline.
-            return policy.get(f["field"]), "src/orchestrator.ts DEFAULT_POLICY"
+            return policy.get(f["field"]), f"{orch_path} DEFAULT_POLICY"
         if "constant" in imp:
-            return scanner_defaults.get(f"const:{imp['constant']}"), f"src/jev-scanner.ts {imp['constant']}"
+            const_path, _ = locate_jev(imp["constant"], jev_scan_path, prefer_export_const=True)
+            return scanner_defaults.get(f"const:{imp['constant']}"), f"{const_path} {imp['constant']}"
         if "scannerDefault" in imp:
             sv = scanner_defaults.get(name, scanner_defaults.get(f"param:{name}"))
-            return sv, "src/jev-scanner.ts option default"
+            return sv, f"{jev_scanner_path} option default"
         if "derived" in imp:
             return imp["derived"], "derived"
         return None, "?"
@@ -674,7 +705,7 @@ def check_design_policy_drift(ctx: Context, baseline_path: str | None = None) ->
             res.findings.append(Finding(
                 id=fid, severity=REQUIRED, status=PASS if ok else FAIL,
                 title=f"Derived invariant {expr} {rel_op} {limit}",
-                file="src/orchestrator.ts", line=policy_line,
+                file=orch_path, line=policy_line,
                 expected=f"{expr} {rel_op} {limit}", actual=value,
                 owning_milestone=f.get("owningMilestoneIfDrifted"),
             ))
@@ -741,15 +772,28 @@ def check_design_policy_drift(ctx: Context, baseline_path: str | None = None) ->
         imp = f.get("impl", {})
         # gather every code-path value for this concept
         paths: dict[str, Any] = {}
+        first_file: str | None = None
+        first_line: int | None = None
         if "engineDefault" in imp:
-            paths["DEFAULT_POLICY (src/orchestrator.ts)"] = policy.get(name)
+            paths[f"DEFAULT_POLICY ({orch_path})"] = policy.get(name)
+            first_file, first_line = orch_path, policy_line
         if "scannerDefault" in imp:
             sv = scanner_defaults.get(name, scanner_defaults.get(f"param:{name}"))
-            paths["JevScanner option default (src/jev-scanner.ts)"] = sv
+            paths[f"JevScanner option default ({jev_scanner_path})"] = sv
+            if first_file is None:
+                first_file, first_line = jev_scanner_path, _line_of(jev_scanner, name)
         if "extractPinTextDefault" in imp:
-            paths["extractPinText param default (src/jev-scanner.ts)"] = scanner_defaults.get("param:maxPinTokens")
+            ext_path, ext_line = locate_jev("function extractPinText", jev_heuristic_path)
+            if ext_line is None:
+                ext_path, ext_line = locate_jev("extractPinText", jev_heuristic_path)
+            paths[f"extractPinText param default ({ext_path})"] = scanner_defaults.get("param:maxPinTokens")
+            if first_file is None:
+                first_file, first_line = ext_path, ext_line
         if "constant" in imp:
-            paths[f"{imp['constant']} (src/jev-scanner.ts)"] = scanner_defaults.get(f"const:{imp['constant']}")
+            const_path, const_line = locate_jev(imp["constant"], jev_scan_path, prefer_export_const=True)
+            paths[f"{imp['constant']} ({const_path})"] = scanner_defaults.get(f"const:{imp['constant']}")
+            if first_file is None:
+                first_file, first_line = const_path, const_line
         distinct = {json.dumps(v, sort_keys=True) for v in paths.values() if v is not None}
         effective = list(paths.values())[0] if paths else value
         missing_paths = [k for k, v in paths.items() if v is None]
@@ -785,11 +829,10 @@ def check_design_policy_drift(ctx: Context, baseline_path: str | None = None) ->
             disagreement = "within the design bound at a different number"
         else:
             disagreement = "matches the design value"
-        line = policy_line if "DEFAULT_POLICY" in where or "DEFAULT_POLICY" in " ".join(paths.keys()) else _line_of(scan, name)
         res.findings.append(Finding(
             id=fid, severity=sev, status=status,
             title=f"{name}: {disagreement}; design {relation} {design_value} vs " + ("; ".join(f"{k}={v}" for k, v in paths.items())),
-            file="src/orchestrator.ts" if "DEFAULT_POLICY" in " ".join(paths.keys()) else "src/jev-scanner.ts", line=line,
+            file=first_file or jev_scanner_path, line=first_line,
             evidence=design.get("quote"),
             expected=f"{name} {relation} {design_value} on every code path, and one number per concept",
             actual={k: v for k, v in paths.items()},

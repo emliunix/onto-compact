@@ -480,7 +480,7 @@ describe("orchestrator", () => {
     const steerReq = primaryCalls[0]!;
     expect(steerReq.provider).toBe("magpie-anthropic");
     expect(steerReq.model).toBe("zcode/GLM-5.4");
-    expect(steerReq.reasoningEffort).toBe("low");
+    expect(steerReq.reasoningEffort).toBe("high");
     expect(steerReq.temperature).toBe(0.2);
     expect(steerReq.maxTokens).toBe(4_096);
     expect(steerReq.tools).toEqual([{ name: "run_code", description: "PTC runner" }]);
@@ -2862,5 +2862,148 @@ ${JSON.stringify({
       const balancedRes = await makeOrch("balanced").compact(span, { cacheState: "warm" });
       expect(balancedRes.checkpoint.manifest.instincts.length).toBe(22);
     });
+  });
+
+  it("orders uncovered high-value cards strictly by priority tier and monotonic seqRange.start across JEV windows (Rule J1)", async () => {
+    const mkCard = (
+      cardId: string,
+      turn: number,
+      start: number,
+      end: number,
+      text: string,
+    ): StepCard => ({
+      cardId,
+      turn,
+      step: 1,
+      time: 1_700_000_000_000 + start * 1_000,
+      seqRange: { start, end },
+      seqs: [start, end],
+      userExcerpts: [{ seq: start, sourceKind: "user", preview: text, fullText: text }],
+      assistantText: text,
+      toolCalls: [],
+      ptcDispatches: [],
+      toolOutputs: [],
+      hasError: false,
+      rawTokenCount: 200,
+      cardTokenEstimate: 45,
+    });
+
+    const cards: StepCard[] = [
+      mkCard("T01-S01", 1, 10, 14, "Never invoke uv sync directly; always use .venv/bin/python."),
+      mkCard("T02-S01", 2, 20, 24, "Routine file check completed."),
+      mkCard("T03-S01", 3, 35, 39, "Routine status update."),
+      mkCard("T04-S01", 4, 50, 54, "Never downgrade libfoo below 2.4; pinned by ABI check."),
+    ];
+    const span = buildFixtureSpan({
+      cards,
+      span: { start: 10, end: 54 },
+      shadowedSeqs: [10, 14, 20, 24, 35, 39, 50, 54],
+      shadowedRouteTokenCount: 30_000,
+    });
+
+    const stage1BWindows: string[][] = [];
+    const judgeBackend: JudgeBackend = {
+      id: "mock-jev-windows",
+      capabilities: {
+        calibrated: true,
+        probability: true,
+        confidence: true,
+        independentQuestions: true,
+        batch: true,
+        structuredCriteria: true,
+        // 5 Stage-1B questions per card => maxQuestions: 10 places 2 cards per JEV window.
+        maxQuestions: 10,
+        maxOptions: 255,
+        maxLevels: 10,
+        stateTokenBudget: 32_000,
+      },
+      async complete(req: JudgeBackendRequest): Promise<JudgeBackendResponse> {
+        const s1bIds = req.questions
+          .filter((q) => q.id.startsWith("s1b_ep__"))
+          .map((q) => q.id.slice("s1b_ep__".length));
+        if (s1bIds.length > 0) {
+          stage1BWindows.push(s1bIds);
+        }
+
+        const answers = req.questions.map((q) => {
+          if (q.id.startsWith("s1a_keep__")) {
+            return {
+              id: q.id,
+              kind: "rate" as const,
+              value: "high",
+              distribution: [0, 0, 0.1, 0.85, 0.05],
+              basis: "calibrated" as const,
+            };
+          }
+          if (q.id.startsWith("s1a_instinct__")) {
+            return { id: q.id, kind: "verify" as const, value: "no", probability: 0.1, basis: "calibrated" as const };
+          }
+          if (q.id.startsWith("s1b_ep__")) {
+            return { id: q.id, kind: "choose" as const, value: "ep-1", confidence: 0.9, basis: "calibrated" as const };
+          }
+          if (q.id.startsWith("s1b_trap__")) {
+            const cardId = q.id.slice("s1b_trap__".length);
+            const probability = cardId === "T01-S01" ? 0.72 : cardId === "T04-S01" ? 0.95 : 0.1;
+            return {
+              id: q.id,
+              kind: "verify" as const,
+              value: probability >= 0.5 ? "yes" : "no",
+              probability,
+              basis: "calibrated" as const,
+            };
+          }
+          return { id: q.id, kind: "verify" as const, value: "no", probability: 0.1, basis: "calibrated" as const };
+        });
+        return { answers };
+      },
+    };
+
+    let recoverPrompt = "";
+    const coldLlm: LlmClient = {
+      async generate(req): Promise<LlmGenerateResponse> {
+        if (req.purpose === "pass0-cold") {
+          return {
+            text: JSON.stringify({
+              episodes: [{ id: "ep-1", title: "Window Order", inclusionCriteria: "All", status: "open" }],
+              priorEpisodeUpdates: [],
+              instinctGuidance: "",
+            }),
+          };
+        }
+        if (req.purpose === "pass2-episode") {
+          return { text: JSON.stringify({ status: "open", summary: "Working.", anchors: [] }) };
+        }
+        if (req.purpose === "pass2-recover") {
+          recoverPrompt = req.messages[0]!.content
+            .map((b) => (b.type === "text" ? b.text : ""))
+            .join("\n");
+          return { text: JSON.stringify({ instincts: [] }) };
+        }
+        return { text: JSON.stringify({ instincts: [] }) };
+      },
+    };
+
+    const orchestrator = new OntoCompactOrchestrator({
+      judgeBackend,
+      primaryLlm: coldLlm,
+      coldLlm,
+    });
+    const res = await orchestrator.compact(span, { cacheState: "cold" });
+
+    // Confirm T01-S01 and T04-S01 were classified in separate Stage 1B JEV windows.
+    expect(stage1BWindows.length).toBeGreaterThanOrEqual(2);
+    const t01WinIdx = stage1BWindows.findIndex((ids) => ids.includes("T01-S01"));
+    const t04WinIdx = stage1BWindows.findIndex((ids) => ids.includes("T04-S01"));
+    expect(t01WinIdx).toBeGreaterThanOrEqual(0);
+    expect(t04WinIdx).toBeGreaterThanOrEqual(0);
+    expect(t01WinIdx).not.toBe(t04WinIdx);
+
+    // Earlier seqRange.start (10, prob 0.72) must precede later seqRange.start (50, prob 0.95) within the same tier.
+    expect(res.diagnosticReceipt.instinctLifecycle?.uncoveredHighValue).toEqual([
+      { cardId: "T01-S01", seq: 10, reason: "high_probability" },
+      { cardId: "T04-S01", seq: 50, reason: "high_probability" },
+    ]);
+    expect(recoverPrompt.indexOf("T01-S01")).toBeGreaterThanOrEqual(0);
+    expect(recoverPrompt.indexOf("T01-S01")).toBeLessThan(recoverPrompt.indexOf("T04-S01"));
   });
 });

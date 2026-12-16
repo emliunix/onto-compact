@@ -690,6 +690,137 @@ describe("Blocked belief revision (findWorkingFactCandidatePairs & applyWorkingF
     expect(byArchId.get("FACT-06")).toMatchObject({ state: "superseded", supersededBy: "FACT-05" });
     expect(byArchId.get("FACT-07")).toMatchObject({ state: "superseded", supersededBy: "FACT-08" });
   });
+
+  it("unions activeForEpisodes and loser.producedByEpisode across supersedes, redundant_duplicate, and contradicts", () => {
+    const active: WorkingFactRecord[] = [
+      makeFact({
+        id: "FACT-01",
+        subject: "sup:old",
+        claim: "value=1",
+        sourceSeq: 10,
+        producedByEpisode: "ep-a",
+        activeForEpisodes: ["ep-b", "ep-c"],
+      }),
+      makeFact({
+        id: "FACT-02",
+        subject: "sup:new",
+        claim: "value=2",
+        sourceSeq: 20,
+        activeForEpisodes: ["ep-c", "ep-d"],
+      }),
+      makeFact({
+        id: "FACT-03",
+        subject: "dup:rich",
+        claim: "detailed claim with full coordinates (1, 2, 3) from .rodata",
+        sourceSeq: 15,
+        activeForEpisodes: ["ep-x"],
+      }),
+      makeFact({
+        id: "FACT-04",
+        subject: "dup:short",
+        claim: "short claim",
+        sourceSeq: 25,
+        producedByEpisode: "ep-y",
+        activeForEpisodes: ["ep-x", "ep-z"],
+      }),
+      makeFact({
+        id: "FACT-05",
+        subject: "con:ver",
+        claim: "verified radius=0.50",
+        epistemicStatus: "verified",
+        sourceSeq: 12,
+        activeForEpisodes: ["ep-m"],
+      }),
+      makeFact({
+        id: "FACT-06",
+        subject: "con:hyp",
+        claim: "guess radius=0.90",
+        epistemicStatus: "hypothesis",
+        sourceSeq: 30,
+        producedByEpisode: "ep-n",
+        activeForEpisodes: ["ep-p"],
+      }),
+      makeFact({
+        id: "FACT-07",
+        subject: "plain:old",
+        claim: "plain old",
+        sourceSeq: 40,
+      }),
+      makeFact({
+        id: "FACT-08",
+        subject: "plain:new",
+        claim: "plain new",
+        sourceSeq: 50,
+      }),
+    ];
+
+    const res = applyWorkingFactBeliefRevision(
+      active,
+      [] as ArchivedWorkingFact[],
+      [
+        { olderId: "FACT-01", newerId: "FACT-02", action: "supersedes", confidence: 0.9 },
+        { olderId: "FACT-03", newerId: "FACT-04", action: "redundant_duplicate", confidence: 0.9 },
+        { olderId: "FACT-05", newerId: "FACT-06", action: "contradicts", confidence: 0.9 },
+        { olderId: "FACT-07", newerId: "FACT-08", action: "supersedes", confidence: 0.9 },
+      ],
+      4,
+    );
+
+    const byId = new Map(res.active.map((f) => [f.id, f]));
+    expect(byId.get("FACT-02")?.activeForEpisodes).toEqual(["ep-c", "ep-d", "ep-b", "ep-a"]);
+    expect(byId.get("FACT-03")?.activeForEpisodes).toEqual(["ep-x", "ep-z", "ep-y"]);
+    expect(byId.get("FACT-03")?.lastConfirmedTurn).toBe(4);
+    expect(byId.get("FACT-03")?.lastConfirmedSeq).toBe(25);
+    expect(byId.get("FACT-05")?.activeForEpisodes).toEqual(["ep-m", "ep-p", "ep-n"]);
+    expect(byId.get("FACT-08")?.activeForEpisodes).toBeUndefined();
+  });
+
+  it("chases multi-pair A -> B -> C redirect chains inside one revision batch without dropping or looping", () => {
+    const active: WorkingFactRecord[] = [
+      makeFact({
+        id: "FACT-A",
+        subject: "chain:a",
+        claim: "step=1",
+        sourceSeq: 10,
+        producedByEpisode: "ep-1",
+      }),
+      makeFact({
+        id: "FACT-B",
+        subject: "chain:b",
+        claim: "step=2",
+        sourceSeq: 20,
+        activeForEpisodes: ["ep-2"],
+      }),
+      makeFact({
+        id: "FACT-C",
+        subject: "chain:c",
+        claim: "step=3",
+        sourceSeq: 30,
+        activeForEpisodes: ["ep-3"],
+      }),
+    ];
+
+    const res = applyWorkingFactBeliefRevision(
+      active,
+      [] as ArchivedWorkingFact[],
+      [
+        // A -> B
+        { olderId: "FACT-A", newerId: "FACT-B", action: "supersedes", confidence: 0.95 },
+        // Subsequent decision still names eliminated A against C -> chases A to B, so B -> C
+        { olderId: "FACT-A", newerId: "FACT-C", action: "supersedes", confidence: 0.95 },
+        // Redundant self-pair after chain chase (A -> B -> C vs C) must be skipped cleanly
+        { olderId: "FACT-A", newerId: "FACT-C", action: "contradicts", confidence: 0.95 },
+      ],
+      5,
+    );
+
+    expect(res.archivedCount).toBe(2);
+    expect(res.active.map((f) => f.id)).toEqual(["FACT-C"]);
+    expect(res.active[0]!.activeForEpisodes).toEqual(["ep-3", "ep-2", "ep-1"]);
+    const byArchId = new Map(res.archived.map((a) => [a.id, a]));
+    expect(byArchId.get("FACT-A")).toMatchObject({ state: "superseded", supersededBy: "FACT-B" });
+    expect(byArchId.get("FACT-B")).toMatchObject({ state: "superseded", supersededBy: "FACT-C" });
+  });
 });
 
 describe("Normalized provenance lint & bounded PluginReceipt drop telemetry", () => {

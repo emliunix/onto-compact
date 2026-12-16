@@ -692,6 +692,60 @@ describe("M2 consolidation and severity-ranked capacity hygiene", () => {
     expect(r.active.map((i) => i.id)).toContain("INST-OPEN");
     expect(r.evicted.map((i) => i.id)).not.toContain("INST-OPEN");
   });
+
+  it("uses sequential greedy MMR so two near-duplicate instincts do not double-evict each other when distinct lower-priority instincts exist", () => {
+    // Two near-duplicate `repo/env` rules with incompatible reflexes (so dedup keeps both).
+    // In the full pool each penalizes the other (`maxSim = 1.0`, score 29.5 < 30.5 < 34.5);
+    // once INST-DUP-A is evicted first, INST-DUP-B regains its diversity bonus (score 35.5)
+    // so INST-LOW-2 is evicted second instead of double-evicting INST-DUP-B.
+    const dupA = inst({
+      id: "INST-DUP-A",
+      trigger: "Preparing the release tarball for staging deployment",
+      reflex: "Load little-endian words from the staging manifest",
+      scope: "repo/env",
+      anchorSeq: 100,
+      lastConfirmedTurn: 5,
+    });
+    const dupB = inst({
+      id: "INST-DUP-B",
+      trigger: "Preparing the release tarball for staging deployment",
+      reflex: "Store big-endian words into the staging manifest",
+      scope: "repo/env",
+      anchorSeq: 100,
+      lastConfirmedTurn: 5,
+    });
+    const lowC = inst({
+      id: "INST-LOW-1",
+      trigger: "Formatting markdown tables in documentation",
+      reflex: "Align pipe columns with spaces",
+      scope: "session",
+      anchorSeq: 100,
+      lastConfirmedTurn: 5,
+      appliesWhile: "the staging checklist is open",
+      recheckWhen: "the checklist closes",
+      exactRefs: ["checklist"],
+      evidenceSeqs: [90, 95],
+    });
+    const lowD = inst({
+      id: "INST-LOW-2",
+      trigger: "Updating badge links in changelog",
+      reflex: "Verify badge URL returns 200",
+      scope: "session",
+      anchorSeq: 100,
+      lastConfirmedTurn: 5,
+      appliesWhile: "editing README badges",
+      exactRefs: ["badge-check"],
+    });
+
+    expect(reflexesCompatible(dupA.reflex, dupB.reflex)).toBe(false);
+    const fullCtx = { maxTurn: 5, siblings: [dupA, dupB, lowC, lowD] };
+    expect(instinctSeverityScore(dupA, fullCtx)).toBeLessThan(instinctSeverityScore(lowD, fullCtx));
+    expect(instinctSeverityScore(dupB, fullCtx)).toBeLessThan(instinctSeverityScore(lowD, fullCtx));
+
+    const r = mergeAndEnforceInstinctCap([], [dupA, dupB, lowC, lowD], [], 2);
+    expect(r.evicted.map((e) => e.id)).toEqual(["INST-DUP-A", "INST-LOW-2"]);
+    expect(r.active.map((i) => i.id).sort()).toEqual(["INST-DUP-B", "INST-LOW-1"]);
+  });
 });
 
 describe("M2 pin scoping: episode-scoped vs global/user-scoped", () => {

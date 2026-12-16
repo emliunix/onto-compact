@@ -92,7 +92,7 @@ def g1_mutate(root: Path) -> None:
 def g2_setup(root: Path) -> None:
     baseline = HERE.with_name("policy-baseline.json").read_text(encoding="utf-8")
     put(root, "experiments/architecture-gates/policy-baseline.json", baseline)
-    put(root, "src/orchestrator.ts", """export const DEFAULT_POLICY = {
+    put(root, "src/pipeline/orchestrator.ts", """export const DEFAULT_POLICY = {
   provider: "magpie-anthropic",
   model: "zcode/GLM-5.4",
   cacheTtlMs: 120 * 60_000,
@@ -112,28 +112,34 @@ def g2_setup(root: Path) -> None:
   maxPass3OutputTokens: 800,
 };
 """)
-    put(root, "src/jev-scanner.ts", """export const JEV_HARD_MAX_QUESTIONS = 128;
+    put(root, "src/jev/scan.ts", """export const JEV_HARD_MAX_QUESTIONS = 128;
 export const JEV_HARD_STATE_TOKEN_BUDGET = 32_000;
 export const JEV_DEFAULT_TIMEOUT_MS = 30_000;
 export const WINDOW_OVERLAP_CARDS = 2;
-export function extractPinText(
+""")
+    put(root, "src/jev/heuristic.ts", """export function extractPinText(
   card: unknown,
   maxPinTokens = 300,
 ): { text: string } | undefined {
   return undefined;
 }
-export class JevScanner {
-  private maxPinTokens: number;
-  private maxTotalPinTokens: number;
-  private pinProbabilityThreshold: number;
+""")
+    put(root, "src/jev/scanner.ts", """export class JevScanner {
+  private readonly config: {
+    maxPinTokens: number;
+    maxTotalPinTokens: number;
+    pinProbabilityThreshold: number;
+  };
   constructor(options: any = {}) {
-    this.maxPinTokens = options.maxPinTokens ?? 300;
-    this.maxTotalPinTokens = options.maxTotalPinTokens ?? 2_000;
-    this.pinProbabilityThreshold = options.pinProbabilityThreshold ?? 0.85;
+    this.config = {
+      maxPinTokens: options.maxPinTokens ?? 300,
+      maxTotalPinTokens: options.maxTotalPinTokens ?? 2_000,
+      pinProbabilityThreshold: options.pinProbabilityThreshold ?? 0.85,
+    };
   }
 }
 """)
-    put(root, "src/replay.ts", """const policyOverrides = {
+    put(root, "src/pipeline/replay.ts", """const policyOverrides = {
   model: options.primaryModelName,
   coldSummarizer: { provider: "magpie", model: options.coldModelName },
 };
@@ -141,7 +147,7 @@ export class JevScanner {
 
 
 def g2_mutate(root: Path) -> None:
-    path = root / "src/orchestrator.ts"
+    path = root / "src/pipeline/orchestrator.ts"
     text = path.read_text(encoding="utf-8")
     assert "maxCheckpointTokens: 6_000" in text
     path.write_text(text.replace("maxCheckpointTokens: 6_000", "maxCheckpointTokens: 7_000"), encoding="utf-8")

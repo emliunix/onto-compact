@@ -929,12 +929,19 @@ export function projectSessionSpan(
       priorCheckpointCompactionId = matchedSummary.compactionId;
     }
   }
+  let unmatchedManifestForCompactionId = false;
   if (priorCheckpointCompactionId !== undefined && manifestRecords.length > 0) {
+    let matchedManifest = false;
     for (let i = manifestRecords.length - 1; i >= 0; i -= 1) {
       if (manifestRecords[i]!.compactionId === priorCheckpointCompactionId) {
         priorCheckpointManifest = manifestRecords[i]!.data;
+        matchedManifest = true;
         break;
       }
+    }
+    if (!matchedManifest) {
+      priorCheckpointManifest = undefined;
+      unmatchedManifestForCompactionId = true;
     }
   }
   const resolvedSpanStart =
@@ -960,7 +967,9 @@ export function projectSessionSpan(
   if (priorCheckpointText ?? live.priorCheckpointText) {
     projected.priorCheckpointText = priorCheckpointText ?? live.priorCheckpointText!;
   }
-  const manifestSource = priorCheckpointManifest ?? live.priorCheckpointManifest;
+  const manifestSource =
+    priorCheckpointManifest ??
+    (unmatchedManifestForCompactionId ? undefined : live.priorCheckpointManifest);
   if (manifestSource !== undefined) {
     projected.priorCheckpointManifest = manifestSource;
     if (priorCheckpointCompactionId === undefined) {

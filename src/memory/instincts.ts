@@ -834,30 +834,30 @@ export function mergeAndEnforceInstinctCap(
     ...(options.closedSeqRanges ? { closedSeqRanges: options.closedSeqRanges } : {}),
   });
   if (active.length > maxInstincts) {
-    const scored = active.map((item) => ({
-      item,
-      score: instinctSeverityScore(item, severityCtx(active)),
-    }));
-    scored.sort((a, b) => a.score - b.score || a.item.id.localeCompare(b.item.id));
-    const toEvictCount = active.length - maxInstincts;
-    const evictIds = new Set<string>();
-    for (let i = 0; i < toEvictCount; i++) {
-      const { item } = scored[i]!;
-      evicted.push(item);
-      evictIds.add(item.id);
-      const reason: InstinctEvictionReason = item.provisional
+    let working = [...active];
+    while (working.length > maxInstincts && working.length > 0) {
+      const ctx = severityCtx(working);
+      const scored = working.map((item, idx) => ({
+        item,
+        idx,
+        score: instinctSeverityScore(item, ctx),
+      }));
+      scored.sort((a, b) => a.score - b.score || a.item.id.localeCompare(b.item.id));
+      const victim = scored[0]!;
+      evicted.push(victim.item);
+      const reason: InstinctEvictionReason = victim.item.provisional
         ? "provisional_first"
-        : item.scope === "session"
+        : victim.item.scope === "session"
           ? "low_severity_session_scope"
           : "over_cap";
-      stats.evicted.push({ id: item.id, reason });
+      stats.evicted.push({ id: victim.item.id, reason });
+      working.splice(victim.idx, 1);
     }
-    const kept = active.filter((item) => !evictIds.has(item.id));
-    stats.activeWithPremise = kept.filter((i) => i.appliesWhile).length;
-    stats.activeWithRecheck = kept.filter((i) => i.recheckWhen).length;
-    stats.activeWithExactRefs = kept.filter((i) => (i.exactRefs?.length ?? 0) > 0).length;
-    stats.exactRefsVerified = kept.reduce((s, i) => s + (i.exactRefs?.length ?? 0), 0);
-    return { active: kept, evicted, supersededIds, superseded, stats };
+    stats.activeWithPremise = working.filter((i) => i.appliesWhile).length;
+    stats.activeWithRecheck = working.filter((i) => i.recheckWhen).length;
+    stats.activeWithExactRefs = working.filter((i) => (i.exactRefs?.length ?? 0) > 0).length;
+    stats.exactRefsVerified = working.reduce((s, i) => s + (i.exactRefs?.length ?? 0), 0);
+    return { active: working, evicted, supersededIds, superseded, stats };
   }
 
   stats.activeWithPremise = active.filter((i) => i.appliesWhile).length;
