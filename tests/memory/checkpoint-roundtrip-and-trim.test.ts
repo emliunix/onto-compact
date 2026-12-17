@@ -1646,4 +1646,109 @@ describe("checkpoint", () => {
     expect(prunedRes.pruned).toEqual(["rebuild and reinstall tarball"]);
     expect(prunedRes.kept).toEqual(["Wait for independent review"]);
   });
+
+  it("extracts PTC commands cleanly and ignores lowercase 'fail' prose in passing grep output", () => {
+    const obs = extractObservedStateNow([
+      {
+        cardId: "T16-S12",
+        turn: 16,
+        step: 12,
+        time: 1_700_000_000_000,
+        seqRange: { start: 1228, end: 1235 },
+        seqs: [1228, 1232],
+        userExcerpts: [],
+        assistantText: "",
+        toolCalls: [],
+        ptcDispatches: [
+          {
+            seq: 1232,
+            rootCallId: "root-edit",
+            subCallId: "ptc-edit",
+            name: "edit",
+            argsPreview: "packages/dsh-plugin/src/index.ts",
+            rawArguments: "file_path: packages/dsh-plugin/src/index.ts",
+            outputPreview: "updated",
+            fullOutput: "updated",
+            isError: false,
+          },
+        ],
+        toolOutputs: [],
+        hasError: false,
+        rawTokenCount: 50,
+        cardTokenEstimate: 20,
+      },
+      {
+        cardId: "T16-S13",
+        turn: 16,
+        step: 13,
+        time: 1_700_000_001_000,
+        seqRange: { start: 1244, end: 1245 },
+        seqs: [1244, 1245],
+        userExcerpts: [],
+        assistantText: "",
+        toolCalls: [],
+        ptcDispatches: [
+          {
+            seq: 1244,
+            rootCallId: "root-test",
+            subCallId: "ptc-test",
+            name: "bash",
+            argsPreview: "Test and pack",
+            rawArguments:
+              "description: Test and pack\ncommand: npm test && grep stashCompaction dist/index.js",
+            outputPreview: "Tests 398 passed",
+            fullOutput:
+              "Test Files  29 passed (29)\nTests  398 passed (398)\n581: // fail closed here before stashCompaction",
+            isError: false,
+          },
+        ],
+        toolOutputs: [],
+        hasError: false,
+        rawTokenCount: 100,
+        cardTokenEstimate: 40,
+      },
+      {
+        cardId: "T16-S18",
+        turn: 16,
+        step: 18,
+        time: 1_700_000_002_000,
+        seqRange: { start: 1294, end: 1295 },
+        seqs: [1294, 1295],
+        userExcerpts: [],
+        assistantText: "",
+        toolCalls: [],
+        ptcDispatches: [
+          {
+            seq: 1294,
+            rootCallId: "root-install",
+            subCallId: "ptc-install",
+            name: "bash",
+            argsPreview: "Reinstall plugin",
+            rawArguments:
+              "description: Reinstall plugin\ncommand: pnpm install --offline --force && grep stashCompaction dist/index.js",
+            outputPreview: "Done in 317ms",
+            fullOutput:
+              "Done in 317ms using pnpm v10.19.0\n581: // fail closed here before stashCompaction",
+            isError: false,
+          },
+        ],
+        toolOutputs: [],
+        hasError: false,
+        rawTokenCount: 80,
+        cardTokenEstimate: 30,
+      },
+    ]);
+
+    const buildLine = obs.find((l) => l.startsWith("Build/Install:"));
+    const verifyLine = obs.find((l) => l.startsWith("Verification:"));
+    expect(buildLine).toBeDefined();
+    expect(buildLine).toContain("[seq 1294]");
+    expect(buildLine).toContain("pnpm install --offline --force");
+    expect(buildLine).not.toContain("later edit at seq");
+    expect(verifyLine).toBeDefined();
+    expect(verifyLine).toContain("Verification: PASS");
+    expect(verifyLine).toContain("29 passed (29)");
+    expect(verifyLine).toContain("npm test");
+    expect(verifyLine).not.toContain("bash description:");
+  });
 });

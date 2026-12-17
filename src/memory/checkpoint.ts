@@ -1304,7 +1304,25 @@ const VERIFY_CMD_RE =
   /\b(npm\s+test|npm\s+run\s+(?:test|typecheck|lint)|vitest\b|pytest\b|tsc\b[^;\n]*--noEmit|cargo\s+test|go\s+test|jest\b|ruff\b|eslint\b|gates\.py|seed_violations\.py|doc-verify)\b/i;
 const GIT_STATE_CMD_RE = /\bgit\s+(status|commit|rev-parse|log\b[^\n]*-1|diff\b[^\n]*--stat)\b/i;
 const PROCESS_STALE_CMD_RE = /\b(ps\b|pgrep\b|lsof\b|ss\b|systemctl\s+status|launchctl\b|pid\b|daemon\b)/i;
-const OUTPUT_FAILURE_RE = /\b(ERR!|FAIL(?:ED)?|error TS\d+|AssertionError|Traceback|SyntaxError|command not found|exit code [1-9]\d*)\b/i;
+
+/**
+ * Determine whether a shell/tool invocation actually failed without tripping on lowercase
+ * source/comment prose (e.g., `// fail closed here`) or zero-failure counts (`0 failed`).
+ */
+function hasObservedCommandFailure(isError: boolean, rawOutput: string): boolean {
+  if (isError) return true;
+  if (!rawOutput) return false;
+  if (/\b[1-9]\d*\s+failed\b/i.test(rawOutput)) return true;
+  if (/^(?:\s*(?:FAIL|FAILED)\b|npm\s+ERR!|ERR_PNPM_|Traceback \(most recent call last\):)/m.test(rawOutput)) {
+    return true;
+  }
+  if (/\berror TS\d+:/.test(rawOutput)) return true;
+  if (/\b(?:AssertionError|SyntaxError|ReferenceError|TypeError):\s/.test(rawOutput)) return true;
+  if (/\b(?:command not found|exit(?:ed with)? code [1-9]\d*|Command failed)\b/i.test(rawOutput)) {
+    return true;
+  }
+  return false;
+}
 
 function cardMaxSeq(card: StepCard): number {
   return Math.max(card.seqRange.end, ...card.seqs, 0);
@@ -1328,7 +1346,11 @@ function extractCommandTextFromTool(
             : undefined;
     if (cmd) return collapseOneLine(cmd);
   } catch {
-    // Non-JSON raw arguments; fall through.
+    // Non-JSON raw arguments (e.g., formatted PTC key-value lines); check explicit command field.
+  }
+  const kvCmd = /(?:^|\n)(?:command|CommandLine|cmd):\s*(.+)/.exec(raw);
+  if (kvCmd?.[1]) {
+    return collapseOneLine(kvCmd[1]);
   }
   return collapseOneLine(`${name} ${raw}`);
 }
@@ -1339,6 +1361,46 @@ interface ObservedSpanRecords {
   repo?: { seq: number; line: string };
   process?: { seq: number; line: string };
   lastMutatedSeq: number;
+}
+
+function recordObservedCommandOutcome(
+  out: ObservedSpanRecords,
+  seq: number,
+  cmd: string,
+  rawOutput: string,
+  isError: boolean,
+): void {
+  const outText = collapseOneLine(rawOutput);
+  const hasErr = hasObservedCommandFailure(isError, rawOutput);
+
+  if (BUILD_INSTALL_CMD_RE.test(cmd) && !hasErr) {
+    const artifactMatch = outText.match(/[^\s"'`]+\.(?:tgz|tar\.gz|whl|deb|jar)\b/i);
+    const detail = artifactMatch
+      ? `${trimAtBoundary(cmd, 90)} (${artifactMatch[0]})`
+      : trimAtBoundary(cmd, 100);
+    out.buildInstall = { seq, line: `Build/Install: ${detail} succeeded [seq ${seq}]` };
+  }
+  if (VERIFY_CMD_RE.test(cmd)) {
+    const passed = !hasErr;
+    const passSummary = outText.match(/\b(\d+\s+passed(?:\s*\(\d+\))?)/i)?.[1];
+    const statusWord = passed ? "PASS" : "FAIL";
+    const suffix = passSummary ? ` (${passSummary})` : "";
+    out.verification = {
+      seq,
+      passed,
+      line: `Verification: ${statusWord} on \`${trimAtBoundary(cmd, 90)}\`${suffix} [seq ${seq}]`,
+    };
+  }
+  if (GIT_STATE_CMD_RE.test(cmd) && !isError) {
+    if (/nothing to commit,\s*working tree clean/i.test(outText)) {
+      out.repo = { seq, line: `Repo: clean working tree [seq ${seq}]` };
+    } else if (outText.length > 0) {
+      out.repo = { seq, line: `Repo: ${trimAtBoundary(outText, 120)} [seq ${seq}]` };
+    }
+  }
+  if (PROCESS_STALE_CMD_RE.test(cmd) && !isError && outText.length > 0) {
+    out.process = { seq, line: `Process: ${trimAtBoundary(outText, 120)} [seq ${seq}]` };
+  }
 }
 
 function collectObservedSpanRecords(
@@ -1357,39 +1419,11 @@ function collectObservedSpanRecords(
         out.lastMutatedSeq = Math.max(out.lastMutatedSeq, call.seq);
       }
       const pairedOut = outputByCallId.get(call.callId);
+      if (!pairedOut) continue;
       const cmd = extractCommandTextFromTool(call.name, call.rawArguments, call.argsPreview);
-      const outText = collapseOneLine(pairedOut?.fullText || pairedOut?.preview || "");
-      const hasErr = Boolean(pairedOut?.isError) || OUTPUT_FAILURE_RE.test(outText);
-      const seq = Math.max(call.seq, pairedOut?.seq ?? 0);
-
-      if (BUILD_INSTALL_CMD_RE.test(cmd) && !hasErr && pairedOut) {
-        const artifactMatch = outText.match(/[^\s"'`]+\.(?:tgz|tar\.gz|whl|deb|jar)\b/i);
-        const detail = artifactMatch
-          ? `${trimAtBoundary(cmd, 90)} (${artifactMatch[0]})`
-          : trimAtBoundary(cmd, 100);
-        out.buildInstall = { seq, line: `Build/Install: ${detail} succeeded [seq ${seq}]` };
-      }
-      if (VERIFY_CMD_RE.test(cmd) && pairedOut) {
-        const passed = !hasErr;
-        const passSummary = outText.match(/\b(\d+\s+passed(?:\s*\(\d+\))?)/i)?.[1];
-        const statusWord = passed ? "PASS" : "FAIL";
-        const suffix = passSummary ? ` (${passSummary})` : "";
-        out.verification = {
-          seq,
-          passed,
-          line: `Verification: ${statusWord} on \`${trimAtBoundary(cmd, 90)}\`${suffix} [seq ${seq}]`,
-        };
-      }
-      if (GIT_STATE_CMD_RE.test(cmd) && pairedOut && !pairedOut.isError) {
-        if (/nothing to commit,\s*working tree clean/i.test(outText)) {
-          out.repo = { seq, line: `Repo: clean working tree [seq ${seq}]` };
-        } else if (outText.length > 0) {
-          out.repo = { seq, line: `Repo: ${trimAtBoundary(outText, 120)} [seq ${seq}]` };
-        }
-      }
-      if (PROCESS_STALE_CMD_RE.test(cmd) && pairedOut && !pairedOut.isError && outText.length > 0) {
-        out.process = { seq, line: `Process: ${trimAtBoundary(outText, 120)} [seq ${seq}]` };
-      }
+      const rawOutput = pairedOut.fullText || pairedOut.preview || "";
+      const seq = Math.max(call.seq, pairedOut.seq);
+      recordObservedCommandOutcome(out, seq, cmd, rawOutput, Boolean(pairedOut.isError));
     }
 
     for (const ptc of card.ptcDispatches) {
@@ -1397,26 +1431,8 @@ function collectObservedSpanRecords(
         out.lastMutatedSeq = Math.max(out.lastMutatedSeq, ptc.seq);
       }
       const cmd = extractCommandTextFromTool(ptc.name, ptc.rawArguments ?? "", ptc.argsPreview);
-      const outText = collapseOneLine(ptc.fullOutput || ptc.outputPreview || "");
-      const hasErr = ptc.isError || OUTPUT_FAILURE_RE.test(outText);
-      const seq = ptc.seq;
-      if (BUILD_INSTALL_CMD_RE.test(cmd) && !hasErr) {
-        out.buildInstall = { seq, line: `Build/Install: ${trimAtBoundary(cmd, 100)} succeeded [seq ${seq}]` };
-      }
-      if (VERIFY_CMD_RE.test(cmd)) {
-        const passed = !hasErr;
-        out.verification = {
-          seq,
-          passed,
-          line: `Verification: ${passed ? "PASS" : "FAIL"} on \`${trimAtBoundary(cmd, 90)}\` [seq ${seq}]`,
-        };
-      }
-      if (GIT_STATE_CMD_RE.test(cmd) && !ptc.isError && outText.length > 0) {
-        out.repo = { seq, line: `Repo: ${trimAtBoundary(outText, 120)} [seq ${seq}]` };
-      }
-      if (PROCESS_STALE_CMD_RE.test(cmd) && !ptc.isError && outText.length > 0) {
-        out.process = { seq, line: `Process: ${trimAtBoundary(outText, 120)} [seq ${seq}]` };
-      }
+      const rawOutput = ptc.fullOutput || ptc.outputPreview || "";
+      recordObservedCommandOutcome(out, ptc.seq, cmd, rawOutput, Boolean(ptc.isError));
     }
   }
 
@@ -1564,8 +1580,9 @@ export function pruneCompletedNextSteps(
       for (const call of card.toolCalls) {
         const pairedOut = outputByCallId.get(call.callId);
         if (!pairedOut || pairedOut.isError) continue;
-        const outText = collapseOneLine(pairedOut.fullText || pairedOut.preview || "");
-        if (OUTPUT_FAILURE_RE.test(outText)) continue;
+        const rawOutput = pairedOut.fullText || pairedOut.preview || "";
+        if (hasObservedCommandFailure(false, rawOutput)) continue;
+        const outText = collapseOneLine(rawOutput);
         const cmd = extractCommandTextFromTool(call.name, call.rawArguments, call.argsPreview);
         if (cardMaxSeq(card) >= obs.lastMutatedSeq) {
           completionSnippets.push(`${cmd} ${outText}`);
