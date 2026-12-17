@@ -1751,4 +1751,56 @@ describe("checkpoint", () => {
     expect(verifyLine).toContain("npm test");
     expect(verifyLine).not.toContain("bash description:");
   });
+
+  it("never infers State Now build/verification records from non-shell tools such as subagent", () => {
+    const obs = extractObservedStateNow([
+      {
+        cardId: "T14-S01",
+        turn: 14,
+        step: 1,
+        time: 1_700_000_010_000,
+        seqRange: { start: 3205, end: 3207 },
+        seqs: [3205, 3206, 3207],
+        userExcerpts: [],
+        assistantText: "",
+        toolCalls: [
+          {
+            seq: 3205,
+            callId: "sub-1",
+            name: "subagent",
+            argsPreview: "Fix wheel",
+            rawArguments: '{"prompt":"build the wheel, install it, and run pytest"}',
+          },
+        ],
+        ptcDispatches: [
+          {
+            seq: 3206,
+            rootCallId: "root-sub",
+            subCallId: "ptc-sub",
+            name: "subagent",
+            argsPreview: "Fix wheel",
+            rawArguments: "description: Fix wheel\nprompt: build the wheel, install it, and run pytest",
+            outputPreview: "{kind:'activation'}",
+            fullOutput: "{kind:'activation'}",
+            isError: false,
+          },
+        ],
+        toolOutputs: [
+          {
+            seq: 3207,
+            callId: "sub-1",
+            toolName: "subagent",
+            isError: false,
+            preview: "started",
+            fullText: "started",
+            tokenCount: 2,
+          },
+        ],
+        hasError: false,
+        rawTokenCount: 40,
+        cardTokenEstimate: 20,
+      },
+    ]);
+    expect(obs).toEqual([]);
+  });
 });

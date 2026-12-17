@@ -1298,6 +1298,8 @@ function hasPinTruncationMarkers(text: string): boolean {
 }
 
 const MUTATING_TOOL_RE = /\b(write|edit|patch|replace_file_content|multi_replace_file_content|apply_patch)\b/i;
+const SHELL_EXEC_TOOL_RE =
+  /^(?:bash|sh|zsh|shell|exec|terminal|run_command|run_shell_command|execute_command)$/i;
 const BUILD_INSTALL_CMD_RE =
   /\b(npm\s+(?:run\s+build|pack|install)|pnpm\s+(?:build|pack|install)|yarn\s+(?:build|pack|install)|tsc\b|cargo\s+build|pip\s+install|uv\s+pip\s+install|make\b|docker\s+build|tar\b|dsh\s+plugin\s+install)\b/i;
 const VERIFY_CMD_RE =
@@ -1418,6 +1420,7 @@ function collectObservedSpanRecords(
       if (MUTATING_TOOL_RE.test(call.name)) {
         out.lastMutatedSeq = Math.max(out.lastMutatedSeq, call.seq);
       }
+      if (!SHELL_EXEC_TOOL_RE.test(call.name)) continue;
       const pairedOut = outputByCallId.get(call.callId);
       if (!pairedOut) continue;
       const cmd = extractCommandTextFromTool(call.name, call.rawArguments, call.argsPreview);
@@ -1430,6 +1433,7 @@ function collectObservedSpanRecords(
       if (MUTATING_TOOL_RE.test(ptc.name)) {
         out.lastMutatedSeq = Math.max(out.lastMutatedSeq, ptc.seq);
       }
+      if (!SHELL_EXEC_TOOL_RE.test(ptc.name)) continue;
       const cmd = extractCommandTextFromTool(ptc.name, ptc.rawArguments ?? "", ptc.argsPreview);
       const rawOutput = ptc.fullOutput || ptc.outputPreview || "";
       recordObservedCommandOutcome(out, ptc.seq, cmd, rawOutput, Boolean(ptc.isError));
@@ -1578,6 +1582,7 @@ export function pruneCompletedNextSteps(
     for (const card of sortedCards) {
       const outputByCallId = new Map(card.toolOutputs.map((o) => [o.callId, o] as const));
       for (const call of card.toolCalls) {
+        if (!SHELL_EXEC_TOOL_RE.test(call.name)) continue;
         const pairedOut = outputByCallId.get(call.callId);
         if (!pairedOut || pairedOut.isError) continue;
         const rawOutput = pairedOut.fullText || pairedOut.preview || "";
