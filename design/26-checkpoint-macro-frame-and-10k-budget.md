@@ -2,9 +2,9 @@
 
 ## Status
 
-reviewed
+landed
 
-Note: Owner-ratified 2026-12-17 under `goals/04-state-hygiene-and-kg-revision.md` (WS-1) alongside `design/25-episode-grounding-cluster-revision-and-kg-forgetting.md` (including `surfaceBudgetIdleTokens` `18,000` -> `22,000`, `maxCheckpointTokens` `6,000` -> `10,000`, and `maxTotalPinTokens` `2,000` -> `1,000` in `design/01-onto-compact.md` and `experiments/architecture-gates/policy-baseline.json`), authorizing module canon updates and implementation dispatch.
+Note: Promoted `draft -> reviewed` (2026-12-17, `49532d3`) with `surfaceBudgetIdleTokens` (`18,000 -> 22,000`), `maxCheckpointTokens` (`6,000 -> 10,000`), and `maxTotalPinTokens` (`2,000 -> 1,000`) alignment; implemented (`53deffa`, `5259fb6`), hardened by live-verification fixes (`6022f24`, `8c904bb`), and closed `pending-retro -> landed` (2026-12-17) under `goals/04-state-hygiene-and-kg-revision.md`.
 
 ## Goal
 
@@ -105,4 +105,4 @@ Not touched: the 50 frozen checkpoint fixtures governed by `tests/data/checkpoin
 
 ## Review
 
-Authored 2026-12-17 by the coordinating session from live-agent compaction evaluation feedback, cross-harness benchmarking across 14 systems/frameworks, and codebase ground-truth audits (`src/memory/checkpoint.ts`, `src/jev/scan.ts`, `src/categories/budget.ts`, `experiments/architecture-gates/policy-baseline.json`). Promoted to `reviewed` on 2026-12-17 under `goals/04-state-hygiene-and-kg-revision.md` (WS-1) with owner ratification of `surfaceBudgetIdleTokens` (`18,000 -> 22,000`), `maxCheckpointTokens` (`6,000 -> 10,000`), and `maxTotalPinTokens` (`2,000 -> 1,000`).
+Authored 2026-12-17 by the coordinating session from live-agent compaction evaluation feedback, cross-harness benchmarking across 14 systems/frameworks, and codebase ground-truth audits (`src/memory/checkpoint.ts`, `src/jev/scan.ts`, `src/categories/budget.ts`, `experiments/architecture-gates/policy-baseline.json`). Promoted to `reviewed` on 2026-12-17 (`49532d3`, WS-1) and implemented across `53deffa` and `5259fb6` (WS-3: macro-frame emission & dual-heading parsing, grounded `### State Now` and `### Reference Anchors`, end-of-span Next-Steps pruning, `>= 0.85` pin honesty and zero-ellipsis verbatim enforcement, `10,000`-token `v3` budget table, Gate `G2` sync, and module canon updates). Live `64k` evaluation (`worklog/2026-12-17-goals04-live-64k-verification.md`) passed cross-family rubric grading (`8.3/10` Cold, `8.2/10` Hot vs `4.7/10` Before) and surfaced two `State Now` edge cases fixed in `6022f24` (lowercase `fail` prose false-positive + PTC command parsing) and `8c904bb` (`SHELL_EXEC_TOOL_RE` tool filter + replay label sync). Non-blocking follow-ups recorded in the worklog: `10k`-headroom `INV-04` conciseness (`4` soft lines on `ac193334` Hot below cap) and dead-premise instinct retirement. Landed 2026-12-17.

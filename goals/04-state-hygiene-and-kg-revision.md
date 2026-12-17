@@ -1,6 +1,6 @@
-# 04 — State hygiene, checkpoint macro-frame, and KG belief revision — OPEN
+# 04 — State hygiene, checkpoint macro-frame, and KG belief revision — CLOSED-GREEN
 
-Note: Authored 2026-12-17 following the deep project retrospective, live-agent compaction evaluation, and cross-harness compaction benchmark. WS-1 owner ratification completed 2026-12-17: `design/25-episode-grounding-cluster-revision-and-kg-forgetting.md` and `design/26-checkpoint-macro-frame-and-10k-budget.md` promoted to `reviewed` alongside `design/01-onto-compact.md` and `experiments/architecture-gates/policy-baseline.json` alignment.
+Note: Authored, ratified, implemented, and closed `CLOSED-GREEN` on 2026-12-17 across `49532d3` (WS-1), `7a62bf3` (WS-2), `53deffa` + `5259fb6` (WS-3), and `6022f24` + `8c904bb` + live `64k` verification (`worklog/2026-12-17-goals04-live-64k-verification.md`, WS-4). Both `design/25-episode-grounding-cluster-revision-and-kg-forgetting.md` and `design/26-checkpoint-macro-frame-and-10k-budget.md` are `landed`.
 
 ## Goal
 
@@ -18,8 +18,8 @@ Close the state-hygiene, causal knowledge-graph revision, and checkpoint-framing
 
 ## Design files
 
-- `design/25-episode-grounding-cluster-revision-and-kg-forgetting.md` (Pass-0 open-episode grounding, union-find cluster-first listwise revision, contrastive defeat notes and unresolved conflicts, and three-class KG forgetting with monotonic `seq` clocks; `reviewed`).
-- `design/26-checkpoint-macro-frame-and-10k-budget.md` (always-on four-section macro-frame, dual-heading reader compatibility, grounded `### State Now` and `### Reference Anchors`, end-of-span Next-Steps pruning, pin admission honesty and anti-truncation rules, `10,000`-token content cap, reconsidered `v3` budget table, and `surfaceBudgetIdleTokens` `18,000 -> 22,000` amendment; `reviewed`).
+- `design/25-episode-grounding-cluster-revision-and-kg-forgetting.md` (Pass-0 open-episode grounding, union-find cluster-first listwise revision, contrastive defeat notes and unresolved conflicts, and three-class KG forgetting with monotonic `seq` clocks; `landed`).
+- `design/26-checkpoint-macro-frame-and-10k-budget.md` (always-on four-section macro-frame, dual-heading reader compatibility, grounded `### State Now` and `### Reference Anchors`, end-of-span Next-Steps pruning, pin admission honesty and anti-truncation rules, `10,000`-token content cap, reconsidered `v3` budget table, and `surfaceBudgetIdleTokens` `18,000 -> 22,000` amendment; `landed`).
 - `design/01-onto-compact.md` (receives the `surfaceBudgetIdleTokens` `18,000 -> 22,000` and `maxCheckpointTokens` / pin-cap alignment once WS-1 approves).
 - `design/03-checkpoint-output-contract.md` and `design/05-checkpoint-budget-distribution.md` (manifest-free content accounting, `INV-01..06` boundary preserved while `v3` rows carry `provisional` grades).
 - `design/17-working-facts-and-experience-pointers.md` and `design/18-provenance-authority-and-working-fact-revision.md` (Working Facts representation and authority revision foundation extended by `design/25`).
@@ -48,4 +48,5 @@ Independent pre-existing queue items intentionally outside this epic: `design/20
 ## Worklog
 
 - `worklog/dsh-compaction-basic-review.md` (historic `DSH 0.2.x` section structure baseline used alongside `0.3.0-rc.1` during macro-frame comparison)
-- `worklog/rubric-calibration.md` (baseline rubric and threshold calibration history informing pin-admission cleanup; WS-2..WS-4 execution and live-64k grading reports will be appended under `worklog/` during implementation)
+- `worklog/rubric-calibration.md` (baseline rubric and threshold calibration history informing pin-admission cleanup)
+- `worklog/2026-12-17-goals04-live-64k-verification.md` (WS-4 live `64k` evaluation on multi-edit session `2d76fab8` and canonical golden replay `ac193334`, full gate verification, and retro fixes `6022f24` / `8c904bb`)

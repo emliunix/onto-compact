@@ -2,9 +2,9 @@
 
 ## Status
 
-reviewed
+landed
 
-Note: Owner-ratified 2026-12-17 under `goals/04-state-hygiene-and-kg-revision.md` (WS-1), authorizing module canon updates and implementation dispatch. (`design/26-checkpoint-macro-frame-and-10k-budget.md` governs the lifted `10,000`-token content ceiling.)
+Note: Promoted `draft -> reviewed` (2026-12-17, `49532d3`), implemented (`7a62bf3`), verified against all repo gates and live `64k` evaluation, and closed `pending-retro -> landed` (2026-12-17) under `goals/04-state-hygiene-and-kg-revision.md`. (`design/26-checkpoint-macro-frame-and-10k-budget.md` governs the lifted `10,000`-token content ceiling.)
 
 ## Goal
 
@@ -87,4 +87,4 @@ Not touched: warm-steering Pass-0 bypass, closed-loop feedback from prior invari
 
 ## Review
 
-Authored 2026-12-17 by the coordinating session from the project retrospective, multi-domain `/reframe` analysis, and owner architectural review. Promoted to `reviewed` on 2026-12-17 under `goals/04-state-hygiene-and-kg-revision.md` (WS-1) to authorize module canon updates and implementation dispatch.
+Authored 2026-12-17 by the coordinating session from the project retrospective, multi-domain `/reframe` analysis, and owner architectural review. Promoted to `reviewed` on 2026-12-17 (`49532d3`, WS-1), implemented in `7a62bf3` (WS-2: Pass-0 open-episode grounding, union-find cluster-first listwise revision, contrastive conflict rendering, and three-class KG forgetting with monotonic `seq` clocks across updated `pipeline`, `memory`, and `jev` module canon docs), and verified in live `64k` evaluation (`worklog/2026-12-17-goals04-live-64k-verification.md`, cross-family judge `PASS` eliminating contradictory active facts). Landed 2026-12-17.
